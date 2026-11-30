@@ -2,7 +2,12 @@
 //! open or save a file (a browser's Upload, Save as), xdg-desktop-portal forwards the request
 //! to kestrel's portal backend (crate::portal, which serves this interface) and the shell
 //! shows its own picker.
-//! The call waits until the picker answers: chosen files, or cancelled.
+//! The call waits until the picker answers: chosen files, or cancelled. Everything the portal
+//! asks of a backend is kept (org.freedesktop.impl.portal.FileChooser, version 4): the
+//! filters and the one chosen (sent back, so a browser saves in the format picked), the app's
+//! own choices (sent back), the file being saved over (`current_file`), several files saved
+//! into one folder (`SaveFiles`), and the request's own object, whose `Close` (the app gave up
+//! or quit) takes the picker away.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,6 +24,31 @@ pub struct Filter {
     pub globs: Vec<String>,
     /// MIME types ("image/png", "image/*"), matched by a file's type (crate::open::is_a).
     pub mimes: Vec<String>,
+}
+
+impl Filter {
+    /// As the portal writes it: `(name, [(0, glob) | (1, mime)])`.
+    fn wire(&self) -> (String, Vec<(u32, String)>) {
+        let rules = self
+            .globs
+            .iter()
+            .map(|g| (0, g.clone()))
+            .chain(self.mimes.iter().map(|m| (1, m.clone())))
+            .collect();
+        (self.name.clone(), rules)
+    }
+}
+
+/// One of the app's own questions beside the files (GTK's `gtk_file_chooser_add_choice`): a
+/// check box when it has no options, else one option of a list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+    /// (id, label) of each option; empty: a check box ("true" / "false").
+    pub options: Vec<(String, String)>,
+    /// The option chosen at first.
+    pub initial: String,
 }
 
 /// What an app asked for.
@@ -40,11 +70,44 @@ pub struct Request {
     pub folder: Option<PathBuf>,
     /// The confirm button's label ("Upload", "Save").
     pub accept: String,
+    /// The app's own questions (`Choice`).
+    pub choices: Vec<Choice>,
+    /// Saving several files (`SaveFiles`): their names, saved into the folder chosen.
+    pub files: Vec<String>,
+}
+
+/// What was chosen: the files, the filter in use (an index into the request's filters; `None`
+/// past them, "All files"), and the answer to each of the app's choices (id, option).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chosen {
+    pub paths: Vec<PathBuf>,
+    pub filter: Option<usize>,
+    pub choices: Vec<(String, String)>,
+}
+
+impl Chosen {
+    /// Just these files.
+    pub fn paths(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            ..Self::default()
+        }
+    }
 }
 
 pub enum Answer {
     Cancel,
-    Chosen(Vec<PathBuf>),
+    Chosen(Chosen),
+}
+
+/// What the portal side tells the shell.
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// Show the picker for this.
+    Ask(Request),
+    /// The app took request `id` back (`Request.Close`: it gave up, or quit): the picker goes
+    /// without an answer.
+    Gone(u64),
 }
 
 /// The id of a request kestrel makes for itself (choosing the wallpaper folder): answered
@@ -79,6 +142,8 @@ pub fn local(
             name: String::new(),
             folder,
             accept: String::new(),
+            choices: Vec::new(),
+            files: Vec::new(),
         },
         rx,
     )
@@ -93,11 +158,11 @@ pub fn answer(id: u64, a: Answer) {
 
 /// The FileChooser interface; its requests go to `tx` (served by crate::portal).
 pub(crate) struct Chooser {
-    tx: mpsc::UnboundedSender<Request>,
+    tx: mpsc::UnboundedSender<Event>,
 }
 
 impl Chooser {
-    pub(crate) fn new(tx: mpsc::UnboundedSender<Request>) -> Self {
+    pub(crate) fn new(tx: mpsc::UnboundedSender<Event>) -> Self {
         Self { tx }
     }
 }
@@ -121,10 +186,66 @@ pub fn uri(p: &std::path::Path) -> String {
     s
 }
 
+/// A byte path as apps send it (`ay`, NUL-terminated).
+fn byte_path(b: Vec<u8>) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let b: Vec<u8> = b.into_iter().take_while(|&c| c != 0).collect();
+    PathBuf::from(std::ffi::OsString::from_vec(b))
+}
+
+/// Where each of `names` goes in `dir`, as GTK's backend does for `SaveFiles`: a name already
+/// there (or given twice) gets " (2)", " (3)"… before its extension, so nothing is overwritten.
+pub fn unique_in(dir: &std::path::Path, names: &[String]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::with_capacity(names.len());
+    for n in names {
+        let base = std::path::Path::new(n);
+        let stem = base
+            .file_stem()
+            .map_or_else(|| n.clone(), |s| s.to_string_lossy().into_owned());
+        let ext = base
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        let mut p = dir.join(n);
+        let mut k = 2;
+        while p.exists() || out.contains(&p) {
+            p = dir.join(format!("{stem} ({k}){ext}"));
+            k += 1;
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// The request's own object (`org.freedesktop.impl.portal.Request`), at the handle the portal
+/// gave: its `Close` cancels the request and takes the picker away.
+struct Handle {
+    id: u64,
+    tx: mpsc::UnboundedSender<Event>,
+}
+
+#[interface(name = "org.freedesktop.impl.portal.Request")]
+impl Handle {
+    fn close(&self) {
+        answer(self.id, Answer::Cancel);
+        let _ = self.tx.send(Event::Gone(self.id));
+    }
+}
+
+/// How a request asks: open, save one, or save several into a folder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Open,
+    Save,
+    SaveMany,
+}
+
 impl Chooser {
     async fn ask(
         &self,
-        save: bool,
+        server: &zbus::ObjectServer,
+        handle: OwnedObjectPath,
+        how: Ask,
         title: String,
         o: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
@@ -142,14 +263,19 @@ impl Chooser {
                 .map(|(_, m)| m.clone())
                 .collect(),
         };
-        let mut filters: Vec<Filter> = get::<Vec<(String, Vec<(u32, String)>)>>(&o, "filters")
-            .unwrap_or_default()
-            .into_iter()
-            .map(filter)
-            .collect();
+        let mut filters: Vec<Filter> = if how == Ask::SaveMany {
+            Vec::new()
+        } else {
+            get::<Vec<(String, Vec<(u32, String)>)>>(&o, "filters")
+                .unwrap_or_default()
+                .into_iter()
+                .map(filter)
+                .collect()
+        };
         // The one the app wants chosen first: one of its filters, or (the spec allows it) one
         // of its own, added to the list.
         let current = get::<(String, Vec<(u32, String)>)>(&o, "current_filter")
+            .filter(|_| how != Ask::SaveMany)
             .map(filter)
             .map(|c| match filters.iter().position(|f| *f == c) {
                 Some(i) => i,
@@ -158,37 +284,98 @@ impl Chooser {
                     filters.len() - 1
                 }
             });
-        let folder = get::<Vec<u8>>(&o, "current_folder").and_then(|b| {
-            let b: Vec<u8> = b.into_iter().take_while(|&c| c != 0).collect();
-            use std::os::unix::ffi::OsStringExt;
-            let p = PathBuf::from(std::ffi::OsString::from_vec(b));
-            p.is_dir().then_some(p)
-        });
+        let choices: Vec<Choice> =
+            get::<Vec<(String, String, Vec<(String, String)>, String)>>(&o, "choices")
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, label, options, initial)| Choice {
+                    id,
+                    label,
+                    options,
+                    initial,
+                })
+                .collect();
+        let mut folder = get::<Vec<u8>>(&o, "current_folder")
+            .map(byte_path)
+            .filter(|p| p.is_dir());
+        let mut name: String = get(&o, "current_name").unwrap_or_default();
+        // Saving a file that is already somewhere: there, under its name.
+        if how == Ask::Save
+            && let Some(f) = get::<Vec<u8>>(&o, "current_file").map(byte_path)
+        {
+            if let Some(d) = f.parent().filter(|d| d.is_dir()) {
+                folder = Some(d.to_path_buf());
+            }
+            if let Some(n) = f.file_name() {
+                name = n.to_string_lossy().into_owned();
+            }
+        }
+        let files: Vec<String> = if how == Ask::SaveMany {
+            get::<Vec<Vec<u8>>>(&o, "files")
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| byte_path(b).to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let req = Request {
             id,
-            save,
+            save: how == Ask::Save,
             title,
-            multiple: get(&o, "multiple").unwrap_or(false),
-            directory: get(&o, "directory").unwrap_or(false),
-            filters,
+            multiple: how == Ask::Open && get(&o, "multiple").unwrap_or(false),
+            directory: how == Ask::SaveMany || get(&o, "directory").unwrap_or(false),
+            filters: filters.clone(),
             current,
-            name: get(&o, "current_name").unwrap_or_default(),
+            name,
             folder,
             accept: get(&o, "accept_label").unwrap_or_default(),
+            choices,
+            files: files.clone(),
         };
         let (tx, rx) = oneshot::channel();
         if let Ok(mut w) = WAITING.lock() {
             w.insert(id, tx);
         }
-        if self.tx.send(req).is_err() {
-            return (2, HashMap::new());
+        // The request's own object, for its Close; gone again with the answer.
+        let served = server
+            .at(
+                &handle,
+                Handle {
+                    id,
+                    tx: self.tx.clone(),
+                },
+            )
+            .await
+            .unwrap_or(false);
+        if self.tx.send(Event::Ask(req)).is_err() {
+            answer(id, Answer::Cancel);
         }
-        match rx.await {
-            Ok(Answer::Chosen(paths)) if !paths.is_empty() => {
+        let got = rx.await;
+        if served {
+            let _ = server.remove::<Handle, _>(&handle).await;
+        }
+        match got {
+            Ok(Answer::Chosen(c)) if !c.paths.is_empty() => {
+                let paths = match (how, c.paths.first()) {
+                    (Ask::SaveMany, Some(dir)) => unique_in(dir, &files),
+                    _ => c.paths,
+                };
                 let uris: Vec<String> = paths.iter().map(|p| uri(p)).collect();
                 let mut out = HashMap::new();
                 if let Ok(v) = OwnedValue::try_from(Value::from(uris)) {
                     out.insert("uris".to_string(), v);
+                }
+                if let Some(f) = c.filter.and_then(|i| filters.get(i))
+                    && let Ok(v) = OwnedValue::try_from(Value::from(f.wire()))
+                {
+                    out.insert("current_filter".to_string(), v);
+                }
+                if !c.choices.is_empty()
+                    && let Ok(v) = OwnedValue::try_from(Value::from(c.choices))
+                {
+                    out.insert("choices".to_string(), v);
                 }
                 (0, out)
             }
@@ -199,31 +386,61 @@ impl Chooser {
 
 #[interface(name = "org.freedesktop.impl.portal.FileChooser")]
 impl Chooser {
+    #[zbus(property)]
+    fn version(&self) -> u32 {
+        4
+    }
+
     async fn open_file(
         &self,
-        _handle: OwnedObjectPath,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+        handle: OwnedObjectPath,
         _app_id: String,
         _parent_window: String,
         title: String,
         options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        self.ask(false, title, options).await
+        self.ask(server, handle, Ask::Open, title, options).await
     }
 
     async fn save_file(
         &self,
-        _handle: OwnedObjectPath,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+        handle: OwnedObjectPath,
         _app_id: String,
         _parent_window: String,
         title: String,
         options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        self.ask(true, title, options).await
+        self.ask(server, handle, Ask::Save, title, options).await
+    }
+
+    async fn save_files(
+        &self,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+        handle: OwnedObjectPath,
+        _app_id: String,
+        _parent_window: String,
+        title: String,
+        options: HashMap<String, OwnedValue>,
+    ) -> (u32, HashMap<String, OwnedValue>) {
+        self.ask(server, handle, Ask::SaveMany, title, options)
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saved_files_never_overwrite() {
+        let d = std::env::temp_dir().join(format!("kestrel-unique-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), "").unwrap();
+        let got = super::unique_in(&d, &["a.txt".into(), "b".into(), "b".into()]);
+        assert_eq!(got, [d.join("a (2).txt"), d.join("b"), d.join("b (2)")]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn paths_become_uris() {
         assert_eq!(

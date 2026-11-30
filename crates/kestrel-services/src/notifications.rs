@@ -2,7 +2,7 @@
 
 use futures::{SinkExt, Stream};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 use tokio::sync::mpsc;
 use zbus::object_server::SignalEmitter;
@@ -50,6 +50,9 @@ pub enum Image {
 pub struct Notification {
     pub id: u32,
     pub app: String,
+    /// The app's desktop entry, as it names it (the spec's `desktop-entry` hint: "vesktop",
+    /// "org.gnome.Nautilus"), empty when it does not: what a click on it brings forward.
+    pub desktop: String,
     /// Icon name or path for the app.
     pub app_icon: String,
     pub summary: String,
@@ -80,10 +83,22 @@ pub enum Reason {
     Closed = 3,
 }
 
-static SERVER: OnceLock<(Connection, Arc<Mutex<Ids>>)> = OnceLock::new();
+/// The server's connection while it runs, for the signals the shell sends (closed, an
+/// action). Replaced on every reconnect: it was set once, so after the session bus restarted
+/// every "closed" and action went to the dead first connection and apps never heard them.
+static SERVER: Mutex<Option<Connection>> = Mutex::new(None);
+
+/// The ids, kept for the process, not per connection: a server made again after a reconnect
+/// started counting from 1 and gave out ids still shown, so a new notification replaced an
+/// old one.
+static IDS: LazyLock<Mutex<Ids>> = LazyLock::new(Mutex::default);
+
+fn ids() -> std::sync::MutexGuard<'static, Ids> {
+    IDS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 struct Server {
-    ids: Arc<Mutex<Ids>>,
     tx: mpsc::UnboundedSender<Event>,
 }
 
@@ -112,11 +127,8 @@ impl Ids {
 /// The ids the shell shows now, after every change to its list: a new notification never gets
 /// one of them, however far the counter has gone round.
 pub fn shown(ids: impl IntoIterator<Item = u32>) {
-    if let Some((_, lock)) = SERVER.get() {
-        lock.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .shown = ids.into_iter().collect();
-    }
+    let shown = ids.into_iter().collect();
+    self::ids().shown = shown;
 }
 
 fn sound_from_hints(hints: &HashMap<String, OwnedValue>) -> crate::sounds::Sound {
@@ -169,12 +181,25 @@ fn decode_rgba(w: i32, h: i32, stride: i32, channels: i32, data: &[u8]) -> Optio
             rgba.push(if channels == 4 { px[3] } else { 255 });
         }
     }
-    Some(Pixels::new(
-        u32::try_from(w).ok()?,
-        u32::try_from(h).ok()?,
-        rgba,
-    ))
+    let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    // Kept no bigger than it is ever drawn (as dunst's and mako's `max-icon-size`): a chat
+    // app's avatar or a player's cover came at up to 1024 px (4 MB), and the list keeps 50.
+    if w.max(h) > IMAGE_MAX {
+        let img = image::RgbaImage::from_raw(w, h, rgba)?;
+        let k = IMAGE_MAX as f32 / w.max(h) as f32;
+        let (nw, nh) = (
+            ((w as f32 * k).round() as u32).max(1),
+            ((h as f32 * k).round() as u32).max(1),
+        );
+        let small = image::imageops::thumbnail(&img, nw, nh);
+        return Some(Pixels::new(nw, nh, small.into_raw()));
+    }
+    Some(Pixels::new(w, h, rgba))
 }
+
+/// The largest side a notification's own pixels are kept at: twice the card's picture
+/// (`panels::notifications::THUMB`, 56), so they stay sharp on a 2x screen.
+const IMAGE_MAX: u32 = 128;
 
 fn image_from_hints(hints: &HashMap<String, OwnedValue>) -> Option<Image> {
     for key in ["image-data", "image_data", "icon_data"] {
@@ -222,10 +247,7 @@ impl Server {
         expire_timeout: i32,
     ) -> u32 {
         let id = {
-            let mut ids = self
-                .ids
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut ids = ids();
             if replaces_id > 0 {
                 ids.shown.insert(replaces_id);
                 replaces_id
@@ -244,6 +266,7 @@ impl Server {
         let sound = sound_from_hints(&hints);
         let n = Notification {
             id,
+            desktop: desktop.clone(),
             app: if app_name.is_empty() {
                 desktop.clone()
             } else {
@@ -337,8 +360,13 @@ fn clean_body(s: &str) -> String {
 }
 
 async fn emitter() -> Option<SignalEmitter<'static>> {
-    let (c, _) = SERVER.get()?;
-    SignalEmitter::new(c, "/org/freedesktop/Notifications").ok()
+    let c = SERVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()?;
+    SignalEmitter::new(&c, "/org/freedesktop/Notifications")
+        .ok()
+        .map(|e| e.into_owned())
 }
 
 /// Tell the sender a notification went away.
@@ -359,33 +387,41 @@ pub async fn invoke(id: u32, action: String) {
 pub fn stream() -> impl Stream<Item = Event> {
     crate::stream::channel(16, async |mut out| {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let ids = Arc::new(Mutex::new(Ids::default()));
-        let server = Server {
-            ids: ids.clone(),
-            tx,
-        };
+        let server = Server { tx };
         let conn = async {
-            zbus::connection::Builder::session()?
+            crate::dbus::builder(crate::dbus::Bus::Session, crate::dbus::CALL_TIMEOUT)?
                 .serve_at("/org/freedesktop/Notifications", server)?
                 .name("org.freedesktop.Notifications")?
                 .build()
                 .await
         }
         .await;
-        match conn {
-            Ok(c) => {
-                let _ = SERVER.set((c, ids));
-            }
+        let conn = match conn {
+            Ok(c) => c,
             Err(e) => {
                 log::warn!("notifications: another server owns the name ({e})");
                 return;
             }
-        }
-        while let Some(e) = rx.recv().await {
-            if out.send(e).await.is_err() {
-                return;
+        };
+        *SERVER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
+        // Until the bus goes (the server keeps its sender, so nothing else would end this):
+        // then the name is taken again on a new connection.
+        let forward = async {
+            while let Some(e) = rx.recv().await {
+                if out.send(e).await.is_err() {
+                    return;
+                }
             }
+        };
+        tokio::select! {
+            () = forward => {}
+            () = conn.closed() => {}
         }
+        *SERVER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     })
 }
 
@@ -415,6 +451,21 @@ mod tests {
             decode_rgba(2, 2, 8, 4, &[0; 15]).is_none(),
             "data too short"
         );
+    }
+
+    #[test]
+    fn a_large_image_is_kept_at_the_size_it_is_drawn() {
+        let p = super::decode_rgba(1024, 512, 1024 * 4, 4, &vec![200; 1024 * 512 * 4]).unwrap();
+        assert_eq!(
+            (p.width, p.height),
+            (super::IMAGE_MAX, super::IMAGE_MAX / 2)
+        );
+        assert_eq!(
+            p.data.len(),
+            (super::IMAGE_MAX * super::IMAGE_MAX / 2 * 4) as usize
+        );
+        let small = super::decode_rgba(48, 48, 48 * 3, 3, &vec![9; 48 * 48 * 3]).unwrap();
+        assert_eq!((small.width, small.height), (48, 48));
     }
 
     #[test]

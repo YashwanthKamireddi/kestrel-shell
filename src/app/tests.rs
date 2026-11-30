@@ -10,11 +10,11 @@ const SCREEN_W: f32 = 1920.0;
 const SCREEN_H: f32 = 1080.0;
 
 /// A screen kestrel was told about, as the compositor would tell it.
-fn output(n: u32, name: &str) -> Output {
+pub(crate) fn output(n: u32, name: &str) -> Output {
     let id = OutputId::for_tests(n);
     Output {
         id,
-        info: iced::OutputInfo {
+        info: kestrel_runtime::OutputInfo {
             id,
             name: name.into(),
             description: None,
@@ -31,9 +31,8 @@ fn output(n: u32, name: &str) -> Output {
         surfaces: Vec::new(),
         reserves: Vec::new(),
         plan: None,
-        pill_x: Spring::new(0.0),
-        pill_r: Spring::new(0.0),
-        island_w: Spring::new(0.0),
+        island_w: 0.0,
+        island_rest: 0.0,
     }
 }
 
@@ -74,6 +73,7 @@ fn open_kind(app: &App) -> Option<(PanelKind, OutputId)> {
 
 fn note(id: u32, app_name: &str) -> Notification {
     Notification {
+        desktop: String::new(),
         id,
         app: app_name.into(),
         app_icon: String::new(),
@@ -265,11 +265,11 @@ fn panels_hang_under_their_button_but_never_off_the_screen() {
 #[test]
 fn level_popups_stay_away_while_a_panel_is_open() {
     let mut app = app();
-    app.show_osd(Icon::Volume2, 0.5);
+    app.show_osd(PopUp::Levels, Icon::Volume2, 0.5);
     assert!(app.osd.is_some());
     app.hide_osd();
     let _ = app.toggle(PanelKind::Calendar, screen(1), button(900.0));
-    app.show_osd(Icon::Volume2, 0.5);
+    app.show_osd(PopUp::Levels, Icon::Volume2, 0.5);
     assert!(app.osd.is_none(), "the open panel shows the level itself");
 }
 
@@ -376,6 +376,61 @@ fn a_fullscreen_app_is_not_interrupted() {
     n.urgency = 2;
     add(&mut app, n);
     assert_eq!(toast_ids(&app), [2]);
+}
+
+#[test]
+fn a_shared_screen_holds_banners_but_not_urgent_ones() {
+    let mut app = app();
+    add(&mut app, note(1, "Mail"));
+    assert_eq!(toast_ids(&app), [1]);
+    // Sharing starts (an app gets the screen): the banner already out goes back into the list.
+    let _ = super::update(&mut app, Message::ScreenShared(vec!["Brave".into()]));
+    assert!(app.toasts.is_empty());
+    add(&mut app, note(2, "Mail"));
+    assert!(app.toasts.is_empty(), "it waits in the list");
+    assert_eq!(ids(&app), [1, 2]);
+    let mut n = note(3, "Phone");
+    n.urgency = 2;
+    add(&mut app, n);
+    let _ = super::update(&mut app, Message::Breathe);
+    assert_eq!(toast_ids(&app), [3]);
+    // A mirror counts too; the switch off lets banners out again.
+    let _ = super::update(&mut app, Message::ScreenShared(Vec::new()));
+    app.hypr.mirrored = true;
+    add(&mut app, note(4, "Mail"));
+    assert_eq!(toast_ids(&app), [3]);
+    app.config.notifications.quiet_while_sharing = false;
+    add(&mut app, note(5, "Mail"));
+    assert_eq!(toast_ids(&app), [3, 5]);
+}
+
+#[test]
+fn only_units_failing_after_start_are_told_and_go_when_fixed() {
+    use crate::services::housekeeping::Failed;
+    let unit = |u: &str| Failed {
+        unit: u.into(),
+        description: format!("{u} service"),
+    };
+    let mut app = app();
+    // Failed before the shell started: remembered, never told.
+    let _ = app.failed_units(vec![unit("tumblerd.service")]);
+    assert!(app.notifications.is_empty());
+    let _ = app.failed_units(vec![unit("syncthing.service"), unit("tumblerd.service")]);
+    assert_eq!(app.notifications.len(), 1);
+    assert_eq!(
+        app.notifications[0].summary,
+        "syncthing.service service failed"
+    );
+    assert_eq!(
+        app.notifications[0].actions[0].0,
+        "kestrel-log:syncthing.service"
+    );
+    // The same list again: nothing new.
+    let _ = app.failed_units(vec![unit("syncthing.service"), unit("tumblerd.service")]);
+    assert_eq!(app.notifications.len(), 1);
+    // Restarted: its notice goes.
+    let _ = app.failed_units(vec![unit("tumblerd.service")]);
+    assert!(app.notifications.is_empty());
 }
 
 #[test]
@@ -632,4 +687,418 @@ fn bluetooth_device_icons() {
     assert!(matches!(device_icon("input-keyboard"), Icon::Keyboard));
     assert!(matches!(device_icon("smartwatch"), Icon::Watch));
     assert!(matches!(device_icon("something-new"), Icon::Bluetooth));
+}
+
+/// Phase 5's check (docs/ROADMAP-v3.md): an update does work in proportion to what changed. The
+/// bar committed again after the clock moved on a minute changes the clock's text and nothing
+/// else: the time has tabular digits, so its width stays and nothing beside it moves.
+#[test]
+fn a_clock_tick_changes_only_the_clock() {
+    use kestrel_scene::{Content, Op};
+    let mut a = app();
+    a.config.clock.date = false;
+    // 10:21 -> 10:22 (no change in the number of digits).
+    a.now = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(10, 21, 0)
+        .and_then(|t| t.and_local_timezone(chrono::Local).single())
+        .expect("a local time");
+    let o = output(9, "CLOCK-1");
+    let mut ui = kestrel_ui::Ui::<crate::ui::core::Outbox>::new();
+    let _ = ui.commit(
+        &crate::shell::core_bar::view(&a, &o, SCREEN_W, 44.0),
+        SCREEN_W,
+        44.0,
+    );
+    // The same state again: nothing to send.
+    let same = ui.commit(
+        &crate::shell::core_bar::view(&a, &o, SCREEN_W, 44.0),
+        SCREEN_W,
+        44.0,
+    );
+    assert!(same.is_empty(), "an unchanged bar sends nothing");
+    a.now += chrono::Duration::minutes(1);
+    let ops = ui
+        .commit(
+            &crate::shell::core_bar::view(&a, &o, SCREEN_W, 44.0),
+            SCREEN_W,
+            44.0,
+        )
+        .into_ops();
+    assert!(
+        matches!(ops.as_slice(), [Op::Content(_, Content::Text(t))] if t.text.contains("22")),
+        "a minute later only the clock's text changes: {ops:?}"
+    );
+}
+
+/// Keyboard-first (design call 2026-11-17): the control centre's sliders are reached with Tab and
+/// stepped with the keys, as GTK's and WAI-ARIA's are. (The test's state has no microphone or
+/// backlight, so the volume is the one shown.)
+#[test]
+fn the_control_centres_sliders_are_reached_and_stepped_from_the_keyboard() {
+    let a = app();
+    let view = crate::panels::core_view(&a, crate::panels::PanelKind::Control);
+    let mut ui = kestrel_ui::Ui::<crate::ui::core::Outbox>::new();
+    let _ = ui.commit(&view, crate::panels::PanelKind::Control.width(), 900.0);
+    let mut stepped = 0;
+    let mut seen = std::collections::HashSet::new();
+    let mut moved = ui.focus_first();
+    while moved {
+        let Some(at) = ui.focused() else {
+            break;
+        };
+        if !seen.insert(at) {
+            break;
+        }
+        if let Some(h) = ui.adjust() {
+            let mut out = crate::ui::core::Outbox::default();
+            h(&mut out, 0.05);
+            assert!(!out.messages.is_empty(), "a step changes something");
+            stepped += 1;
+        }
+        moved = ui.focus_step(true);
+    }
+    assert!(stepped >= 1, "the volume slider is reached and stepped");
+}
+
+/// Keyboard-first: in Settings › Bar every module can be moved without the pointer: Tab reaches
+/// its grip, Enter opens its Side and Order row (the drag stays the pointer's way).
+#[test]
+fn every_bar_module_can_be_moved_from_the_keyboard() {
+    use crate::panels::settings;
+    let mut a = app();
+    let _ = a.open_settings();
+    let _ = crate::panels::update(
+        &mut a,
+        crate::panels::Message::Settings(settings::Message::Page(settings::Page::Bar)),
+    );
+    let view = {
+        let (p, cx) = crate::panels::cx::of(&a);
+        settings::core_window(&p.settings, &cx, 1100.0, 900.0)
+    };
+    let mut ui = kestrel_ui::Ui::<crate::ui::core::Outbox>::new();
+    let _ = ui.commit(&view, 1100.0, 900.0);
+    let mut picked = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut moved = ui.focus_first();
+    while moved {
+        let Some(at) = ui.focused() else {
+            break;
+        };
+        if !seen.insert(at) {
+            break;
+        }
+        if let Some((h, _)) = ui.activate() {
+            let mut out = crate::ui::core::Outbox::default();
+            h(&mut out);
+            for m in out.messages {
+                if let Message::Panel(crate::panels::Message::Settings(
+                    settings::Message::BarPick(Some(id)),
+                )) = m
+                {
+                    picked.insert(id);
+                }
+            }
+        }
+        moved = ui.focus_step(true);
+    }
+    for id in a
+        .config
+        .bar
+        .left
+        .iter()
+        .chain(&a.config.bar.center)
+        .chain(&a.config.bar.right)
+    {
+        assert!(
+            picked.contains(id),
+            "{id} cannot be picked from the keyboard: {picked:?}"
+        );
+    }
+}
+
+/// A player that goes is forgotten: what it reported and what was shown of its artwork. A
+/// browser's player is named by its process, so each one started added a name for good.
+#[test]
+fn a_player_gone_leaves_nothing_behind() {
+    use crate::services::mpris;
+    let mut app = app();
+    let player = |bus: &str| mpris::Player {
+        bus: bus.into(),
+        title: "Song".into(),
+        ..Default::default()
+    };
+    let media = |buses: &[&str]| {
+        Message::Media(mpris::State {
+            players: buses.iter().map(|b| player(b)).collect(),
+        })
+    };
+    let names = |m: &HashMap<String, Option<String>>| {
+        let mut v: Vec<String> = m.keys().cloned().collect();
+        v.sort();
+        v
+    };
+    for pid in 0..20 {
+        let browser = format!("org.mpris.MediaPlayer2.chromium.instance{pid}");
+        let _ = super::update(&mut app, media(&["org.mpris.MediaPlayer2.mpv", &browser]));
+    }
+    let _ = super::update(&mut app, media(&["org.mpris.MediaPlayer2.mpv"]));
+    assert_eq!(names(&app.reported_art), ["org.mpris.MediaPlayer2.mpv"]);
+    assert_eq!(names(&app.settled_art), ["org.mpris.MediaPlayer2.mpv"]);
+}
+
+/// The network as NetworkManager says it: on Wi-Fi `ssid`, connection `primary`, reaching
+/// `reach`.
+fn net_now(app: &mut App, ssid: &str, primary: &str, reach: network::Connectivity) {
+    app.net = network::State {
+        available: true,
+        link: network::Link::Wifi,
+        ssid: (!ssid.is_empty()).then(|| ssid.to_string()),
+        connectivity: reach,
+        primary: primary.into(),
+        check_uri: Some("http://ping.archlinux.org/nm-check.txt".into()),
+        ..network::State::default()
+    };
+    app.captive_portal();
+}
+
+#[test]
+fn a_sign_in_page_is_offered_once_per_connection_and_goes_once_online() {
+    use network::Connectivity::{Full, Limited, Portal};
+    let mut app = app();
+    net_now(&mut app, "Hotel", "/ac/1", Limited);
+    assert!(app.notifications.is_empty());
+    net_now(&mut app, "Hotel", "/ac/1", Portal);
+    assert_eq!(app.notifications.len(), 1);
+    let n = &app.notifications[0];
+    assert_eq!(n.summary, "Sign in to Hotel");
+    assert_eq!(
+        n.actions,
+        [(
+            "kestrel-portal:http://ping.archlinux.org/nm-check.txt".to_string(),
+            "Sign in".to_string()
+        )]
+    );
+    // Asked again by NetworkManager on the same connection: still one.
+    net_now(&mut app, "Hotel", "/ac/1", Limited);
+    net_now(&mut app, "Hotel", "/ac/1", Portal);
+    assert_eq!(app.notifications.len(), 1);
+    // Through to the internet: it goes, and is not offered again on that connection.
+    net_now(&mut app, "Hotel", "/ac/1", Full);
+    assert!(app.notifications.is_empty());
+    net_now(&mut app, "Hotel", "/ac/1", Portal);
+    assert!(app.notifications.is_empty());
+    // A new connection (joined again) asks again; leaving it takes the note away.
+    net_now(&mut app, "Hotel", "/ac/2", Portal);
+    assert_eq!(app.notifications.len(), 1);
+    net_now(&mut app, "", "", network::Connectivity::None);
+    assert!(app.notifications.is_empty());
+}
+
+#[test]
+fn wifi_bars_light_up_one_by_one_on_connecting() {
+    let mut app = app();
+    app.born = Instant::now() - Duration::from_secs(10);
+    let off = network::State {
+        available: true,
+        ..network::State::default()
+    };
+    let _ = super::update(&mut app, Message::Net(Box::new(off.clone())));
+    assert!(app.wifi_lit.is_none());
+    let on = network::State {
+        link: network::Link::Wifi,
+        strength: 90,
+        ..off
+    };
+    let _ = super::update(&mut app, Message::Net(Box::new(on)));
+    let t = app.wifi_lit.expect("lighting up");
+    // Rewound a little past one step: the first bar is lit, not yet the signal it has.
+    let step = crate::motion::secs(crate::theme::tok::WIFI_STEP);
+    app.wifi_lit = Some(t - Duration::from_secs_f32(step * 1.5));
+    assert_eq!(
+        crate::modules::network::lit(&app),
+        Some(crate::ui::Icon::Wifi1)
+    );
+    app.wifi_lit = Some(t - Duration::from_secs_f32(step * 10.0));
+    assert_eq!(crate::modules::network::lit(&app), None);
+}
+
+// --- one sync per turn, only what changed (finding 1 of docs/research/AUDIT-2026-11-30.md) ---
+
+/// One turn of the runtime's loop: every message handled, what each asks for at once handled
+/// after it, then one sync; again while the sync queued more (as `kestrel_runtime`'s loop).
+fn turn(app: &mut App, msgs: Vec<Message>) {
+    let mut queue: std::collections::VecDeque<Message> = msgs.into();
+    for _ in 0..16 {
+        while let Some(m) = queue.pop_front() {
+            queue.extend(super::update(app, m).ready());
+        }
+        queue.extend(super::sync(app).ready());
+        if queue.is_empty() {
+            return;
+        }
+    }
+}
+
+/// The pointer moved to (`x`, `y`) on surface `id`.
+fn moved(id: SurfaceId, x: f32, y: f32) -> Message {
+    let at = kestrel_runtime::Point::new(x, y);
+    Message::CoreInput(
+        id,
+        kestrel_runtime::Event::Mouse(kestrel_runtime::mouse::Event::CursorMoved { position: at }),
+        Some(at),
+    )
+}
+
+/// The shell on two screens with both bars and Settings drawn headlessly, every view committed
+/// once.
+fn drawn() -> (App, tokio::runtime::Runtime) {
+    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    let mut app = app();
+    {
+        let _in = rt.enter();
+        let _ = app.open_settings();
+        let size = (SCREEN_W as u32, super::BAR_SURFACE as u32);
+        let bars: Vec<_> = app.outputs.iter().map(|o| (o.bar, o.id)).collect();
+        for (bar, out) in bars {
+            app.bar_host.headless(bar, out, size);
+        }
+        let settings = app.settings_window.expect("Settings asked for");
+        app.windows.headless(settings, (980, 660));
+        turn(&mut app, Vec::new());
+    }
+    (app, rt)
+}
+
+/// The views committed so far: the bars', Settings'.
+fn commits(app: &App) -> (u64, u64) {
+    (app.bar_host.commits(), app.windows.commits())
+}
+
+/// Two neighbouring places across the middle of the first bar where the pointer lands on
+/// different things (what it is over changes between them), each 2 px wide at least.
+fn bar_spots(app: &App) -> ((f32, f32), (f32, f32)) {
+    let bar = app.outputs[0].bar;
+    let y = tok::BAR / 2.0;
+    let hit = |x: f32| app.bar_host.hit(bar, x, y);
+    let x = (0..SCREEN_W as i32 - 8)
+        .map(|x| x as f32)
+        .find(|&x| {
+            let (a, b, c, d) = (hit(x), hit(x + 2.0), hit(x + 6.0), hit(x + 8.0));
+            a == b && b != c && c == d
+        })
+        .expect("two different things side by side on the bar");
+    ((x, y), (x + 7.0, y))
+}
+
+#[test]
+fn a_hundred_pointer_moves_that_change_no_hover_rebuild_nothing() {
+    let (mut app, rt) = drawn();
+    let _in = rt.enter();
+    let bar = app.outputs[0].bar;
+    let (here, there) = bar_spots(&app);
+    // The pointer arrives (whatever that shows).
+    turn(&mut app, vec![moved(bar, here.0, here.1)]);
+    let before = commits(&app);
+    let syncs = app.syncs;
+    // 100 moves over the same thing, each its own turn (the worst case: never coalesced).
+    for i in 0..100 {
+        turn(
+            &mut app,
+            vec![moved(bar, here.0 + (i % 3) as f32, here.1 + (i % 2) as f32)],
+        );
+    }
+    assert_eq!(
+        commits(&app),
+        before,
+        "the hover never changed: nothing built"
+    );
+    assert_eq!(app.syncs, syncs, "and no sync had work");
+    // Onto the next thing: that bar again (its hover look); the other bar not.
+    turn(&mut app, vec![moved(bar, there.0, there.1)]);
+    let after = commits(&app);
+    assert!(after.0 > before.0, "the new hover is shown");
+    // Moving within it: nothing again.
+    for i in 0..100 {
+        turn(
+            &mut app,
+            vec![moved(bar, there.0 + (i % 2) as f32, there.1)],
+        );
+    }
+    assert_eq!(commits(&app), after);
+}
+
+#[test]
+fn a_hundred_messages_in_one_turn_are_one_sync() {
+    let (mut app, rt) = drawn();
+    let _in = rt.enter();
+    let before = commits(&app);
+    let syncs = app.syncs;
+    // A burst read in one turn (`Ports` is not narrowed: every view): each message handled,
+    // the views built once.
+    turn(
+        &mut app,
+        (0..100).map(|_| Message::Ports(Vec::new())).collect(),
+    );
+    let after = commits(&app);
+    assert_eq!(app.syncs - syncs, 1, "one sync for the turn");
+    assert_eq!(after.0 - before.0, 2, "each bar once");
+    assert_eq!(after.1 - before.1, 1, "Settings once");
+}
+
+#[test]
+fn ticks_rebuild_only_what_shows_them() {
+    let (mut app, rt) = drawn();
+    let _in = rt.enter();
+    let before = commits(&app);
+    // A second (the clock shows seconds): the bars, never Settings (it was, every second).
+    for _ in 0..10 {
+        turn(&mut app, vec![Message::Second]);
+    }
+    let after = commits(&app);
+    assert_eq!(after.0 - before.0, 20, "both bars, each second");
+    assert_eq!(after.1, before.1, "Settings not once");
+    // The system's load read again, unchanged: nothing; changed: the bars.
+    let s = app.system;
+    turn(&mut app, vec![Message::System(s)]);
+    assert_eq!(commits(&app), after);
+    let busier = crate::services::system::State {
+        cpu: s.cpu.wrapping_add(7),
+        ..s
+    };
+    turn(&mut app, vec![Message::System(busier)]);
+    assert_eq!(commits(&app).0 - after.0, 2);
+    assert_eq!(commits(&app).1, after.1);
+}
+
+#[test]
+fn a_window_retitled_in_the_background_leaves_the_bars_alone() {
+    let (mut app, rt) = drawn();
+    let _in = rt.enter();
+    let window = |title: &str| hyprland::Window {
+        address: "0x1".into(),
+        class: "kitty".into(),
+        title: title.into(),
+        workspace: 1,
+        ..Default::default()
+    };
+    let mut s = app.hypr.clone();
+    s.windows = vec![window("make")];
+    turn(&mut app, vec![Message::Hypr(s.clone())]);
+    let before = commits(&app);
+    // A terminal's title changes with every command it runs.
+    for i in 0..50 {
+        s.windows = vec![window(&format!("make {i}"))];
+        turn(&mut app, vec![Message::Hypr(s.clone())]);
+    }
+    let after = commits(&app);
+    assert_eq!(after.0, before.0, "the bars show no window titles");
+    assert_eq!(after.1 - before.1, 50, "Settings › Windows lists them");
+    // The same state again: nothing at all.
+    turn(&mut app, vec![Message::Hypr(s.clone())]);
+    assert_eq!(commits(&app), after);
+    // The workspace changes: everything that shows it.
+    s.active = vec![("DP-1".into(), 2)];
+    turn(&mut app, vec![Message::Hypr(s)]);
+    assert_eq!(commits(&app).0 - after.0, 2);
 }

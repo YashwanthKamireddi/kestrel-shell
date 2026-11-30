@@ -180,6 +180,34 @@ pub fn type_of(path: &Path) -> String {
     }
 }
 
+/// What a type is called, in words ("JPEG image", "Rust source code"): the untranslated
+/// `<comment>` of its entry in the shared MIME database (`mime/<type>.xml`), as GIO's
+/// `g_content_type_get_description` reads it. One small file read: off the UI thread.
+pub fn describe(mime: &str) -> Option<String> {
+    let mime = db().aliases.get(mime).map_or(mime, String::as_str);
+    // A type is two plain names: nothing that could leave the folder.
+    if mime.contains("..") || mime.split('/').count() != 2 {
+        return None;
+    }
+    crate::xdg::data_all().into_iter().find_map(|dir| {
+        let xml = std::fs::read_to_string(dir.join("mime").join(format!("{mime}.xml"))).ok()?;
+        comment(&xml)
+    })
+}
+
+/// The first `<comment>` without a language in a MIME type's XML entry, its entities read.
+fn comment(xml: &str) -> Option<String> {
+    let body = xml.split("<comment>").nth(1)?.split("</comment>").next()?;
+    let words = body
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    let words = words.trim();
+    (!words.is_empty()).then(|| words.to_string())
+}
+
 /// `mime`, then its parents, breadth first (an app for `text/plain` opens `text/rust`).
 fn with_parents(mime: &str) -> Vec<String> {
     let db = db();
@@ -295,6 +323,15 @@ pub fn command(target: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_types_name_is_its_untranslated_comment() {
+        let xml = "<mime-type type=\"text/x-c\">\n  <!--made-->\n  <comment>C &amp; C++ \
+                   source</comment>\n  <comment xml:lang=\"de\">C-Quelltext</comment>";
+        assert_eq!(comment(xml).as_deref(), Some("C & C++ source"));
+        assert_eq!(comment("<mime-type/>"), None);
+        assert_eq!(describe("../../etc/passwd"), None);
+    }
 
     fn m(p: &str, n: &str) -> bool {
         glob_match(

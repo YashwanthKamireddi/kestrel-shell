@@ -40,20 +40,15 @@ pub fn cached_weather() -> Option<Weather> {
     serde_json::from_slice(&std::fs::read(weather_file()?).ok()?).ok()
 }
 
-/// Keeps `w` for the next start (written off the caller's thread).
+/// Keeps `w` for the next start. Blocking (file I/O): the shell runs it on its disk writer, so
+/// two readings land in the order they came.
 pub fn keep_weather(w: &Weather) {
     let (Some(f), Ok(bytes)) = (weather_file(), serde_json::to_vec(w)) else {
         return;
     };
-    std::thread::spawn(move || {
-        if let Some(d) = f.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let tmp = f.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &f);
-        }
-    });
+    if let Err(e) = crate::files::write_atomic(&f, &bytes) {
+        log::warn!("weather cache: {e}");
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]

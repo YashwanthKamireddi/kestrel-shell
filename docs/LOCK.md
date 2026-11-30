@@ -1,8 +1,9 @@
 # kestrel's lock screen (`kestrel lock`)
 
-Status (2026-11-18): code and unit tests written. **Not tried on a compositor yet, not used on
-the desktop.** hyprlock stays the lock screen until it has passed the rig steps below and the user
-has switched it himself.
+Status (2026-11-23): **in daily use** as the session's lock screen. Passed every rig step below
+(keys, wrong password, Caps Lock line, unlock, kill -9 while locked stays locked, a second lock
+refused, an output added and removed while locked); hypridle's `lock_cmd` is `kestrel lock`
+(Super+L, idle and sleep all go through it). hyprlock stays installed as the TTY recovery below.
 
 ## What it is
 
@@ -16,7 +17,7 @@ state.toml and the wallpaper's file (both read only).
 | State | `src/lock/state.rs` | typed input, attempts, the message shown, when it may unlock. Pure, unit tested |
 | Password | `src/lock/secret.rs` | one fixed 511-byte buffer, never reallocated, wiped on clear, submit and drop |
 | PAM | `src/lock/pam.rs` | `pam_start` / `pam_authenticate` / `pam_setcred(REFRESH)` / `pam_end`, the conversation |
-| Session lock | `vendor/iced_layershell` patch 26 | ext-session-lock-v1 on SCTK 0.20's `session_lock` (vendor/README.md) |
+| Session lock | `crates/kestrel-runtime` (`task::lock_session`, `new_lock_surface`, `unlock_session`) | ext-session-lock-v1 on SCTK 0.20's `session_lock` |
 
 ### How locking works (ext-session-lock-v1)
 
@@ -58,28 +59,44 @@ any (pam_faillock: "The account is locked due to 3 failed logins", "(9 minutes l
 unlock)"). The message stays until the next key, then you can try again. While a check runs,
 typing waits; **Esc gives up on that check** (its answer is then ignored), so a PAM module
 that never answers can never leave the screen unusable. A Caps Lock line shows while Caps Lock
-is on (the compositor's own modifier state, vendor patch 26).
+is on (the compositor's own modifier state, `keyboard::Modifiers::caps_lock`).
 
 ### Look
 
-The wallpaper (the shell's screen-sized cached copy, else the file itself), scaled down to
-480 px wide, Gaussian-blurred and drawn stretched over the screen, under `base` at 45 %. With
-no wallpaper: plain `base`. A large clock (`text::HERO`, the bar's 24h/12h setting), the date,
-the user's full name (from the password database, else the login name), the password field
-(a `raised` pill with a dot per character) and two status lines of fixed height, so nothing
-moves. Colours are the shell's scheme. Until the wallpaper is ready (a few tens of ms on a
-cache hit) the first frame is plain `base`: the lock never waits for a file.
+One centred column, nothing in the corners, as macOS's and iOS's lock screens (the pick B from
+a picture, 2026-11-28; the take with a status pill top right, an account picture and power
+buttons bottom right read as scattered). Pills are the bar's glass (`glass`).
 
-### Never blocking, no network
+- At the top, one line: the date, the weather the shell last read (its picture, as the bar's),
+  Wi-Fi and the battery.
+- Under it a large clock in Rubik Light (`theme::CLOCK_FONT`, a 6 KB cut of the shell's
+  typeface: digits, ":" and AM/PM; the bar's 24h/12h setting), then the music when something
+  plays: one quiet pill in the lock's glass (cover, title over artist, previous, play/pause and
+  next as plain round buttons; no accent block, no wash of the cover's colour); it fades in and
+  out.
+- Near the bottom the password field (a dot per character, each popping in on the shell's
+  symbol spring; the sent dots stay, dimmed, while the password is checked; the placeholder and
+  the dots cross-fade in one place; a wrong password's red edge fades in; Enter as a round
+  button that fades in and sends it, as the key does) and one
+  line under it for what went wrong, else "Caps Lock is on" (fixed height: nothing moves).
+- No account picture, keyboard layout or power buttons: one user, one layout; the machine
+  sleeps by its lid and keys.
+
+The first frame waits for the wallpaper (at most `HOLD`).
+
+### Never blocking; nothing outside on the password's path
 
 - PAM runs on a blocking thread (`tokio::task::spawn_blocking`): pam_unix waits about 2 s after
   a wrong password (its fail delay).
 - The wallpaper is read, scaled and blurred on another blocking thread.
+- The status line and the music come from the shell's own readers (UPower, NetworkManager,
+  MPRIS; covers decoded off the UI thread), all in the background: each may fail, stall or vanish without touching the password, which needs
+  only the compositor and PAM.
 - The clock ticks once a second; a surface is redrawn only when something visible changed
   (`redraw_key`: once a minute when idle).
 - Before locking it reads two small files (config, state.toml) and the password database
   entry, the same as the prompt process at start.
-- No network, no D-Bus: nothing but the compositor, PAM and those files. (PAM's modules are the
+- No network: nothing on the password's path but the compositor, PAM and those files. (PAM's modules are the
   system's own.)
 
 ### The password in memory
@@ -92,8 +109,8 @@ cache hit) the first frame is plain `base`: the lock never waits for a file.
   The conversation answers the first password prompt once; any later prompt is refused, so a
   module that asks again cannot loop (swaylock guards the same way for pam_systemd_home).
 - Never logged: `Secret`, the key messages and the lock state all print as `..`.
-- Not covered (known): the compositor and libxkbcommon see every key; iced's key event
-  carries the character briefly (a small inline string, not wiped); the process is not
+- Not covered (known): the compositor and libxkbcommon see every key; the runtime's key
+  event carries the character briefly (a small inline string, not wiped); the process is not
   `mlock`ed, so a page could be swapped out.
 
 ## PAM service
@@ -159,6 +176,10 @@ nested compositor and the lock with it; the real desktop is never locked.
    (a 10-minute lockout of your account everywhere), so type it right, once.
 
 ## How hypridle would start it
+
+(kestrel's own idle manager, `kestrel idle`, replaces hypridle once switched to: it starts the
+lock as the transient unit `kestrel-lock.service` on logind's `Lock`, holds sleep until the
+lock shows and sets `LockedHint`; docs/IDLE.md.)
 
 Not changed: hypridle's config is yours. When you decide to switch, in
 `~/.config/hypr/hypridle.conf`:

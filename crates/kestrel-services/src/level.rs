@@ -151,6 +151,16 @@ pub fn latest() -> Bands {
     LATEST.lock().map(|b| *b).unwrap_or_default()
 }
 
+/// Called after each new reading (set once; later calls are ignored): whoever draws from
+/// `latest` is told there is news, with no message through the shell's update (the shell wakes
+/// the render threads whose bars follow the sound).
+static ON_READING: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what is called after each new reading (see `ON_READING`).
+pub fn on_reading(f: fn()) {
+    let _ = ON_READING.set(f);
+}
+
 /// Listens while polled, keeping `latest()` current; yields nothing.
 pub fn stream() -> impl Stream<Item = Bands> {
     crate::stream::channel(4, async |_out| {
@@ -168,6 +178,9 @@ pub fn stream() -> impl Stream<Item = Bands> {
         while let Some(v) = rx.next().await {
             if let Ok(mut b) = LATEST.lock() {
                 *b = v;
+            }
+            if let Some(f) = ON_READING.get() {
+                f();
             }
         }
     })

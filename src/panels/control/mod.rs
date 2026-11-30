@@ -7,13 +7,8 @@ use crate::app::Change;
 use crate::services::{audio, network, power, toggles};
 use crate::theme::tok;
 use crate::theme::{self, Scheme, text};
-use crate::ui::slider::slider;
-use crate::ui::{
-    self, Icon, card, empty, icon, icon_button, label, label_w, list_row, subpage_header, switch,
-    tile,
-};
-use iced::widget::{Space, container, row, text_input};
-use iced::{Alignment, Element, Length, Task};
+use crate::ui::{self, Icon};
+use kestrel_runtime::Task;
 
 type Action = Act<Message>;
 
@@ -25,17 +20,14 @@ mod main;
 mod night;
 mod power_page;
 mod quiet;
-mod sound;
+pub mod sound;
 mod vpn;
 mod wifi;
 pub use bt_page::*;
 use main::*;
-use night::*;
-use power_page::*;
+pub use main::{TILES, chosen};
 pub use quiet::*;
 pub use sound::*;
-use vpn::*;
-use wifi::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -50,6 +42,8 @@ pub enum Page {
     Tailscale,
     /// Do not disturb: for how long.
     Quiet,
+    /// Caffeine: for how long.
+    Awake,
     /// A Wi-Fi network's details (`State::network`).
     Network,
     /// Joining a network that does not announce its name.
@@ -62,6 +56,11 @@ pub struct State {
     /// The Wi-Fi list's order while its page is open (ssids): sorted fresh on opening, then
     /// kept, so a rescan never moves the row under the pointer; new networks join at the end.
     pub wifi_order: Vec<String>,
+    /// Every network the open Wi-Fi page has shown, as last reported: one a scan misses for a
+    /// moment keeps its row until the page opens again (its rows below jumped up, and a
+    /// click landed on the network that slid under the pointer, 2026-11-21), as macOS's Wi-Fi
+    /// menu keeps its rows.
+    pub wifi_seen: Vec<network::Network>,
     /// The same for Bluetooth's nearby devices (paths): found ones join at the end.
     pub nearby_order: Vec<String>,
     /// Network waiting for a password: (ssid, access point, typed text).
@@ -92,10 +91,18 @@ impl State {
     /// The Wi-Fi networks or nearby devices changed: the lists keep their rows where they
     /// are; found ones join at the end (called by the shell after each report).
     pub fn lists_changed(&mut self, net: &network::State, bt: &crate::services::bluetooth::State) {
-        keep_order(
-            &mut self.wifi_order,
-            net.networks.iter().map(|n| n.ssid.as_str()),
-        );
+        // Rows stay: found ones join at the end, missed ones keep their place (`wifi_seen`),
+        // while the page is open (opening it starts afresh).
+        let open = self.page == Page::Wifi || self.page == Page::Network;
+        for n in net.networks.iter().filter(|_| open) {
+            match self.wifi_seen.iter_mut().find(|s| s.ssid == n.ssid) {
+                Some(s) => *s = n.clone(),
+                None => self.wifi_seen.push(n.clone()),
+            }
+            if !self.wifi_order.contains(&n.ssid) {
+                self.wifi_order.push(n.ssid.clone());
+            }
+        }
         keep_order(
             &mut self.nearby_order,
             bt.nearby.iter().map(|d| d.path.as_str()),
@@ -118,6 +125,8 @@ pub enum Message {
     Dnd,
     /// Do not disturb for this many minutes (0: until turned off; u64::MAX: until morning).
     DndFor(u64),
+    /// Caffeine for this many minutes (0: until turned off).
+    CaffeineFor(u64),
     NightLight,
     Caffeine,
     Profile,
@@ -190,13 +199,13 @@ pub enum Message {
     /// Read WARP's or the tailnet's state again (after a change to it).
     ReadWarp,
     ReadTailnet,
-    /// Start a tray app (a click on its icon), or open its menu (a right click).
-    TrayActivate(crate::services::tray::Item),
-    TrayMenu(crate::services::tray::Item),
     /// A header button: open a panel by name ("settings", "capture", "wallpaper").
     Toggle(&'static str),
     Lock,
 }
+
+/// An app playing or recording sound, in the Sound page's list.
+pub const AUDIO_APP_ICON: f32 = 24.0;
 
 /// Night light's range, warmest to coolest (kelvin).
 pub const WARMEST: f32 = 2500.0;
@@ -226,6 +235,7 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
                 Page::Bluetooth => st.nearby_order.clear(),
                 Page::Wifi => {
                     st.wifi_order.clear();
+                    st.wifi_seen = cx.net.networks.clone();
                     keep_order(
                         &mut st.wifi_order,
                         cx.net.networks.iter().map(|n| n.ssid.as_str()),
@@ -233,11 +243,6 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
                     return Act::Run(
                         Task::future(network::command(network::Command::Scan)).discard(),
                     );
-                }
-                Page::Hidden => {
-                    return Act::Run(Task::Iced(iced::widget::focus(iced::widget::Id::new(
-                        "hidden-name",
-                    ))));
                 }
                 Page::Tailscale => return read_tailnet(),
                 Page::Warp => return read_warp(),
@@ -319,6 +324,10 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
         }
         Message::NightLight => change(Change::NightLight),
         Message::Caffeine => change(Change::Caffeine),
+        Message::CaffeineFor(minutes) => {
+            st.page = Page::Main;
+            change(Change::CaffeineFor(minutes))
+        }
         Message::Profile => change(Change::NextProfile),
         Message::GameMode => change(Change::GameMode),
         // The page shows what WARP or Tailscale says once the change is done.
@@ -347,7 +356,7 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
             }
             // A new secured network: its password first (typed here).
             st.password = Some((n.ssid, n.ap, String::new()));
-            Act::Run(Task::Iced(iced::widget::focus(PASSWORD_ID.clone())))
+            Act::None
         }
         Message::Password(p) => {
             if let Some(pw) = &mut st.password {
@@ -450,10 +459,6 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
         Message::Balance(b) => change(Change::Balance(b)),
         Message::CardMode(card, profile) => change(Change::CardMode(card, profile)),
         Message::Sink(name) => change(Change::Sink(name)),
-        Message::TrayActivate(item) => Act::Run(
-            Task::future(crate::services::tray::activate(item.bus, item.path, false)).discard(),
-        ),
-        Message::TrayMenu(item) => Act::TrayMenu(item),
         // The gear opens Settings, or brings it forward: a toggle closed it when it was the
         // window in front (a click on a panel leaves the keyboard, and so the front window,
         // with the app), so pressing the gear made Settings vanish.
@@ -464,9 +469,6 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
         )),
     }
 }
-
-static PASSWORD_ID: std::sync::LazyLock<iced::widget::Id> =
-    std::sync::LazyLock::new(|| iced::widget::Id::new("wifi-password"));
 
 pub fn wifi_icon(n: &network::State) -> Icon {
     match n.link {
@@ -538,66 +540,11 @@ pub fn duration(secs: i64) -> String {
     }
 }
 
-pub fn view<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
-    let body = match st.page {
-        Page::Main => main_page(cx),
-        Page::Wifi => wifi_page(st, cx),
-        Page::Bluetooth => bt_page(st, cx),
-        Page::Output => output_page(st, cx),
-        Page::NightLight => night_page(st, cx),
-        Page::Quiet => quiet_page(cx),
-        Page::Power => power_page(cx),
-        Page::Warp => warp_page(st, cx),
-        Page::Tailscale => tailscale_page(st, cx),
-        Page::Network => network_page(st, cx),
-        Page::Hidden => hidden_page(st, cx),
-    };
-    // Never past the screen: at most the height under the bar (a few tall notifications, a
-    // screenshot's picture, ran the panel off the bottom edge); taller pages scroll.
-    let room = cx.screen.map_or(f32::INFINITY, |o| {
-        o.height - crate::theme::tok::BAR - 2.0 * tok::XL
-    });
-    // The main page keeps its tiles still; other pages scroll whole when taller than the
-    // screen.
-    if st.page == Page::Main {
-        return container(body).padding(tok::L).into();
-    }
-    container(crate::ui::smooth(
-        iced::widget::scrollable(container(body).padding(tok::L))
-            .height(Length::Shrink)
-            .direction(iced::widget::scrollable::Direction::Vertical(
-                iced::widget::scrollable::Scrollbar::new()
-                    .width(0)
-                    .scroller_width(0),
-            )),
-    ))
-    .max_height(room)
-    .into()
-}
-
 /// The control centre's own key: Left goes back from a page. Everything else is the shared
 /// keyboard (Tab and arrows between tiles and rows, Enter and Space press): None.
 pub fn key(st: &mut State, k: super::Key, cx: &Cx<'_>) -> Option<Action> {
     (st.page != Page::Main && k == super::Key::Left)
         .then(|| update(st, Message::Page(Page::Main), cx))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::short_names;
-
-    #[test]
-    fn strips_the_shared_controller_name() {
-        let n = short_names(
-            [
-                "Alder Lake PCH-P High Definition Audio Controller Speaker",
-                "Alder Lake PCH-P High Definition Audio Controller HDMI / DisplayPort 1 Output",
-                "AirPods",
-            ]
-            .into_iter(),
-        );
-        assert_eq!(n, vec!["Speaker", "HDMI / DisplayPort 1 Output", "AirPods"]);
-    }
 }
 
 #[cfg(test)]
@@ -635,4 +582,97 @@ pub fn in_order<'a, T>(items: &'a [T], order: &[String], key: impl Fn(&T) -> &st
     let mut v: Vec<&T> = items.iter().collect();
     v.sort_by_key(|i| order.iter().position(|k| k == key(i)).unwrap_or(usize::MAX));
     v
+}
+
+/// The control centre on kestrel's own core: the page's parts, arriving in turn when it opens
+/// (a new page's parts too); a page taller than the screen scrolls (the main page never: its
+/// tiles stay still).
+pub fn core_view(app: &crate::app::App) -> crate::ui::core::View {
+    use kestrel_ui::{col, el};
+    let (panels, cx) = super::cx::of(app);
+    let st = &panels.control;
+    let width = crate::theme::tok::PANEL_M - 2.0 * tok::L;
+    let (parts, gap) = match st.page {
+        Page::Main => (main::main_core(&cx, width), tok::L),
+        Page::Wifi => (wifi::wifi_core(st, &cx), tok::M),
+        Page::Bluetooth => (bt_page::bt_core(st, &cx), tok::M),
+        Page::Output => (sound::sound_core(st, &cx, width), tok::L),
+        Page::NightLight => (night::night_core(st, &cx, width), tok::L),
+        Page::Quiet => (quiet::quiet_core(&cx), tok::M),
+        Page::Awake => (quiet::awake_core(&cx), tok::M),
+        Page::Power => (power_page::power_core(&cx), tok::M),
+        Page::Warp => (vpn::warp_core(st, &cx), tok::S),
+        Page::Tailscale => (vpn::tailscale_core(st, &cx), tok::S),
+        Page::Network => (wifi::network_core(st, &cx), tok::M),
+        Page::Hidden => (wifi::hidden_core(st, &cx), tok::M),
+    };
+    // Keyed by page: a page's parts are its own (they arrive when it opens).
+    let page = format!("{:?}", st.page);
+    let body = col()
+        .key(format!("page-{page}"))
+        .w_full()
+        .gap(gap)
+        .glide(crate::ui::core::scroll_motion())
+        .children(
+            parts
+                .into_iter()
+                .map(|(key, e)| crate::ui::core::section(e, &format!("{page}-{key}"))),
+        );
+    if st.page == Page::Main {
+        return col().w_full().padding(tok::L, tok::L).child(body);
+    }
+    // Never past the screen: at most the height under the bar; taller pages scroll.
+    let room = cx.screen.map_or(f32::INFINITY, |o| {
+        o.height - crate::theme::tok::BAR - 2.0 * tok::XL
+    }) - 2.0 * tok::L;
+    col()
+        .w_full()
+        .padding(tok::L, tok::L)
+        .child(el().w_full().scroll(room).child(body))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_network_a_scan_misses_keeps_its_row() {
+        use crate::services::network::{Network, State as Net};
+        let net = |names: &[&str]| Net {
+            networks: names
+                .iter()
+                .map(|n| Network {
+                    ssid: (*n).to_string(),
+                    ..Network::default()
+                })
+                .collect(),
+            ..Net::default()
+        };
+        let bt = crate::services::bluetooth::State::default();
+        let mut st = super::State {
+            page: super::Page::Wifi,
+            ..super::State::default()
+        };
+        st.lists_changed(&net(&["home", "cafe", "phone"]), &bt);
+        // The next scan misses "cafe" and finds "office": nothing moves, "office" joins last.
+        st.lists_changed(&net(&["home", "phone", "office"]), &bt);
+        let rows: Vec<&str> = super::in_order(&st.wifi_seen, &st.wifi_order, |w| &w.ssid)
+            .iter()
+            .map(|w| w.ssid.as_str())
+            .collect();
+        assert_eq!(rows, ["home", "cafe", "phone", "office"]);
+    }
+
+    use super::short_names;
+
+    #[test]
+    fn strips_the_shared_controller_name() {
+        let n = short_names(
+            [
+                "Alder Lake PCH-P High Definition Audio Controller Speaker",
+                "Alder Lake PCH-P High Definition Audio Controller HDMI / DisplayPort 1 Output",
+                "AirPods",
+            ]
+            .into_iter(),
+        );
+        assert_eq!(n, vec!["Speaker", "HDMI / DisplayPort 1 Output", "AirPods"]);
+    }
 }

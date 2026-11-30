@@ -1,10 +1,12 @@
 accessibility accessibility_new
 activity monitoring
 air air
+alarm alarm
 app-window web_asset
 arrow-down-to-line download
 arrow-left arrow_back
 audio-lines graphic_eq
+ban block
 battery battery_5_bar
 battery-charging battery_charging_full
 battery-frame-1 battery_android_frame_1
@@ -65,6 +67,8 @@ ellipsis more_horiz
 file description
 flame local_fire_department
 folder folder
+fullscreen-exit fullscreen_exit
+fullscreen fullscreen
 gamepad-2 sports_esports
 gauge speed
 git-branch account_tree
@@ -73,6 +77,7 @@ grip drag_indicator
 hard-drive hard_drive
 headphones headphones
 house home
+hourglass hourglass_bottom
 humidity humidity_percentage
 image crop_original
 info info
@@ -90,10 +95,12 @@ monitor desktop_windows
 moon brightness_2
 moon-star bedtime
 mouse mouse
+move move_item
 music audiotrack
 network lan
 package package_2
 pause pause
+picture-in-picture picture_in_picture
 pin keep
 pin-off keep_off
 plane flight
@@ -146,3 +153,9 @@ wifi-off wifi_off
 wifi-zero signal_wifi_0_bar
 x clear
 zap bolt
+pipette colorize
+upload upload
+trash delete
+pencil edit
+copy content_copy
+list view_list

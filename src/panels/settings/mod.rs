@@ -7,11 +7,11 @@ use super::action::Action as Act;
 use super::cx::Cx;
 use crate::app::Change;
 use crate::config::{self, BarStyle};
+use crate::theme::Color;
 use crate::theme::tok;
 use crate::theme::{self, Scheme, text};
-use crate::ui::{self, Icon, control, icon, label, label_w};
-use iced::widget::{container, row, text_input};
-use iced::{Alignment, Color, Element, Length, Task};
+use crate::ui::{self, Icon};
+use kestrel_runtime::Task;
 
 // One file per page (its view and the helpers only it uses); this file keeps the state,
 // messages, update, the window's frame and the pieces every page shares.
@@ -26,6 +26,7 @@ mod defaults;
 mod developer;
 mod displays;
 mod keyboard;
+mod kit;
 mod load;
 mod mouse;
 mod network;
@@ -40,6 +41,7 @@ mod startup;
 mod storage;
 mod update;
 mod updates;
+mod usage;
 mod view;
 mod weather;
 mod windows;
@@ -68,6 +70,7 @@ use startup::*;
 use storage::*;
 pub use update::*;
 use updates::*;
+use usage::*;
 pub use view::*;
 use weather::*;
 use windows::*;
@@ -78,10 +81,6 @@ type Action = Act<Message>;
 pub fn dragging(st: &State) -> bool {
     st.bar_drag.is_some()
 }
-
-/// Settings' window content: Tab moves only inside it.
-pub static ROOT: std::sync::LazyLock<iced::widget::Id> =
-    std::sync::LazyLock::new(|| iced::widget::Id::new("kestrel-settings-root"));
 
 const SIDEBAR: f32 = 196.0;
 /// The pages' reading width, however wide the window (rows stretched over a screen read badly).
@@ -104,6 +103,7 @@ pub enum Page {
     Windows,
     Notifications,
     Privacy,
+    ScreenTime,
     Startup,
     Updates,
     Storage,
@@ -118,9 +118,15 @@ pub enum Page {
     About,
 }
 
+/// Every page, in the sidebar's order (the screen checks draw each).
+#[cfg(test)]
+pub fn every_page() -> Vec<Page> {
+    SHELL.iter().chain(SYSTEM.iter()).copied().collect()
+}
+
 /// The shell's pages, then the system's (under their own heading in the sidebar).
 const SHELL: [Page; 4] = [Page::Bar, Page::Appearance, Page::Time, Page::Plugins];
-const SYSTEM: [Page; 20] = [
+const SYSTEM: [Page; 21] = [
     Page::Network,
     Page::Bluetooth,
     Page::Account,
@@ -129,6 +135,7 @@ const SYSTEM: [Page; 20] = [
     Page::Windows,
     Page::Notifications,
     Page::Privacy,
+    Page::ScreenTime,
     Page::Startup,
     Page::Updates,
     Page::Storage,
@@ -185,12 +192,17 @@ impl Page {
             Page::Sound => "audio volume speakers headphones microphone mic output input alerts",
             Page::Displays => "monitor screen resolution refresh rate scale mirror night light",
             Page::Windows => "gaps blur rounding border shadows rules tiling focus",
-            Page::Notifications => "do not disturb dnd alerts banners quiet",
+            Page::Notifications => {
+                "do not disturb dnd alerts banners quiet sharing screen mirror disk services health"
+            }
             Page::Privacy => "lock screen recent files clipboard history",
             Page::Startup => "autostart login apps launch at start",
             Page::Updates => "upgrade packages firmware bios",
             Page::Storage => "disk space drive",
-            Page::Power => "battery lid sleep suspend charging power button",
+            Page::ScreenTime => "screen time usage apps hours week",
+            Page::Power => {
+                "battery lid sleep suspend charging power button mode saver brightness plugged"
+            }
             Page::Access => "accessibility zoom magnifier colour filters greyscale mono",
             Page::Keyboard => "layout language typing input method repeat",
             Page::Shortcuts => "keybinds hotkeys keys bindings",
@@ -219,6 +231,7 @@ impl Page {
             Page::Startup => "Startup apps",
             Page::Updates => "Updates",
             Page::Storage => "Storage",
+            Page::ScreenTime => "Screen time",
             Page::Power => "Power",
             Page::Access => "Accessibility",
             Page::Keyboard => "Keyboard",
@@ -247,6 +260,7 @@ impl Page {
             Page::Startup => Icon::Rocket,
             Page::Updates => Icon::Package,
             Page::Storage => Icon::HardDrive,
+            Page::ScreenTime => Icon::Hourglass,
             Page::Power => Icon::Battery,
             Page::Access => Icon::Accessibility,
             Page::Keyboard => Icon::Keyboard,
@@ -260,8 +274,13 @@ impl Page {
     }
 }
 
-static SEARCH_ID: std::sync::LazyLock<iced::widget::Id> =
-    std::sync::LazyLock::new(|| iced::widget::Id::new("settings-search"));
+/// The app icons in Settings' lists: notifications (an app per row) and window rules.
+pub const NOTIFIER_ICON: f32 = 18.0;
+pub const RULE_ICON: f32 = 20.0;
+/// An app beside its name: Default apps and Startup apps (`defaults::app_chip_core`).
+pub const APP_CHIP_ICON: f32 = 18.0;
+/// An app playing or recording sound, in the Sound page's lists.
+pub const AUDIO_APP_ICON: f32 = 20.0;
 
 #[derive(Default)]
 pub struct State {
@@ -378,6 +397,8 @@ pub struct State {
     idle: Vec<(crate::services::idle::Step, Option<u64>)>,
     /// The idle step whose list of times is open.
     idle_open: Option<crate::services::idle::Step>,
+    /// A power source's brightness while its slider moves (on battery, 0 to 1): kept when let go.
+    source_light: Option<(bool, f32)>,
     /// Displays as shown (and applied), the layout last kept, and a change waiting to be kept
     /// (its number and when it reverts by itself).
     displays: Vec<crate::services::displays::Display>,
@@ -420,6 +441,8 @@ pub struct State {
     preloaded: bool,
     /// Filesystems and plugged-in drives (Storage).
     volumes: Vec<crate::services::disks::Volume>,
+    /// Screen time's last six days (date, seconds), oldest first.
+    usage_week: Vec<(chrono::NaiveDate, u32)>,
     /// Pending updates (None while checking).
     updates: Option<Vec<crate::services::updates::Package>>,
     layout_query: String,
@@ -523,12 +546,11 @@ pub const KEEP_SECS: u64 = 15;
 pub enum Message {
     Page(Page),
     Query(String),
-    /// The window's first frame: its widgets exist, so its search can take the focus (asked
-    /// for with the window's creation, the focus found no widget and went nowhere).
-    Shown,
     Style(BarStyle),
     Workspaces(i64),
     ThemeApps(bool),
+    /// Draw on the GPU (`config.gpu`).
+    Gpu(bool),
     Material(crate::config::Material),
     City(String),
     SubmitCity,
@@ -608,6 +630,8 @@ pub enum Message {
     StartupAdd(String),
     Updates(Vec<crate::services::updates::Package>),
     Volumes(Vec<crate::services::disks::Volume>),
+    /// Screen time's last six days (date, seconds), oldest first.
+    UsageWeek(Vec<(chrono::NaiveDate, u32)>),
     Usage(u64, Vec<(std::path::PathBuf, u64)>),
     Account((String, String, bool)),
     FullName(Option<String>),
@@ -630,7 +654,12 @@ pub enum Message {
     SoundOpt(&'static str, toml_edit::Value),
     /// Open (or close) a Sound chooser.
     SoundPick(Option<String>),
-    Binds(Vec<(String, Vec<crate::services::hyprland::Bind>)>),
+    /// Hyprland's binds, and the shortcuts kept in config.toml as read by the disk writer
+    /// (None: not read, the list stays as it is).
+    Binds(
+        Vec<(String, Vec<crate::services::hyprland::Bind>)>,
+        Option<Vec<crate::hypr_settings::Shortcut>>,
+    ),
     Record(bool),
     /// Keys pressed while recording ("SUPER + T").
     Recorded(String),
@@ -645,6 +674,8 @@ pub enum Message {
     QuietOpen(Option<u8>),
     /// An app's notifications: shown (0), quiet (1: no banner) or off (2).
     NotifyRule(String, u8),
+    /// The control centre's tiles, in order (`[control] tiles`).
+    Tiles(Vec<String>),
     /// Network: the primary connection (path, name, IP settings) and the hotspot, read.
     NetRead(
         Option<(String, String, crate::services::network::IpSettings)>,
@@ -746,7 +777,16 @@ pub enum Message {
     NotifyOpt(&'static str, toml_edit::Value),
     /// An app's banners sound (false: shown silently).
     NotifySilent(String, bool),
+    /// A kind of pop-up (`PopUp::id`) shown (true) or not.
+    PopUp(&'static str, bool),
     Profile(crate::services::power::Profile),
+    /// Power by source (`[power]`): a source's power mode (true: on battery); its brightness
+    /// while dragged (false) or let go (true); brightness following the source or not; the
+    /// charge at which power saver turns on (0: never).
+    SourceProfile(bool, crate::services::power::Profile),
+    SourceLight(bool, f32, bool),
+    SourceLights(bool),
+    SaverAt(u32),
     IdleOpen(Option<crate::services::idle::Step>),
     Idle(crate::services::idle::Step, u64),
     /// A new secured network's password, typed and sent.

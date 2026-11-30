@@ -13,9 +13,7 @@
 use crate::services::{bluetooth, keyring, network, polkit};
 use crate::theme::tok;
 use crate::theme::{self, Scheme, text};
-use crate::ui::{self, Icon, control, icon, label, label_w};
-use iced::widget::{column, container, row, text_input};
-use iced::{Alignment, Element, Length};
+use crate::ui::Icon;
 
 pub const WIDTH: f32 = crate::theme::tok::PANEL_M;
 
@@ -55,14 +53,6 @@ pub enum Outcome {
     Stay,
     /// The question is over: close the window.
     Close,
-}
-
-pub(crate) static INPUT_ID: std::sync::LazyLock<iced::widget::Id> =
-    std::sync::LazyLock::new(|| iced::widget::Id::new("auth-password"));
-
-/// Focuses the field (after a question arrives).
-pub fn focus<M: Send + 'static>() -> iced::Task<M> {
-    iced::Task::Iced(iced::widget::focus(INPUT_ID.clone()))
 }
 
 impl State {
@@ -325,92 +315,171 @@ fn keyring_ready(st: &State, k: &keyring::Prompt) -> bool {
     }
 }
 
-/// The prompt, its messages wrapped by `msg` for the host.
-pub fn view<M: Clone + 'static>(st: &State, s: Scheme, msg: fn(Message) -> M) -> Element<'_, M> {
-    let Some(r) = &st.request else {
-        return match (&st.bt, &st.wifi, &st.keyring) {
-            (Some(a), _, _) => bt_view(st, a, s, msg),
-            (None, Some(network::Ask::Password { ssid, wrong, .. }), _) => {
-                wifi_view(st, ssid, *wrong, s, msg)
-            }
-            (None, _, Some(k)) => keyring_view(st, k, s, msg),
-            _ => iced::widget::Space::new().into(),
-        };
+// --- On kestrel's own core ---------------------------------------------------------------------
+
+/// The prompt on kestrel's own core: the same four questions as `view`. Its presses come out
+/// as the shell's `Panel(Auth(..))` messages; the prompt process takes them as its own. The
+/// keyboard starts in the first field.
+pub fn core_view(st: &State, s: Scheme) -> crate::ui::core::View {
+    use crate::ui::core::section;
+    use kestrel_ui::col;
+    let parts = match (&st.request, &st.bt, &st.wifi, &st.keyring) {
+        (Some(r), _, _, _) => polkit_core(st, r, s),
+        (None, Some(a), _, _) => bt_core(st, a, s),
+        (None, None, Some(network::Ask::Password { ssid, wrong, .. }), _) => {
+            wifi_core(st, ssid, *wrong, s)
+        }
+        (None, None, _, Some(kp)) => keyring_core(st, kp, s),
+        _ => Vec::new(),
     };
-    let head = row![
-        container(icon(Icon::Lock, tok::ICON_L, s.ink))
-            .center(40)
-            .style(move |_| container::Style {
-                background: Some(s.ink.scale_alpha(tok::FILL_STRONG * s.opacity).into()),
-                border: iced::Border::default().rounded(tok::FULL),
-                ..container::Style::default()
-            }),
-        column![
-            label_w(
-                "Authentication required",
-                text::TITLE,
-                s.ink,
-                theme::SEMIBOLD
-            ),
-            label(format!("Password for {}", r.user), text::SMALL, s.ink_dim),
-        ]
-        .spacing(tok::XXS),
-    ]
-    .spacing(tok::L)
-    .align_y(Alignment::Center);
-    let message = iced::widget::text(r.message.clone())
-        .size(text::BODY)
-        .color(s.ink)
-        .font(theme::FONT)
-        .line_height(iced::widget::text::LineHeight::Relative(1.35))
-        .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
-    let field = container(
-        text_input("Password", &st.password)
-            .id(INPUT_ID.clone())
-            .secure(true)
-            .on_input(move |p| msg(Message::Password(p)))
-            .on_submit(msg(Message::Submit))
-            .padding([tok::L, tok::L])
-            .size(text::BODY)
-            .font(theme::FONT)
-            .style(crate::ui::input_style(s)),
-    )
-    .style(move |_| ui::field_style(s));
-    let mut body = column![head, message, field].spacing(tok::L);
-    if r.retry && !st.checking {
-        body = body.push(label("That password was not right", text::SMALL, s.bad));
-    }
-    let buttons = row![
-        iced::widget::Space::new().width(Length::Fill),
-        control(label_w("Cancel", text::SMALL, s.ink, theme::MEDIUM))
-            .pill(s, crate::ui::control::Pill::Plain)
-            .on_press(msg(Message::Cancel)),
-        ui::button(
-            s,
-            if st.checking {
-                "Checking…"
-            } else {
-                "Authenticate"
-            },
-            crate::ui::control::Pill::Primary,
-            (!st.password.is_empty() && !st.checking).then(|| msg(Message::Submit)),
-        ),
-    ]
-    .spacing(tok::M)
-    .align_y(Alignment::Center);
-    container(body.push(buttons))
-        .padding(tok::XXL)
-        .width(Length::Fill)
-        .into()
+    col()
+        .w_full()
+        .padding(tok::XXL, tok::XXL)
+        .gap(tok::L)
+        .children(parts.into_iter().map(|(key, e)| section(e, &key)))
 }
 
-/// A pairing question: the device, the code (large, to compare or type), and the answer.
-fn bt_view<'a, M: Clone + 'static>(
-    st: &'a State,
-    a: &'a bluetooth::Ask,
+fn to_app(m: Message) -> crate::app::Message {
+    crate::app::Message::Panel(crate::panels::Message::Auth(m))
+}
+
+/// The round mark and the titles at a prompt's top.
+fn head_core(s: Scheme, i: Icon, title: String, sub: Option<String>) -> crate::ui::core::View {
+    use crate::ui::core::{self as k, rgba};
+    use kestrel_ui::{col, el, row};
+    let mut words =
+        col()
+            .gap(tok::XXS)
+            .child(k::label_w(title, text::BODY, s.ink, theme::SEMIBOLD));
+    if let Some(sub) = sub {
+        words = words.child(k::label(sub, text::SMALL, s.ink_dim));
+    }
+    row()
+        .w_full()
+        .gap(tok::L)
+        .center_cross()
+        .child(
+            el().size(40.0, 40.0)
+                .center()
+                .radius(tok::FULL)
+                .fill(rgba(s.ink.scale_alpha(tok::FILL_STRONG * s.opacity)))
+                .child(k::icon(i, tok::ICON_L, s.ink)),
+        )
+        .child(words)
+}
+
+/// Cancel and the primary button (`ui::button`: its disabled look while not ready).
+fn buttons_core(s: Scheme, cancel: &str, primary: Option<(&str, bool)>) -> crate::ui::core::View {
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, rgba, send};
+    use kestrel_ui::{el, row};
+    let mut r = row()
+        .w_full()
+        .gap(tok::M)
+        .center_cross()
+        .child(el().grow())
+        .child(
+            k::pill(
+                s,
+                k::label_w(cancel.to_string(), text::SMALL, s.ink, theme::MEDIUM),
+                Kind::Tonal,
+            )
+            .on_press(send(to_app(Message::Cancel))),
+        );
+    if let Some((words, ready)) = primary {
+        let label = k::label_w(
+            words.to_string(),
+            text::SMALL,
+            if ready {
+                s.on_accent
+            } else {
+                s.ink.scale_alpha(tok::DISABLED * s.opacity)
+            },
+            theme::SEMIBOLD,
+        );
+        r = r.child(if ready {
+            k::pill(s, label, Kind::Primary).on_press(send(to_app(Message::Submit)))
+        } else {
+            k::pill(s, label, Kind::Still).fill(rgba(
+                s.ink.scale_alpha(crate::ui::DISABLED_FILL * s.opacity),
+            ))
+        });
+    }
+    r
+}
+
+/// A password field (dots), its text `Password`, Enter submits; the first takes the keyboard.
+fn secret_core(
     s: Scheme,
-    msg: fn(Message) -> M,
-) -> Element<'a, M> {
+    hint: &str,
+    v: &str,
+    on: fn(String) -> Message,
+    first: bool,
+) -> crate::ui::core::View {
+    crate::ui::core::input(
+        s,
+        hint,
+        v,
+        true,
+        move |o, p| o.messages.push(to_app(on(p))),
+        Some(to_app(Message::Submit)),
+        first,
+    )
+}
+
+fn polkit_core(st: &State, r: &polkit::Request, s: Scheme) -> Vec<(String, crate::ui::core::View)> {
+    use crate::ui::core as k;
+    let mut parts = vec![
+        (
+            "head".to_string(),
+            head_core(
+                s,
+                Icon::Lock,
+                "Authentication required".into(),
+                Some(format!("Password for {}", r.user)),
+            ),
+        ),
+        (
+            "message".to_string(),
+            k::paragraph(
+                r.message.clone(),
+                text::BODY,
+                s.ink,
+                WIDTH - 2.0 * tok::XXL,
+                1.35,
+            ),
+        ),
+        (
+            "field".to_string(),
+            secret_core(s, "Password", &st.password, Message::Password, true),
+        ),
+    ];
+    if r.retry && !st.checking {
+        parts.push((
+            "wrong".into(),
+            k::label("That password was not right", text::SMALL, s.bad),
+        ));
+    }
+    parts.push((
+        "buttons".into(),
+        buttons_core(
+            s,
+            "Cancel",
+            Some((
+                if st.checking {
+                    "Checking…"
+                } else {
+                    "Authenticate"
+                },
+                !st.password.is_empty() && !st.checking,
+            )),
+        ),
+    ));
+    parts
+}
+
+fn bt_core(st: &State, a: &bluetooth::Ask, s: Scheme) -> Vec<(String, crate::ui::core::View)> {
+    use crate::ui::core as k;
     let (title, code, pin, primary): (String, Option<&str>, bool, Option<&str>) = match a {
         bluetooth::Ask::Confirm { device, code, .. } => (
             format!("Pair with {device}?"),
@@ -427,259 +496,184 @@ fn bt_view<'a, M: Clone + 'static>(
             false,
             None,
         ),
-        bluetooth::Ask::Done(_) => return iced::widget::Space::new().into(),
+        bluetooth::Ask::Done(_) => return Vec::new(),
     };
-    let head = row![
-        container(icon(Icon::Bluetooth, tok::ICON_L, s.ink))
-            .center(40)
-            .style(move |_| container::Style {
-                background: Some(s.ink.scale_alpha(tok::FILL_STRONG * s.opacity).into()),
-                border: iced::Border::default().rounded(tok::FULL),
-                ..container::Style::default()
-            }),
-        label_w(title, text::TITLE, s.ink, theme::SEMIBOLD),
-    ]
-    .spacing(tok::L)
-    .align_y(Alignment::Center);
-    let mut body = column![head].spacing(tok::L);
+    let mut parts = vec![(
+        "head".to_string(),
+        head_core(s, Icon::Bluetooth, title, None),
+    )];
     if let Some(c) = code {
         // The code as it reads on the device: digits spaced, large.
-        body = body.push(
-            container(label_w(
-                c.chars()
-                    .map(|ch| format!("{ch} "))
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string(),
-                28.0,
-                s.ink,
-                theme::SEMIBOLD,
-            ))
-            .center_x(Length::Fill)
-            .padding([tok::S, tok::NONE]),
-        );
+        let spaced = c
+            .chars()
+            .map(|ch| format!("{ch} "))
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+        parts.push((
+            "code".into(),
+            kestrel_ui::row()
+                .w_full()
+                .padding(tok::NONE, tok::S)
+                .center()
+                .child(k::label_w(spaced, text::DISPLAY, s.ink, theme::SEMIBOLD)),
+        ));
     }
     if pin {
-        body = body.push(
-            container(
-                text_input("PIN", &st.password)
-                    .id(INPUT_ID.clone())
-                    .on_input(move |p| msg(Message::Password(p)))
-                    .on_submit(msg(Message::Submit))
-                    .padding([tok::L, tok::L])
-                    .size(text::BODY)
-                    .font(theme::FONT)
-                    .style(crate::ui::input_style(s)),
-            )
-            .style(move |_| ui::field_style(s)),
-        );
-    }
-    let mut buttons = row![
-        iced::widget::Space::new().width(Length::Fill),
-        control(label_w(
-            if primary.is_some() { "Cancel" } else { "Done" },
-            text::SMALL,
-            s.ink,
-            theme::MEDIUM
-        ))
-        .pill(s, crate::ui::control::Pill::Plain)
-        .on_press(msg(Message::Cancel)),
-    ]
-    .spacing(tok::M)
-    .align_y(Alignment::Center);
-    if let Some(p) = primary {
-        buttons = buttons.push(ui::button(
-            s,
-            p,
-            crate::ui::control::Pill::Primary,
-            (!pin || !st.password.is_empty()).then(|| msg(Message::Submit)),
+        parts.push((
+            "pin".into(),
+            k::input(
+                s,
+                "PIN",
+                &st.password,
+                false,
+                |o, p| o.messages.push(to_app(Message::Password(p))),
+                Some(to_app(Message::Submit)),
+                true,
+            ),
         ));
     }
-    container(body.push(buttons))
-        .padding(tok::XXL)
-        .width(Length::Fill)
-        .into()
+    parts.push((
+        "buttons".into(),
+        buttons_core(
+            s,
+            if primary.is_some() { "Cancel" } else { "Done" },
+            primary.map(|p| (p, !pin || !st.password.is_empty())),
+        ),
+    ));
+    parts
 }
 
-/// A Wi-Fi network's password: the network, the field, and a quiet line when the saved one no
-/// longer works.
-fn wifi_view<'a, M: Clone + 'static>(
-    st: &'a State,
-    ssid: &'a str,
+fn wifi_core(
+    st: &State,
+    ssid: &str,
     wrong: bool,
     s: Scheme,
-    msg: fn(Message) -> M,
-) -> Element<'a, M> {
-    let head = row![
-        container(icon(Icon::Wifi, tok::ICON_L, s.ink))
-            .center(40)
-            .style(move |_| container::Style {
-                background: Some(s.ink.scale_alpha(tok::FILL_STRONG * s.opacity).into()),
-                border: iced::Border::default().rounded(tok::FULL),
-                ..container::Style::default()
-            }),
-        column![
-            label_w(ssid, text::TITLE, s.ink, theme::SEMIBOLD),
-            label("Wi-Fi password", text::SMALL, s.ink_dim),
-        ]
-        .spacing(tok::XXS),
-    ]
-    .spacing(tok::L)
-    .align_y(Alignment::Center);
-    let field = container(
-        text_input("Password", &st.password)
-            .id(INPUT_ID.clone())
-            .secure(true)
-            .on_input(move |p| msg(Message::Password(p)))
-            .on_submit(msg(Message::Submit))
-            .padding([tok::L, tok::L])
-            .size(text::BODY)
-            .font(theme::FONT)
-            .style(crate::ui::input_style(s)),
-    )
-    .style(move |_| ui::field_style(s));
-    let mut body = column![head, field].spacing(tok::L);
-    if wrong {
-        body = body.push(label("The saved password did not work", text::SMALL, s.bad));
-    }
-    let buttons = row![
-        iced::widget::Space::new().width(Length::Fill),
-        control(label_w("Cancel", text::SMALL, s.ink, theme::MEDIUM))
-            .pill(s, crate::ui::control::Pill::Plain)
-            .on_press(msg(Message::Cancel)),
-        ui::button(
-            s,
-            "Join",
-            crate::ui::control::Pill::Primary,
-            (st.password.chars().count() >= 8).then(|| msg(Message::Submit)),
+) -> Vec<(String, crate::ui::core::View)> {
+    use crate::ui::core as k;
+    let mut parts = vec![
+        (
+            "head".to_string(),
+            head_core(
+                s,
+                Icon::Wifi,
+                ssid.to_string(),
+                Some("Wi-Fi password".into()),
+            ),
         ),
-    ]
-    .spacing(tok::M)
-    .align_y(Alignment::Center);
-    container(body.push(buttons))
-        .padding(tok::XXL)
-        .width(Length::Fill)
-        .into()
+        (
+            "field".to_string(),
+            secret_core(s, "Password", &st.password, Message::Password, true),
+        ),
+    ];
+    if wrong {
+        parts.push((
+            "wrong".into(),
+            k::label("The saved password did not work", text::SMALL, s.bad),
+        ));
+    }
+    parts.push((
+        "buttons".into(),
+        buttons_core(
+            s,
+            "Cancel",
+            Some(("Join", st.password.chars().count() >= 8)),
+        ),
+    ));
+    parts
 }
 
-/// A keyring's question, in its words: what it is (its message, e.g. "Authentication
-/// required"), why (its description), the password (twice for a new one), why it asks again,
-/// its check box, and its buttons' own labels.
-fn keyring_view<'a, M: Clone + 'static>(
-    st: &'a State,
-    k: &'a keyring::Prompt,
+fn keyring_core(
+    st: &State,
+    kp: &keyring::Prompt,
     s: Scheme,
-    msg: fn(Message) -> M,
-) -> Element<'a, M> {
-    let heading = [&k.message, &k.title]
+) -> Vec<(String, crate::ui::core::View)> {
+    use crate::ui::core::{self as k, send};
+    use kestrel_ui::{el, row};
+    let heading = [&kp.message, &kp.title]
         .into_iter()
         .find(|t| !t.is_empty())
-        .map_or("Keyring", |t| t.as_str());
-    let mut titles =
-        column![label_w(heading, text::TITLE, s.ink, theme::SEMIBOLD)].spacing(tok::XXS);
-    if !k.title.is_empty() && k.title != heading {
-        titles = titles.push(label(k.title.as_str(), text::SMALL, s.ink_dim));
-    }
-    let head = row![
-        container(icon(Icon::Lock, tok::ICON_L, s.ink))
-            .center(40)
-            .style(move |_| container::Style {
-                background: Some(s.ink.scale_alpha(tok::FILL_STRONG * s.opacity).into()),
-                border: iced::Border::default().rounded(tok::FULL),
-                ..container::Style::default()
-            }),
-        titles,
-    ]
-    .spacing(tok::L)
-    .align_y(Alignment::Center);
-    let mut body = column![head].spacing(tok::L);
-    if !k.description.is_empty() {
-        body = body.push(
-            iced::widget::text(k.description.as_str())
-                .size(text::BODY)
-                .color(s.ink)
-                .font(theme::FONT)
-                .line_height(iced::widget::text::LineHeight::Relative(1.35))
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-        );
-    }
-    let ready = keyring_ready(st, k) && !st.checking;
-    if k.kind == Some(keyring::Kind::Password) {
-        let field = |id: Option<iced::widget::Id>,
-                     hint: &'static str,
-                     v: &'a str,
-                     on: fn(String) -> Message| {
-            let mut t = text_input(hint, v)
-                .secure(true)
-                .on_input(move |p| msg(on(p)))
-                .on_submit(msg(Message::Submit))
-                .padding([tok::L, tok::L])
-                .size(text::BODY)
-                .font(theme::FONT)
-                .style(crate::ui::input_style(s));
-            if let Some(id) = id {
-                t = t.id(id);
-            }
-            container(t).style(move |_| ui::field_style(s))
-        };
-        body = body.push(field(
-            Some(INPUT_ID.clone()),
-            "Password",
-            &st.password,
-            Message::Password,
+        .map_or("Keyring", |t| t.as_str())
+        .to_string();
+    let sub = (!kp.title.is_empty() && kp.title != heading).then(|| kp.title.clone());
+    let mut parts = vec![("head".to_string(), head_core(s, Icon::Lock, heading, sub))];
+    if !kp.description.is_empty() {
+        parts.push((
+            "description".into(),
+            k::paragraph(
+                kp.description.clone(),
+                text::BODY,
+                s.ink,
+                WIDTH - 2.0 * tok::XXL,
+                1.35,
+            ),
         ));
-        if k.new_password {
-            body = body.push(field(None, "Password again", &st.again, Message::Again));
+    }
+    let ready = keyring_ready(st, kp) && !st.checking;
+    if kp.kind == Some(keyring::Kind::Password) {
+        parts.push((
+            "field".into(),
+            secret_core(s, "Password", &st.password, Message::Password, true),
+        ));
+        if kp.new_password {
+            parts.push((
+                "again".into(),
+                secret_core(s, "Password again", &st.again, Message::Again, false),
+            ));
             if !st.again.is_empty() && st.again != st.password {
-                body = body.push(label("The passwords are not the same", text::SMALL, s.bad));
+                parts.push((
+                    "differ".into(),
+                    k::label("The passwords are not the same", text::SMALL, s.bad),
+                ));
             }
         }
     }
-    if !k.warning.is_empty() {
-        body = body.push(label(k.warning.as_str(), text::SMALL, s.bad));
+    if !kp.warning.is_empty() {
+        parts.push((
+            "warning".into(),
+            k::label(kp.warning.clone(), text::SMALL, s.bad),
+        ));
     }
-    if let Some((what, _)) = &k.choice {
-        body = body.push(
-            row![
-                iced::widget::text(what.as_str())
-                    .size(text::SMALL)
-                    .color(s.ink_dim)
-                    .font(theme::FONT)
-                    .width(Length::Fill),
-                ui::switch(s, st.choice, msg(Message::Choice(!st.choice))),
-            ]
-            .spacing(tok::L)
-            .align_y(Alignment::Center),
-        );
+    if let Some((what, _)) = &kp.choice {
+        parts.push((
+            "choice".into(),
+            row()
+                .w_full()
+                .gap(tok::L)
+                .center_cross()
+                .child(el().grow().child(k::paragraph(
+                    what.clone(),
+                    text::SMALL,
+                    s.ink_dim,
+                    // Wrapped beside its switch (on one line it pushed the switch out).
+                    WIDTH - 2.0 * tok::XXL - 36.0 - tok::L,
+                    1.3,
+                )))
+                .child(k::switch(
+                    s,
+                    st.choice,
+                    "choice",
+                    send(to_app(Message::Choice(!st.choice))),
+                )),
+        ));
     }
-    let or = |t: &'a str, d: &'static str| if t.is_empty() { d } else { t };
-    let buttons = row![
-        iced::widget::Space::new().width(Length::Fill),
-        control(label_w(
-            or(&k.cancel_label, "Cancel"),
-            text::SMALL,
-            s.ink,
-            theme::MEDIUM
-        ))
-        .pill(s, crate::ui::control::Pill::Plain)
-        .on_press(msg(Message::Cancel)),
-        ui::button(
-            s,
-            if st.checking {
-                "Checking…"
-            } else {
-                or(&k.continue_label, "Continue")
-            },
-            crate::ui::control::Pill::Primary,
-            ready.then(|| msg(Message::Submit)),
-        ),
-    ]
-    .spacing(tok::M)
-    .align_y(Alignment::Center);
-    container(body.push(buttons))
-        .padding(tok::XXL)
-        .width(Length::Fill)
-        .into()
+    let or = |t: &str, d: &str| {
+        if t.is_empty() {
+            d.to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    let cont = if st.checking {
+        "Checking…".to_string()
+    } else {
+        or(&kp.continue_label, "Continue")
+    };
+    parts.push((
+        "buttons".into(),
+        buttons_core(s, &or(&kp.cancel_label, "Cancel"), Some((&cont, ready))),
+    ));
+    parts
 }
 
 /// A made-up question for screen tests (devtools builds only): the shell's `preview` command

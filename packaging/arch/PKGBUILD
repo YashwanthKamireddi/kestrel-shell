@@ -7,12 +7,21 @@ pkgdesc="A native desktop shell for Hyprland"
 arch=('x86_64')
 license=('MIT')
 depends=('hyprland' 'libpulse' 'dbus' 'libxkbcommon' 'wayland' 'ttf-rubik-vf' 'ttf-twemoji'
-         'pipewire' 'sound-theme-freedesktop' 'pam')
-optdepends=('hyprsunset: night light'
-            'hyprlock: lock screen')
+         'pipewire' 'sound-theme-freedesktop' 'pam' 'libva')
+optdepends=('wf-recorder: screen recording'
+            'hyprsunset: night light'
+            'hyprlock: fallback lock if kestrel lock stops'
+            'intel-media-driver: live wallpaper video decoding on Intel GPUs (VA-API)')
 conflicts=('kestrel')
 makedepends=('cargo' 'clang')
 options=('!lto' '!debug')
+# The text reader's models (`kestrel pick text`, services/ocr.rs): ocrs' own, by its author
+# (github.com/robertknight/ocrs, MIT OR Apache-2.0), pinned; its docs ask shippers to bundle
+# them rather than fetch them at run time. Downloaded beside this file (kept, not committed).
+source=("text-detection.onnx::https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.onnx"
+        "text-recognition.onnx::https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.onnx")
+sha256sums=('a917b23dbd9524b465df7e922641b3ff2981623df4ded5a0234004ef2fee7cfe'
+            '86c145c2edb96c8caed5b1ebb8f44d706408922211451c309c625157dd6061c5')
 
 _repo="$(realpath "$startdir/../..")"
 
@@ -25,14 +34,34 @@ pkgver() {
 # (makepkg's environment rebuilt every C dependency, ~2.5 min per install). This packages the
 # binary it just built.
 package() {
-    [ -x "$_repo/target/release/kestrel" ] || { echo "Build first: make install" >&2; return 1; }
-    install -Dm755 "$_repo/target/release/kestrel" "$pkgdir/usr/bin/kestrel"
+    # The build `make install` made (its PROFILE: fast by default, release on request).
+    _bin="$_repo/target/${KESTREL_PROFILE:-release}/kestrel"
+    [ -x "$_bin" ] || { echo "Build first: make install" >&2; return 1; }
+    install -Dm755 "$_bin" "$pkgdir/usr/bin/kestrel"
+    # The screen-share picker xdg-desktop-portal-hyprland runs (its custom_picker_binary takes a
+    # path, no arguments): the same program, answering by the name it is called by.
+    ln -s kestrel "$pkgdir/usr/bin/kestrel-share-picker"
     install -Dm644 "$startdir/kestrel.service" "$pkgdir/usr/lib/systemd/user/kestrel.service"
     install -Dm644 "$startdir/kestrel-prompt.service" "$pkgdir/usr/lib/systemd/user/kestrel-prompt.service"
+    install -Dm644 "$startdir/kestrel-tray.service" "$pkgdir/usr/lib/systemd/user/kestrel-tray.service"
+    # The idle manager (docs/IDLE.md): installed, started only once enabled (the switch from
+    # hypridle).
+    install -Dm644 "$startdir/kestrel-idle.service" "$pkgdir/usr/lib/systemd/user/kestrel-idle.service"
     install -Dm644 "$_repo/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    # The licences of what is built into the binary: Rubik and Material Symbols (fonts),
+    # Meteocons (weather icons).
+    install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" \
+        "$_repo"/assets/fonts/LICENSE-* "$_repo"/assets/weather/LICENSE-meteocons
     # kestrel's file picker, as the desktop portal's FileChooser backend.
     install -Dm644 "$_repo/packaging/portal/kestrel.portal" \
         "$pkgdir/usr/share/xdg-desktop-portal/portals/kestrel.portal"
+    # The text reader's models (`make install` runs makepkg with --noextract: from beside
+    # this file, where makepkg downloaded and checked them).
+    install -Dm644 -t "$pkgdir/usr/share/kestrel/ocr" \
+        "$startdir/text-detection.onnx" "$startdir/text-recognition.onnx"
+    # The shortcuts-on-screen helper's polkit action (`kestrel keys`, services/keys.rs).
+    install -Dm644 "$_repo/packaging/polkit/dev.kestrel.keys.policy" \
+        "$pkgdir/usr/share/polkit-1/actions/dev.kestrel.keys.policy"
     # Colour filters (Settings > Accessibility): Hyprland screen shaders.
     install -Dm644 -t "$pkgdir/usr/share/kestrel/shaders" "$_repo"/assets/shaders/*.frag
     # The "kestrel media" browser extension (load it unpacked from here) and its native host.

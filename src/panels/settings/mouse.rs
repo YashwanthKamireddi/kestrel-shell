@@ -1,36 +1,6 @@
 //! Settings › mouse: its page.
 
 use super::*;
-use crate::theme::tok;
-
-pub(super) fn mouse_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
-    let s = cx.scheme;
-    if st.hypr.is_empty() {
-        return Vec::new();
-    }
-    [
-        group(
-            s,
-            Some("Mouse"),
-            crate::hypr_settings::MOUSE
-                .iter()
-                .map(|o| hypr_row(st, cx, *o))
-                .collect(),
-        ),
-        group(
-            s,
-            Some("Touchpad"),
-            crate::hypr_settings::TOUCHPAD
-                .iter()
-                .map(|o| hypr_row(st, cx, *o))
-                .collect(),
-        ),
-        group(s, Some("Speed of each device"), device_rows(st, cx)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
-}
 
 /// "logitech-m185-usb-optical-mouse" as "Logitech M185 USB Optical Mouse"; a
 /// touchpad as "Touchpad".
@@ -54,14 +24,19 @@ pub(super) fn device_name(n: &str) -> String {
         .join(" ")
 }
 
-/// Each pointing device's speed: its own when set, else the global pointer speed.
-pub(super) fn device_rows<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Option<Element<'a, Message>>> {
+/// The page on kestrel's own core.
+pub(super) fn mouse_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{group, hypr_row, row_of, slider_row};
     let s = cx.scheme;
+    if st.hypr.is_empty() {
+        return Vec::new();
+    }
     let global = st
         .hypr
         .get("input:sensitivity")
         .map_or(0.0, crate::hypr_settings::Value::as_num);
-    st.pointers
+    let devices = st
+        .pointers
         .iter()
         .map(|name| {
             let now = st
@@ -70,31 +45,43 @@ pub(super) fn device_rows<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Option<Element<
                 .find(|d| d.name == *name)
                 .map_or(global, |d| d.sensitivity);
             let (n1, n2) = (name.clone(), name.clone());
-            let bar = crate::ui::slider::slider(
-                iced::widget::Space::new().width(Length::Fill),
-                ((now + 1.0) / 2.0).clamp(0.0, 1.0),
-                22.0,
-                (s.ink.scale_alpha(tok::FILL * s.opacity), s.accent),
-                move |t| {
-                    let v = ((t * 2.0 - 1.0) / 0.05).round() * 0.05;
-                    Message::DeviceSpeed(n1.clone(), v.clamp(-1.0, 1.0), false)
-                },
-            )
-            .on_release(Message::DeviceSpeed(n2, now, true));
             row_of(
                 s,
-                kept(device_name(name)),
+                &device_name(name),
                 None,
-                row![
-                    container(bar).width(200),
-                    container(label(format!("{now:+.2}"), text::SMALL, s.ink_dim))
-                        .width(56)
-                        .align_right(56),
-                ]
-                .spacing(tok::L)
-                .align_y(Alignment::Center)
-                .into(),
+                slider_row(
+                    s,
+                    ((now + 1.0) / 2.0).clamp(0.0, 1.0),
+                    format!("{now:+.2}"),
+                    move |t| {
+                        let v = ((t * 2.0 - 1.0) / 0.05).round() * 0.05;
+                        Message::DeviceSpeed(n1.clone(), v.clamp(-1.0, 1.0), false)
+                    },
+                    Some(Message::DeviceSpeed(n2, now, true)),
+                ),
             )
         })
-        .collect()
+        .collect();
+    [
+        group(
+            s,
+            Some("Mouse"),
+            crate::hypr_settings::MOUSE
+                .iter()
+                .map(|o| hypr_row(st, cx, *o))
+                .collect(),
+        ),
+        group(
+            s,
+            Some("Touchpad"),
+            crate::hypr_settings::TOUCHPAD
+                .iter()
+                .map(|o| hypr_row(st, cx, *o))
+                .collect(),
+        ),
+        group(s, Some("Speed of each device"), devices),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }

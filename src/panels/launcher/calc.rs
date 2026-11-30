@@ -1,16 +1,8 @@
-//! The `=` calculator: + - * / ^ and brackets.
+//! The `=` calculator: + - * / ^ and brackets (conversions build on it: `convert`).
 
 /// Evaluates + - * / % ^ with parentheses and decimals.
 pub fn calc(expr: &str) -> Option<String> {
-    let tokens: Vec<char> = expr.chars().filter(|c| !c.is_whitespace()).collect();
-    if tokens.is_empty() {
-        return None;
-    }
-    let mut p = Parser { t: &tokens, i: 0 };
-    let v = p.sum()?;
-    if p.i != tokens.len() || !v.is_finite() {
-        return None;
-    }
+    let v = eval(expr)?;
     let s = if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
         format!("{}", v.round() as i64)
     } else {
@@ -18,6 +10,17 @@ pub fn calc(expr: &str) -> Option<String> {
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     };
     Some(s)
+}
+
+/// The value of + - * / % ^ with parentheses and decimals (the amount of a conversion, too).
+pub fn eval(expr: &str) -> Option<f64> {
+    let tokens: Vec<char> = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut p = Parser { t: &tokens, i: 0 };
+    let v = p.sum()?;
+    (p.i == tokens.len() && v.is_finite()).then_some(v)
 }
 
 pub(super) struct Parser<'a> {

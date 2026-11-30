@@ -1,6 +1,9 @@
 //! Fault isolation: a module or panel that panics while drawing is switched off for the rest of
 //! the session (it then draws nothing), the failure is logged, and the shell says so once in a
 //! notification. Everything else keeps working. Release builds unwind for this (Cargo.toml).
+//! An event that panics is dropped (`isolate`); a surface whose view or commit panics keeps what
+//! it showed for that update (`surface`); a render thread that panics is started again by its
+//! host (`render::revive`).
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -18,11 +21,7 @@ pub fn run<T>(name: &str, f: impl FnOnce() -> T, fallback: impl FnOnce() -> T) -
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(v) => v,
         Err(e) => {
-            let why = e
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_string())
-                .or_else(|| e.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown error".into());
+            let why = why(&*e);
             log::error!("{name} failed and is switched off until kestrel restarts: {why}");
             if let Ok(mut b) = BROKEN.lock() {
                 b.insert(name.to_string());
@@ -44,21 +43,54 @@ pub fn isolate<T>(name: &str, f: impl FnOnce() -> T, fallback: impl FnOnce() -> 
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(v) => v,
         Err(e) => {
-            let why = e
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_string())
-                .or_else(|| e.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown error".into());
+            let why = why(&*e);
             log::error!("{name} failed (that one event was dropped): {why}");
-            let key = format!("{name}: {why}");
-            if BROKEN.lock().is_ok_and(|mut b| b.insert(key.clone()))
-                && let Ok(mut u) = UNREPORTED.lock()
-            {
-                u.push(key);
-            }
+            report_once(format!("{name}: {why}"));
             fallback()
         }
     }
+}
+
+/// Runs `f`, one surface's part of an update: building its view, measuring it or committing
+/// it. A panic drops just that part for this update (the surface keeps what it last showed;
+/// nothing is switched off, as the next update's state may well draw) and is logged and
+/// reported once per distinct failure, not at every update that meets it again. Before,
+/// only the event handler and the bar's modules were guarded: a panel's, a banner's (other
+/// apps' notification text), the pop-up's or Settings' view that panicked ended kestrel.
+pub fn surface<T>(name: impl std::fmt::Display, f: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let key = format!("{name}: {}", why(&*e));
+            if report_once(key.clone()) {
+                log::error!("{key} (it keeps what it showed; reported once)");
+            }
+            None
+        }
+    }
+}
+
+/// The most distinct failures remembered: a panic whose message changes every time (it
+/// carries a number) would otherwise grow the set for the session.
+const KNOWN_MAX: usize = 64;
+
+/// Notes failure `key` to be shown once; false if it was already known (or too many are).
+fn report_once(key: String) -> bool {
+    let new = BROKEN
+        .lock()
+        .is_ok_and(|mut b| b.len() < KNOWN_MAX && b.insert(key.clone()));
+    if new && let Ok(mut u) = UNREPORTED.lock() {
+        u.push(key);
+    }
+    new
+}
+
+/// A panic's message.
+fn why(e: &(dyn std::any::Any + Send)) -> String {
+    e.downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| e.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown error".into())
 }
 
 /// Failures not yet shown to the user (each once).
@@ -147,12 +179,44 @@ impl SlowLog {
     }
 }
 
+thread_local! {
+    /// The parts of the update being measured (`phase`): each part's name and when it ended.
+    static PHASES: std::cell::RefCell<Vec<(&'static str, std::time::Instant)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Marks the end of one part of the update `timed` is measuring (its handler, building and
+/// committing the panels, the bars): a slow update's log line says which part took the time.
+pub fn phase(name: &'static str) {
+    PHASES.with(|p| p.borrow_mut().push((name, std::time::Instant::now())));
+}
+
+/// CPU time this thread has used (`CLOCK_THREAD_CPUTIME_ID`): against the wall time, it says
+/// whether a slow update worked or waited for a CPU (another process using every core).
+fn thread_cpu() -> std::time::Duration {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec it is given.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut t);
+    }
+    std::time::Duration::new(
+        t.tv_sec.max(0) as u64,
+        t.tv_nsec.clamp(0, 999_999_999) as u32,
+    )
+}
+
 /// Runs one update and measures it: one that kept the UI thread longer than `SLOW_UPDATE` is
-/// logged with its message's kind (at most once a minute per kind), so slow handlers show in
-/// the journal. Costs two clock reads; the log is only touched by a slow update.
+/// logged with its message's kind (at most once a minute per kind), how long each part took
+/// (`phase`) and how much of it the thread was on a CPU, so slow updates explain themselves
+/// in the journal. Costs a few clock reads; the log is only touched by a slow update.
 pub fn timed<T>(kind: &Kind, f: impl FnOnce() -> T) -> T {
     static LOG: Mutex<Option<SlowLog>> = Mutex::new(None);
+    PHASES.with(|p| p.borrow_mut().clear());
     let start = std::time::Instant::now();
+    let cpu = thread_cpu();
     let v = f();
     let took = start.elapsed();
     if took > SLOW_UPDATE
@@ -163,10 +227,24 @@ pub fn timed<T>(kind: &Kind, f: impl FnOnce() -> T) -> T {
             std::time::Instant::now(),
         )
     {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        let parts = PHASES.with(|p| {
+            let mut from = start;
+            p.borrow()
+                .iter()
+                .map(|&(name, at)| {
+                    let part = format!("{name} {:.1}", ms(at.saturating_duration_since(from)));
+                    from = at;
+                    part
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
         log::warn!(
-            "slow update: {} kept the UI thread {:.1} ms",
+            "slow update: {} kept the UI thread {:.1} ms (on a CPU {:.1} ms; {parts})",
             kind.as_str(),
-            took.as_secs_f64() * 1000.0
+            ms(took),
+            ms(thread_cpu().saturating_sub(cpu)),
         );
     }
     v
@@ -244,5 +322,19 @@ mod tests {
         assert_eq!(super::isolate("test-update", || 5, || 0), 5);
         let r = super::take_unreported();
         assert_eq!(r.iter().filter(|m| m.contains("bad event")).count(), 1);
+
+        // A surface's view: that update's part dropped (None), reported once however often it
+        // fails again, never switched off.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let a = super::surface("The test panel", || -> i32 { panic!("bad text") });
+        let b = super::surface(format_args!("The {} panel", "test"), || -> i32 {
+            panic!("bad text")
+        });
+        std::panic::set_hook(hook);
+        assert_eq!((a, b), (None, None));
+        assert_eq!(super::surface("The test panel", || 3), Some(3));
+        let r = super::take_unreported();
+        assert_eq!(r, vec!["The test panel: bad text".to_string()]);
     }
 }

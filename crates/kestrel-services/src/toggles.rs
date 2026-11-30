@@ -4,8 +4,9 @@
 //! while either is in use, as a user service of its own (`kestrel-hyprsunset.service`):
 //! systemd starts it again if it fails, and a shell restart or crash leaves the screen's tint
 //! alone (as kestrel's child it was stopped and started again with every shell restart).
-//! Caffeine holds a logind idle inhibitor, which hypridle honours; dropping the file
-//! descriptor releases it.
+//! Caffeine: with `kestrel idle` running, held by it (`services::idle`, its bus API); while
+//! hypridle is the idle manager, a logind idle inhibitor held here, which hypridle honours
+//! (dropping the file descriptor releases it).
 
 use std::os::fd::OwnedFd;
 use std::sync::Mutex;
@@ -208,7 +209,20 @@ pub fn caffeine() -> bool {
         .is_some()
 }
 
+/// Caffeine on or off. With `kestrel idle` running, it holds caffeine itself (it outlives shell
+/// restarts and keeps it across logins); otherwise (hypridle) a logind idle inhibitor held here.
 pub async fn set_caffeine(on: bool) {
+    if crate::idle::kestrel_in_charge().await {
+        // One held here from before kestrel idle came (the shell started first) goes too.
+        INHIBIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Err(e) = crate::idle::set_caffeine(on).await {
+            log::warn!("caffeine: kestrel idle: {e}");
+        }
+        return;
+    }
     if !on {
         INHIBIT
             .lock()
@@ -237,5 +251,14 @@ pub async fn set_caffeine(on: bool) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fd)
         }
         Err(e) => log::warn!("caffeine: {e}"),
+    }
+}
+
+/// At the shell's start: caffeine put back as it was (`on`, from the shell's state). With
+/// `kestrel idle` running nothing is sent: it kept caffeine itself, and the shell follows its
+/// answer (`idle::caffeine`).
+pub async fn restore_caffeine(on: bool) {
+    if on && !crate::idle::kestrel_in_charge().await {
+        set_caffeine(true).await;
     }
 }

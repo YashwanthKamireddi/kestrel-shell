@@ -1,22 +1,10 @@
 //! The power button: opens the power menu (which asks before anything destructive).
 
-use crate::app::{App, Message, Output};
-use crate::panels::PanelKind;
-use crate::theme::Scheme;
-use crate::ui::Icon;
-use iced::Element;
+use super::kit::*;
 
-pub fn view<'a>(
-    _app: &'a App,
-    o: &'a Output,
-    s: Scheme,
-    open: Option<PanelKind>,
-) -> Vec<Element<'a, Message>> {
-    let id = o.id;
-    let active = open == Some(PanelKind::Power);
+pub fn view(_app: &App, o: &Output, s: Scheme, open: Option<PanelKind>) -> Vec<View> {
     vec![
-        super::icon_chip(s, Icon::Power, s.ink, active)
-            .on_press_at(move |b| Message::Toggle(PanelKind::Power, id, b))
-            .into(),
+        icon_chip(s, Icon::Power, s.ink, open == Some(PanelKind::Power))
+            .on_press(toggle(PanelKind::Power, o.id)),
     ]
 }

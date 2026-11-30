@@ -1,12 +1,9 @@
 //! Calendar: today at a glance, then the month.
 
-use super::cx::Cx;
 use crate::theme::tok;
-use crate::theme::{self, Scheme, text};
-use crate::ui::{Icon, control, icon_button, label, label_w};
+use crate::theme::{self, text};
+use crate::ui::Icon;
 use chrono::{Datelike, Duration, NaiveDate};
-use iced::widget::{Space, column, container, row};
-use iced::{Alignment, Element, Length};
 
 #[derive(Default)]
 pub struct State {
@@ -54,116 +51,119 @@ fn first_of_month(today: NaiveDate, offset: i32) -> NaiveDate {
 
 const CELL_H: f32 = 34.0;
 
-/// The clock's panel is the island's dashboard (they were two panels with the same clock and
-/// month).
-pub fn view<'a>(
-    st: &'a State,
-    media: &'a super::media::State,
-    cx: &Cx<'a>,
-) -> Element<'a, super::Message> {
-    super::island::view(st, media, cx)
-}
-
-/// The month: title with navigation, weekday initials, six weeks.
-pub fn month<'a>(st: &State, cx: &Cx<'a>) -> Element<'a, Message> {
-    let s = cx.scheme;
-    let today = cx.now.date_naive();
+/// `month` on kestrel's own core: the same title, arrows, weekdays and six weeks; scrolling
+/// over the weeks changes the month.
+pub fn month_core(st: &State, app: &crate::app::App) -> crate::ui::core::View {
+    use crate::app::Message as App;
+    use crate::ui::core::{self as k, send};
+    use kestrel_ui::{col, el, row};
+    let s = app.scheme;
+    let cal = |m: Message| App::Panel(super::Message::Calendar(m));
+    let today = app.now.date_naive();
     let first = first_of_month(today, st.offset);
-    let month_title = control(label_w(
-        first.format("%B %Y").to_string(),
-        text::TITLE,
-        s.ink,
-        theme::MEDIUM,
-    ))
-    .padding([tok::XS, tok::M])
-    .radius(tok::R_CONTROL())
-    .kind(s, crate::ui::control::Kind::Ghost)
-    .on_press(Message::Today);
-
-    let nav = row![
-        month_title,
-        Space::new().width(Length::Fill),
-        icon_button(s, Icon::ChevronLeft, Message::Shift(-1), false),
-        icon_button(s, Icon::ChevronRight, Message::Shift(1), false),
-    ]
-    .spacing(tok::XXS)
-    .align_y(Alignment::Center);
-
-    // The week starts on Monday, or on Sunday (Settings > Date & time).
-    let sunday = cx.config.clock.week_starts_sunday;
+    let title = k::kind(
+        row()
+            .padding(tok::M, tok::XS)
+            .radius(tok::R_CONTROL())
+            .child(k::label_w(
+                first.format("%B %Y").to_string(),
+                text::BODY,
+                s.ink,
+                theme::SEMIBOLD,
+            )),
+        s,
+        crate::ui::control::Kind::Ghost,
+    )
+    .on_press(send(cal(Message::Today)));
+    let nav = row()
+        .w_full()
+        .gap(tok::XXS)
+        .center_cross()
+        .child(title)
+        .child(el().grow())
+        .child(k::icon_button(
+            s,
+            Icon::ChevronLeft,
+            send(cal(Message::Shift(-1))),
+        ))
+        .child(k::icon_button(
+            s,
+            Icon::ChevronRight,
+            send(cal(Message::Shift(1))),
+        ));
+    let sunday = app.config.clock.week_starts_sunday;
     let names = if sunday {
         ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
     } else {
         ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
     };
-    let weekdays = row(names.map(|d| {
-        container(label(d, text::CAPTION, s.ink_faint))
-            .center_x(Length::Fill)
-            .into()
+    let weekdays = row().w_full().children(names.map(|d| {
+        el().grow()
+            .center()
+            .child(k::label(d, text::CAPTION, s.ink_faint))
     }));
-
-    // Six weeks starting on the first weekday on or before the 1st.
     let back = if sunday {
         first.weekday().num_days_from_sunday()
     } else {
         first.weekday().num_days_from_monday()
     };
     let start = first - Duration::days(i64::from(back));
-    let mut weeks = column![].spacing(tok::XXS);
-    for w in 0..6 {
-        let mut week = row![];
-        for d in 0..7 {
-            let date = start + Duration::days(w * 7 + d);
-            week = week.push(day(s, date, today, date.month() == first.month()));
-        }
-        weeks = weeks.push(week);
-    }
-
-    let weeks = iced::widget::mouse_area(weeks).on_scroll(|d| {
-        Message::Scroll(match d {
-            iced::mouse::ScrollDelta::Lines { y, .. } => y.signum(),
-            iced::mouse::ScrollDelta::Pixels { y, .. } => y / 60.0,
-        })
-    });
-    column![
-        nav,
-        Space::new().height(tok::M),
-        weekdays,
-        Space::new().height(tok::S),
-        weeks
-    ]
-    .into()
-}
-
-fn day<'a>(s: Scheme, date: NaiveDate, today: NaiveDate, in_month: bool) -> Element<'a, Message> {
-    // Other months' days are left blank: the month stands on its own.
-    if !in_month {
-        return Space::new().width(Length::Fill).height(CELL_H).into();
-    }
-    let is_today = date == today;
-    // Weekends a step back, like macOS's calendar.
-    let weekend = date.weekday().number_from_monday() >= 6;
-    let color = if is_today {
-        s.on_accent
-    } else if weekend {
-        s.ink_dim
-    } else {
-        s.ink
-    };
-    let weight = if is_today {
-        theme::SEMIBOLD
-    } else {
-        iced::font::Weight::Medium
-    };
-    let n = label_w(date.day().to_string(), text::BODY, color, weight);
-    let disc = container(n).center(30).style(move |_| container::Style {
-        background: is_today.then(|| s.accent.into()),
-        border: iced::Border::default().rounded(tok::FULL),
-        ..container::Style::default()
-    });
-    container(disc)
-        .center_x(Length::Fill)
-        .height(CELL_H)
-        .center_y(CELL_H)
-        .into()
+    let weeks = col()
+        .w_full()
+        .gap(tok::XXS)
+        .children((0..6).map(|w| {
+            row().w_full().children((0..7).map(|d| {
+                let date = start + Duration::days(w * 7 + d);
+                let cell = el().grow().h(CELL_H).center();
+                // Other months' days are left blank: the month stands on its own.
+                if date.month() != first.month() {
+                    return cell;
+                }
+                let is_today = date == today;
+                let weekend = date.weekday().number_from_monday() >= 6;
+                let color = if is_today {
+                    s.on_accent
+                } else if weekend {
+                    s.ink_dim
+                } else {
+                    s.ink
+                };
+                let weight = if is_today {
+                    theme::SEMIBOLD
+                } else {
+                    crate::theme::MEDIUM
+                };
+                let disc = el()
+                    .size(30.0, 30.0)
+                    .center()
+                    .radius(tok::FULL)
+                    .fill(k::rgba(if is_today {
+                        s.accent
+                    } else {
+                        crate::theme::Color::TRANSPARENT
+                    }))
+                    .child(k::label_w(
+                        date.day().to_string(),
+                        text::BODY,
+                        color,
+                        weight,
+                    ));
+                cell.child(disc)
+            }))
+        }))
+        .on_scroll(move |o: &mut k::Outbox, w| {
+            // As `month`: a notch is a month; touchpad pixels add up to one.
+            let lines = match w {
+                kestrel_ui::Wheel::Lines(y) => y.signum(),
+                kestrel_ui::Wheel::Pixels(y) => y / 60.0,
+            };
+            o.messages.push(cal(Message::Scroll(lines)));
+        });
+    col()
+        .w_full()
+        .child(nav)
+        .child(el().h(tok::M))
+        .child(weekdays)
+        .child(el().h(tok::S))
+        .child(weeks)
 }

@@ -4,14 +4,31 @@ use super::*;
 use crate::app::Change;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
-pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// "Forget" and "Forget?" the same width (a button that grows when asked jumped under the
+/// pointer), and the switches' caption spaced from it.
+const FORGET_W: f32 = 72.0;
+
+/// The page on kestrel's own core.
+#[allow(clippy::too_many_lines)]
+pub(super) fn network_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{
+        button, button_ink, copy_row, detail_rows, field, field_focus, group, plain_row, row_of,
+        segments, send, switch, waiting,
+    };
+    use crate::ui::control::Kind;
+    use crate::ui::core::{icon, kind, label};
+    use kestrel_ui::{col, el, row};
     let s = cx.scheme;
     let n = &cx.net;
-    let mut out: Vec<Element<'_, Message>> = Vec::new();
+    let mut out = Vec::new();
     if !n.available {
-        out.push(crate::ui::empty(s, Icon::WifiOff));
+        out.push(
+            el().w_full()
+                .padding(tok::NONE, tok::XXL)
+                .center()
+                .child(icon(Icon::WifiOff, tok::ICON_XL, s.ink_faint)),
+        );
         return out;
     }
     let airplane = !n.wifi_enabled && !cx.bt.powered;
@@ -19,32 +36,27 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
         s,
         "Airplane mode",
         None,
-        ui::switch(s, airplane, chg(Change::Airplane)),
+        switch(s, airplane, "airplane", chg(Change::Airplane)),
     )];
     if n.has_wifi {
         top.push(row_of(
             s,
             "Wi-Fi",
             None,
-            ui::switch(s, n.wifi_enabled, chg(Change::Wifi(!n.wifi_enabled))),
+            switch(
+                s,
+                n.wifi_enabled,
+                "wifi",
+                chg(Change::Wifi(!n.wifi_enabled)),
+            ),
         ));
     }
     out.extend(group(s, None, top));
-
-    // Wi-Fi: the network in use with its details, then the others in range.
     if n.has_wifi && n.wifi_enabled && !n.hotspot {
-        // The network in use (with its details) and the others in range, apart.
         let mut current = Vec::new();
         let mut rows = Vec::new();
         let pw = &st.password;
-        let order = &st.wifi_order;
-        let mut shown: Vec<_> = n.networks.iter().collect();
-        shown.sort_by_key(|net| {
-            order
-                .iter()
-                .position(|s| *s == net.ssid)
-                .unwrap_or(usize::MAX)
-        });
+        let shown = crate::panels::control::in_order(&n.networks, &st.wifi_order, |w| &w.ssid);
         for net in shown.into_iter().take(14) {
             if !matches(&net.ssid) && !matches("wi-fi") {
                 continue;
@@ -59,59 +71,47 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 None if net.known => "Saved".into(),
                 None => String::new(),
             };
-            let lead = icon(
-                crate::panels::control::strength_icon(net.strength),
-                16.0,
-                if net.active { s.accent } else { s.ink_dim },
-            );
-            let trailing: Element<'_, Message> = if net.active {
-                control(label("Disconnect", text::SMALL, s.ink))
-                    .pill(s, crate::ui::control::Pill::Plain)
-                    .on_press(chg(Change::Disconnect))
-                    .into()
-            } else if net.secure && !net.known {
-                icon(Icon::Lock, tok::ICON_S, s.ink_faint).into()
-            } else {
-                iced::widget::Space::new().into()
-            };
-            let body = row![
-                lead,
-                {
-                    let mut words =
-                        column![label(net.ssid.clone(), text::BODY, s.ink)].spacing(tok::XXS);
-                    if !state.is_empty() {
-                        let ink = if failed.is_some() && busy.is_none() && !net.active {
-                            s.bad
-                        } else {
-                            s.ink_dim
-                        };
-                        words = words.push(label(state.clone(), text::CAPTION, ink));
-                    }
-                    words.width(Length::Fill)
-                },
-                trailing,
-            ]
-            .spacing(tok::L)
-            .align_y(Alignment::Center);
-            let mut c = control(body)
-                .padding([tok::NONE, tok::XL])
-                .height(if state.is_empty() { 46 } else { 54 })
-                .width(Length::Fill)
-                .kind(s, crate::ui::control::Kind::Ghost)
-                .no_press_scale();
-            if !net.active {
-                c = c.on_press(Message::JoinNet(net.clone()));
+            let mut words =
+                col()
+                    .grow()
+                    .gap(tok::XXS)
+                    .child(label(net.ssid.clone(), text::BODY, s.ink));
+            if !state.is_empty() {
+                let ink = if failed.is_some() && busy.is_none() && !net.active {
+                    s.bad
+                } else {
+                    s.ink_dim
+                };
+                words = words.child(label(state.clone(), text::CAPTION, ink));
             }
+            let mut body = row()
+                .key(format!("net-{}", net.ssid))
+                .w_full()
+                .h(if state.is_empty() { 46.0 } else { 54.0 })
+                .padding(tok::XL, tok::NONE)
+                .gap(tok::L)
+                .center_cross()
+                .child(icon(
+                    crate::panels::control::strength_icon(net.strength),
+                    16.0,
+                    if net.active { s.accent } else { s.ink_dim },
+                ))
+                .child(words);
             if net.active {
-                current.push(Some(c.into()));
+                body = body.child(button_ink(s, "Disconnect", s.ink, chg(Change::Disconnect)));
+            } else if net.secure && !net.known {
+                body = body.child(icon(Icon::Lock, tok::ICON_S, s.ink_faint));
+            }
+            let c = kind(body, s, Kind::Ghost);
+            if net.active {
+                current.push(Some(c));
             } else {
-                rows.push(Some(c.into()));
+                rows.push(Some(c.on_press(send(Message::JoinNet(net.clone())))));
             }
             if net.active
                 && let Some(d) = &n.details
             {
-                let rows = &mut current;
-                rows.extend(detail_rows(s, d));
+                current.extend(detail_rows(s, d));
                 let band = match d.frequency {
                     f if f >= 5900 => "6 GHz",
                     f if f >= 4900 => "5 GHz",
@@ -119,16 +119,16 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                     _ => "",
                 };
                 if !band.is_empty() {
-                    rows.push(copy_row(s, "Band", band.to_string()));
+                    current.push(copy_row(s, "Band", band.to_string()));
                 }
                 if d.speed > 0 {
-                    rows.push(copy_row(s, "Speed", format!("{} Mb/s", d.speed)));
+                    current.push(copy_row(s, "Speed", format!("{} Mb/s", d.speed)));
                 }
                 if !d.security.is_empty() {
-                    rows.push(copy_row(s, "Security", d.security.clone()));
+                    current.push(copy_row(s, "Security", d.security.clone()));
                 }
                 if !d.mac.is_empty() {
-                    rows.push(copy_row(s, "Hardware address", d.mac.clone()));
+                    current.push(copy_row(s, "Hardware address", d.mac.clone()));
                 }
             }
             if let Some((ssid, _, typed)) = pw
@@ -138,9 +138,8 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                     s,
                     "Password",
                     None,
-                    field(
+                    field_focus(
                         s,
-                        "net-password",
                         "Password",
                         typed,
                         Message::Password,
@@ -151,24 +150,15 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
             }
         }
         if n.networks.is_empty() {
-            rows.push(Some(ui::waiting(s, Icon::Search, "Looking for networks…")));
+            rows.push(Some(waiting(s, Icon::Search, "Looking for networks…")));
         }
-        // A network that does not announce its name.
         if st.hidden_open {
             let (name, pass) = &st.hidden;
             rows.push(row_of(
                 s,
                 "Network name",
                 None,
-                field(
-                    s,
-                    "hidden-name",
-                    "Name",
-                    name,
-                    Message::HiddenName,
-                    None,
-                    false,
-                ),
+                field_focus(s, "Name", name, Message::HiddenName, None, false),
             ));
             rows.push(row_of(
                 s,
@@ -176,7 +166,6 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 None,
                 field(
                     s,
-                    "hidden-password",
                     "Password",
                     pass,
                     Message::HiddenPassword,
@@ -192,73 +181,56 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 s,
                 "Other network…",
                 None,
-                control(label("Join", text::SMALL, s.ink))
-                    .pill(s, crate::ui::control::Pill::Plain)
-                    .on_press(Message::HiddenOpen(true))
-                    .into(),
+                button_ink(s, "Join", s.ink, Message::HiddenOpen(true)),
             ));
         }
         out.extend(group(s, Some("Wi-Fi"), current));
         out.extend(group(s, Some("Other networks"), rows));
-
-        // Saved networks: join by themselves or not, forget. The switches' meaning is said
-        // once, over them.
-        let mut saved: Vec<Option<Element<'_, Message>>> = vec![Some(
-            container(
-                row![
-                    iced::widget::Space::new().width(Length::Fill),
-                    label("Join automatically", text::CAPTION, s.ink_dim),
-                    iced::widget::Space::new().width(FORGET_W + tok::L),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding(iced::Padding {
-                top: tok::L,
-                right: tok::XL,
-                bottom: tok::XXS,
-                left: tok::XL,
-            })
-            .into(),
-        )];
-        let rows: Vec<Option<Element<'_, Message>>> = n
+        let saved_rows: Vec<Option<crate::ui::core::View>> = n
             .saved
             .iter()
             .filter(|k| matches(&k.ssid) || matches("saved"))
             .map(|k| {
                 let asking = st.forget_net.as_deref() == Some(k.ssid.as_str());
                 Some(
-                    container(
-                        row![
-                            label(k.ssid.clone(), text::BODY, s.ink).width(Length::Fill),
-                            ui::switch(s, k.auto, Message::AutoJoinNet(k.ssid.clone(), !k.auto)),
-                            control(label(
-                                if asking { "Forget?" } else { "Forget" },
-                                text::SMALL,
-                                if asking { s.bad } else { s.ink },
+                    plain_row(
+                        row()
+                            .w_full()
+                            .gap(tok::L)
+                            .center_cross()
+                            .child(el().grow().child(label(k.ssid.clone(), text::BODY, s.ink)))
+                            .child(switch(
+                                s,
+                                k.auto,
+                                &k.ssid,
+                                Message::AutoJoinNet(k.ssid.clone(), !k.auto),
                             ))
-                            .pill(s, crate::ui::control::Pill::Plain)
-                            .width(FORGET_W)
-                            .center_x()
-                            .on_press(Message::ForgetNet(k.ssid.clone())),
-                        ]
-                        .spacing(tok::L)
-                        .align_y(Alignment::Center),
+                            .child(el().w(FORGET_W).center().child(button_ink(
+                                s,
+                                if asking { "Forget?" } else { "Forget" },
+                                if asking { s.bad } else { s.ink },
+                                Message::ForgetNet(k.ssid.clone()),
+                            ))),
+                        46.0,
                     )
-                    .padding([tok::NONE, tok::XL])
-                    .height(46)
-                    .align_y(Alignment::Center)
-                    .into(),
+                    .key(format!("saved-{}", k.ssid)),
                 )
             })
             .collect();
-        if rows.is_empty() {
-            saved.clear();
+        if !saved_rows.is_empty() {
+            let mut saved = vec![Some(
+                row()
+                    .w_full()
+                    .pad(tok::XL, tok::L, tok::XL, tok::XXS)
+                    .center_cross()
+                    .child(el().grow())
+                    .child(label("Join automatically", text::CAPTION, s.ink_dim))
+                    .child(el().w(FORGET_W + tok::L)),
+            )];
+            saved.extend(saved_rows);
+            out.extend(group(s, Some("Saved networks"), saved));
         }
-        saved.extend(rows);
-        out.extend(group(s, Some("Saved networks"), saved));
     }
-
-    // Ethernet: the cable, the link, its addresses.
     if let Some(w) = &n.wired {
         let status = if w.connected {
             match w.speed {
@@ -280,11 +252,8 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
         }
         out.extend(group(s, Some("Ethernet"), rows));
     }
-
-    // IP settings of the connection in use.
     if let Some((_, name)) = &st.ip_for {
         let e = &st.ip_edit;
-        // Manual starts from the address and router in use now (edited, not typed out).
         let now = n
             .wired
             .as_ref()
@@ -335,7 +304,6 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 None,
                 field(
                     s,
-                    "ip-address",
                     "192.168.1.50/24",
                     &e.address,
                     move |t| {
@@ -354,7 +322,6 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 None,
                 field(
                     s,
-                    "ip-router",
                     "192.168.1.1",
                     &e.router,
                     move |t| {
@@ -387,7 +354,6 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 None,
                 field(
                     s,
-                    "ip-dns",
                     "1.1.1.1, 9.9.9.9",
                     &e.dns,
                     move |t| {
@@ -402,28 +368,23 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
         }
         if *e != IpEdit::from(&st.ip_saved) {
             rows.push(Some(
-                container(
-                    row![
-                        iced::widget::Space::new().width(Length::Fill),
-                        control(label("Revert", text::SMALL, s.ink))
-                            .pill(s, crate::ui::control::Pill::Plain)
-                            .on_press(Message::IpEdit(IpEdit::from(&st.ip_saved))),
-                        control(label("Apply", text::SMALL, s.on_accent))
-                            .pill(s, crate::ui::control::Pill::Primary)
-                            .on_press(Message::IpApply),
-                    ]
-                    .spacing(tok::M)
-                    .align_y(Alignment::Center),
-                )
-                .padding([tok::M, tok::XL])
-                .into(),
+                row()
+                    .w_full()
+                    .padding(tok::XL, tok::M)
+                    .gap(tok::M)
+                    .end()
+                    .center_cross()
+                    .child(button_ink(
+                        s,
+                        "Revert",
+                        s.ink,
+                        Message::IpEdit(IpEdit::from(&st.ip_saved)),
+                    ))
+                    .child(button(s, "Apply", Kind::Primary, Message::IpApply)),
             ));
         }
         out.extend(group(s, Some("IP settings"), rows));
     }
-
-    // Hotspot: shares Ethernet over Wi-Fi (the one Wi-Fi radio cannot join a network and host
-    // one at once).
     if n.has_wifi {
         let wired_up = n.wired.as_ref().is_some_and(|w| w.connected);
         let mut rows = Vec::new();
@@ -432,7 +393,7 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 s,
                 "Hotspot",
                 None,
-                ui::switch(s, true, Message::HotspotOn(false)),
+                switch(s, true, "hotspot", Message::HotspotOn(false)),
             ));
             if let Some(h) = &st.hotspot {
                 rows.push(copy_row(s, "Name", h.name.clone()));
@@ -443,7 +404,7 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 s,
                 "Hotspot",
                 None,
-                ui::switch(s, false, Message::HotspotOn(true)),
+                switch(s, false, "hotspot", Message::HotspotOn(true)),
             ));
             let (name, pass) = st.hotspot_edit.clone();
             let p2 = pass.clone();
@@ -453,7 +414,6 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 None,
                 field(
                     s,
-                    "hotspot-name",
                     "Name",
                     &name,
                     move |t| Message::HotspotEdit(t, p2.clone()),
@@ -467,7 +427,6 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 None,
                 field(
                     s,
-                    "hotspot-password",
                     "8 characters or more",
                     &pass,
                     move |t| Message::HotspotEdit(name.clone(), t),
@@ -480,20 +439,18 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 s,
                 "Hotspot",
                 Some("Shares Ethernet over Wi-Fi: plug in a cable first"),
-                iced::widget::Space::new().into(),
+                el(),
             ));
         }
         out.extend(group(s, Some("Hotspot"), rows));
     }
-
-    // VPNs kestrel knows (installed ones only).
     let mut vpn = Vec::new();
     if let Some(on) = cx.vpn.warp {
         vpn.push(row_of(
             s,
             "Cloudflare WARP",
             None,
-            ui::switch(s, on, chg(Change::Warp(!on))),
+            switch(s, on, "warp", chg(Change::Warp(!on))),
         ));
     }
     if let Some(on) = cx.vpn.tailscale {
@@ -501,16 +458,12 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
             s,
             "Tailscale",
             None,
-            ui::switch(s, on, chg(Change::Tailscale(!on))),
+            switch(s, on, "tailscale", chg(Change::Tailscale(!on))),
         ));
     }
     out.extend(group(s, Some("VPN"), vpn));
     if let Some(e) = &st.error {
-        out.push(label(e.clone(), text::SMALL, s.bad).into());
+        out.push(label(e.clone(), text::SMALL, s.bad));
     }
     out
 }
-
-/// "Forget" and "Forget?" the same width (a button that grows when asked jumped under the
-/// pointer), and the switches' caption spaced from it.
-const FORGET_W: f32 = 72.0;

@@ -1,7 +1,6 @@
 //! Settings › about: its page.
 
 use super::*;
-use crate::theme::tok;
 
 /// The About page as text, one line each (the computer's name left out).
 pub(super) fn system_report(a: &crate::services::about::About) -> String {
@@ -21,7 +20,10 @@ pub(super) fn system_report(a: &crate::services::about::About) -> String {
     lines.join("\n")
 }
 
-pub(super) fn about_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// The page on kestrel's own core.
+pub(super) fn about_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{button_ink, field_focus, group, row_of, value_row};
+    use crate::ui::core::label;
     let s = cx.scheme;
     let Some(a) = &st.about else {
         return Vec::new();
@@ -34,36 +36,29 @@ pub(super) fn about_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
         hardware.push(value_row(s, "Graphics", g.clone()));
     }
     hardware.push(value_row(s, "Disk", a.disk.clone()));
+    let name = match &st.rename {
+        Some(t) => field_focus(
+            s,
+            "Name",
+            t,
+            |t| Message::Rename(Some(t)),
+            Some(Message::RenameSubmit),
+            false,
+        ),
+        None => button_ink(
+            s,
+            &a.hostname,
+            s.ink,
+            Message::Rename(Some(a.hostname.clone())),
+        ),
+    };
     [
         group(
             s,
             None,
             vec![
                 value_row(s, "Device", a.device.clone()),
-                row_of(
-                    s,
-                    "Name",
-                    None,
-                    match &st.rename {
-                        Some(t) => container(
-                            text_input("Name", t)
-                                .id(iced::widget::Id::new("rename"))
-                                .on_input(|t| Message::Rename(Some(t)))
-                                .on_submit(Message::RenameSubmit)
-                                .padding([tok::S, tok::L])
-                                .size(text::BODY)
-                                .font(theme::FONT)
-                                .width(220)
-                                .style(crate::ui::input_style(s)),
-                        )
-                        .style(move |_| ui::field_style(s))
-                        .into(),
-                        None => control(label(a.hostname.clone(), text::SMALL, s.ink))
-                            .pill(s, crate::ui::control::Pill::Plain)
-                            .on_press(Message::Rename(Some(a.hostname.clone())))
-                            .into(),
-                    },
-                ),
+                row_of(s, "Name", None, name),
             ],
         ),
         group(s, Some("Hardware"), hardware),
@@ -78,7 +73,6 @@ pub(super) fn about_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                 value_row(s, "Up for", a.uptime.clone()),
             ],
         ),
-        // Everything above as plain text, for a bug report or a forum post (no computer name).
         group(
             s,
             None,
@@ -86,19 +80,12 @@ pub(super) fn about_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                 s,
                 "System report",
                 None,
-                control(label("Copy", text::SMALL, s.ink))
-                    .pill(s, crate::ui::control::Pill::Plain)
-                    .on_press(Message::Copy(system_report(a)))
-                    .into(),
+                button_ink(s, "Copy", s.ink, Message::Copy(system_report(a))),
             )],
         ),
     ]
     .into_iter()
     .flatten()
-    .chain(
-        st.error
-            .clone()
-            .map(|e| label(e, text::SMALL, s.bad).into()),
-    )
+    .chain(st.error.clone().map(|e| label(e, text::SMALL, s.bad)))
     .collect()
 }

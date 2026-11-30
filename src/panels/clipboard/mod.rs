@@ -13,14 +13,13 @@ pub use store::*;
 pub use update::*;
 pub use view::*;
 
-use super::cx::Cx;
 use crate::theme::tok;
 use crate::theme::{self, Scheme, text};
-use crate::ui::{self, Icon, control, icon, label, label_w};
-use iced::widget::{Space, container, mouse_area};
-use iced::{Alignment, Element, Length, Task};
+use crate::ui::{self, Icon};
+use kestrel_runtime::Task;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub const WIDTH: f32 = crate::theme::tok::PANEL_XL;
 /// The list on the left; the selected entry's preview fills the rest.
@@ -43,9 +42,30 @@ pub struct Clip {
     pub entry: crate::services::clips::Entry,
     pub preview: String,
     pub thumb: Option<PathBuf>,
+    /// Its place among the pinned entries (pinned first, in the order pinned), read with the
+    /// list: the history's pins were read (locked and copied) for every row drawn.
+    pub pin: Option<usize>,
+    /// What the filter looks in: the preview lowercased, once, when the list is read (every
+    /// preview was lowercased for each filtering, several times per key typed and per frame).
+    search: String,
 }
 
 impl Clip {
+    /// The entry as the panel lists it: its id as text, its preview, thumbnail and pin.
+    pub fn new(
+        entry: crate::services::clips::Entry,
+        thumb: Option<PathBuf>,
+        pin: Option<usize>,
+    ) -> Clip {
+        Clip {
+            key: entry.id.to_string(),
+            search: entry.preview.to_lowercase(),
+            preview: entry.preview.clone(),
+            thumb,
+            pin,
+            entry,
+        }
+    }
     pub fn id(&self) -> &str {
         &self.key
     }
@@ -95,9 +115,6 @@ pub struct State {
     /// The scrollbar is being dragged; where the pointer is on it (0 to 1).
     pub dragging: bool,
     bar_at: f32,
-    /// While dragging: where the pointer was in the panel and the bar position then, so the
-    /// drag follows the pointer anywhere over the panel (not only on the slim bar).
-    anchor: Option<(f32, f32)>,
     query: String,
     selected: usize,
     /// First visible row of the filtered list.
@@ -106,6 +123,12 @@ pub struct State {
     /// where it is now (springing towards its target on a wheel step) and where it is going.
     pub glide: crate::motion::Spring,
     clips: Option<Vec<Clip>>,
+    /// Counts the changes to `clips` (`clips_mut`, `set_clips`): which list `shown` was made
+    /// from.
+    list: u64,
+    /// The rows the filter last gave, with the query and list they were made from: a frame or
+    /// an update with the same query and list does not filter again.
+    shown: std::cell::RefCell<Option<Shown>>,
     /// Thumbnails being made (by entry id).
     pending: HashSet<String>,
     /// "Clear all" was pressed once.
@@ -119,6 +142,27 @@ pub struct State {
     reading: HashSet<String>,
 }
 
+/// Rows matching a query in one list (`filtered`).
+struct Shown {
+    query: String,
+    list: u64,
+    rows: Arc<[usize]>,
+}
+
+impl State {
+    /// The entries, to change: what the filter showed is made again after.
+    fn clips_mut(&mut self) -> Option<&mut Vec<Clip>> {
+        self.list += 1;
+        self.clips.as_mut()
+    }
+
+    /// A new list of entries (or none).
+    fn set_clips(&mut self, clips: Option<Vec<Clip>>) {
+        self.list += 1;
+        self.clips = clips;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     /// The pointer came onto a row: it becomes the selection (one highlight, never two).
@@ -127,8 +171,6 @@ pub enum Message {
     BarPress,
     BarMove(f32),
     BarRelease,
-    /// While dragging: the pointer moved (its y on the screen).
-    DragMove(f32),
     /// The pointer left the rows.
     LeaveRows,
     Loaded(Vec<Clip>),
@@ -151,12 +193,37 @@ pub enum Message {
     Preview(String, String),
     /// Full texts of the rows around the view, read ahead in one go.
     Texts(Vec<(String, String)>),
+    /// A copied link or path opened (in its app), or a path's folder.
+    Open(String),
+}
+
+/// What a copied text can be acted on as (as KDE's Klipper and Alfred's universal actions
+/// offer): a link to open, a file or folder to open or show in its folder.
+pub(super) enum Copied {
+    Link(String),
+    Path(String),
+    Other,
+}
+
+/// What `text` is, for its actions.
+pub(super) fn kind_of(text: &str) -> Copied {
+    let t = text.trim();
+    if (t.starts_with("https://") || t.starts_with("http://")) && !t.contains(char::is_whitespace) {
+        return Copied::Link(t.to_string());
+    }
+    if (t.starts_with('/') || t.starts_with("~/")) && !t.contains('\n') && t.len() < 300 {
+        let path = match t.strip_prefix("~/") {
+            Some(rest) => format!("{}/{rest}", std::env::var("HOME").unwrap_or_default()),
+            None => t.to_string(),
+        };
+        if std::path::Path::new(&path).exists() {
+            return Copied::Path(path);
+        }
+    }
+    Copied::Other
 }
 
 type Act = super::action::Action<Message>;
-
-pub(super) static INPUT_ID: std::sync::LazyLock<iced::widget::Id> =
-    std::sync::LazyLock::new(|| iced::widget::Id::new("clipboard-input"));
 
 pub fn open(st: &mut State) -> Act {
     st.query.clear();
@@ -166,30 +233,32 @@ pub fn open(st: &mut State) -> Act {
     st.glide.snap(0.0);
     st.confirm_clear = false;
     st.pending.clear();
-    Act::Run(Task::batch([
-        Task::perform(clip_list(), Message::Loaded),
-        Task::Iced(iced::widget::focus(INPUT_ID.clone())),
-    ]))
-}
-
-/// The pinned entries' ids, in the order they were pinned.
-fn pinned() -> Vec<String> {
-    crate::services::clips::pinned()
-        .iter()
-        .map(u64::to_string)
-        .collect()
+    Act::Run(Task::perform(clip_list(), Message::Loaded))
 }
 
 /// Indices of the entries matching the filter, pinned ones first. "image" finds pictures.
-fn filtered(st: &State) -> Vec<usize> {
+/// Kept for the query and list it was made from (`State::shown`).
+fn filtered(st: &State) -> Arc<[usize]> {
     let Some(clips) = &st.clips else {
-        return Vec::new();
+        return Arc::from([]);
     };
-    matching(clips, &st.query, &pinned())
+    if let Some(s) = st.shown.borrow().as_ref()
+        && s.list == st.list
+        && s.query == st.query
+    {
+        return s.rows.clone();
+    }
+    let rows: Arc<[usize]> = matching(clips, &st.query).into();
+    *st.shown.borrow_mut() = Some(Shown {
+        query: st.query.clone(),
+        list: st.list,
+        rows: rows.clone(),
+    });
+    rows
 }
 
-/// Indices of the `clips` matching `query`, the `pins` (ids) first in their order.
-fn matching(clips: &[Clip], query: &str, pins: &[String]) -> Vec<usize> {
+/// Indices of the `clips` matching `query`, the pinned first in their order.
+fn matching(clips: &[Clip], query: &str) -> Vec<usize> {
     let q = query.trim().to_lowercase();
     let mut v: Vec<usize> = clips
         .iter()
@@ -197,20 +266,15 @@ fn matching(clips: &[Clip], query: &str, pins: &[String]) -> Vec<usize> {
         .filter(|(_, c)| {
             q.is_empty()
                 || if c.is_image() {
-                    "image picture screenshot".contains(q.as_str())
-                        || c.preview.to_lowercase().contains(&q)
+                    "image picture screenshot".contains(q.as_str()) || c.search.contains(&q)
                 } else {
-                    c.preview.to_lowercase().contains(&q)
+                    c.search.contains(&q)
                 }
         })
         .map(|(i, _)| i)
         .collect();
     // Pinned first, in the order they were pinned; the rest newest first.
-    v.sort_by_key(|&i| {
-        pins.iter()
-            .position(|p| p == clips[i].id())
-            .unwrap_or(usize::MAX)
-    });
+    v.sort_by_key(|&i| clips[i].pin.unwrap_or(usize::MAX));
     v
 }
 
@@ -237,22 +301,35 @@ fn max_scroll(n: usize) -> f32 {
     (n as f32 * STRIDE - VIEW_H).max(0.0)
 }
 
-/// Scrolls to `px`: at once (a touchpad, a drag, a key) or gliding (a wheel step).
-fn scroll_to(st: &mut State, px: f32, glide: bool) {
-    if glide && !crate::motion::instant() {
-        st.glide.to(px, tok::SPRING_SHOW);
-    } else {
-        st.glide.snap(px);
-    }
+/// Scrolls to `px`. A wheel step (`glide`) glides on the render thread (the view's rows move on
+/// the scroll's spring, `view::core_view`); here the place is simply where it goes.
+fn scroll_to(st: &mut State, px: f32, _glide: bool) {
+    st.glide.snap(px);
     st.top = (px / STRIDE).floor().max(0.0) as usize;
 }
 
-/// The preview pane's size.
+/// The scroll bar's grab area beside the rows (`view`).
+const BAR_W: f32 = 14.0;
+/// The panel's padding, and the gap between the list and the preview (`view`).
+const PAD: f32 = crate::theme::tok::L;
+
+/// The rows' width: the list's, less the scroll bar and its gap when there is one.
+fn rows_w(n: usize) -> f32 {
+    if n > ROWS {
+        LIST_W - BAR_W - crate::theme::tok::S
+    } else {
+        LIST_W
+    }
+}
+
+/// The preview pane's size, of what `view` lays out: beside the list, above its buttons (one
+/// line of small words in a pill, a gap above them). It was older numbers, 6 px narrower than
+/// the pane and 18 px shorter, so the buttons sat above the list's bottom edge.
 fn preview_size() -> (f32, f32) {
-    (
-        WIDTH - LIST_W - 14.0 - 28.0,
-        ROWS as f32 * (ROW_H + 2.0) - 56.0,
-    )
+    use crate::theme::{text, tok};
+    use crate::ui::control::PILL_PAD_Y;
+    let buttons = text::run("", text::SMALL, crate::theme::MEDIUM).line_height() + 2.0 * PILL_PAD_Y;
+    (WIDTH - 2.0 * PAD - LIST_W - PAD, VIEW_H - tok::L - buttons)
 }
 
 /// The full texts of the text rows in and near view, read ahead off the drawing thread, so
@@ -262,10 +339,10 @@ fn texts_for_view(st: &mut State) -> Task<Message> {
         return Task::none();
     };
     let want: Vec<(String, String)> = filtered(st)
-        .into_iter()
+        .iter()
         .skip(st.top)
         .take(ROWS * 2)
-        .map(|i| &clips[i])
+        .map(|&i| &clips[i])
         .filter(|c| !c.is_image() && !st.texts.contains_key(c.id()) && !st.reading.contains(c.id()))
         .map(|c| (c.id().to_string(), c.id().to_string()))
         .collect();
@@ -334,10 +411,10 @@ fn row_pictures(st: &State) -> Task<Message> {
         return Task::none();
     };
     let files: Vec<PathBuf> = filtered(st)
-        .into_iter()
+        .iter()
         .skip(st.top)
         .take(ROWS * 2)
-        .filter_map(|i| clips[i].thumb.clone())
+        .filter_map(|&i| clips[i].thumb.clone())
         .filter(|t| ui::fitted_file_ready(t, THUMB_W, THUMB_H).is_none())
         .collect();
     if files.is_empty() {
@@ -362,10 +439,10 @@ fn thumbs_for_view(st: &mut State) -> Task<Message> {
         return rows;
     };
     let want: Vec<String> = filtered(st)
-        .into_iter()
+        .iter()
         .skip(st.top)
         .take(ROWS * 2)
-        .map(|i| &clips[i])
+        .map(|&i| &clips[i])
         .filter(|c| c.is_image() && c.thumb.is_none() && !st.pending.contains(c.id()))
         .map(|c| c.id().to_string())
         .collect();
@@ -376,14 +453,21 @@ fn thumbs_for_view(st: &mut State) -> Task<Message> {
         st.pending
             .insert(l.split('\t').next().unwrap_or_default().to_string());
     }
+    // All of it on a blocking thread: the history's list is read under its lock, which the
+    // clipboard watcher holds while it writes a new copy (a task runs on the UI thread until
+    // it first waits).
     Task::perform(
         async move {
-            let mut out = Vec::new();
-            for line in want {
-                let id = line.split('\t').next().unwrap_or_default().to_string();
-                out.push((id, thumbnail(&line).await));
-            }
-            out
+            tokio::task::spawn_blocking(move || {
+                want.into_iter()
+                    .map(|line| {
+                        let id = line.split('\t').next().unwrap_or_default().to_string();
+                        (id, thumbnail(&line))
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
         },
         Message::Thumbs,
     )
@@ -399,67 +483,64 @@ mod tests {
     #[test]
     fn pictures_are_told_from_text() {
         use crate::services::clips::Entry;
-        let c = Clip {
-            key: "1".into(),
-            entry: Entry {
+        let c = Clip::new(
+            Entry {
                 id: 1,
                 mime: "image/png".into(),
                 size: Some((562, 850)),
                 bytes: 248 * 1024,
                 ..Entry::default()
             },
-            preview: String::new(),
-            thumb: None,
-        };
+            None,
+            None,
+        );
         assert!(c.is_image());
         assert_eq!(c.image_info(), "PNG · 562 × 850 · 248 KiB");
-        let t = Clip {
-            key: "2".into(),
-            entry: Entry {
+        let t = Clip::new(
+            Entry {
                 id: 2,
                 mime: "text/plain;charset=utf-8".into(),
+                preview: "https://www.github.com/anomalyco/rune".into(),
                 ..Entry::default()
             },
-            preview: "https://www.github.com/anomalyco/rune".into(),
-            thumb: None,
-        };
+            None,
+            None,
+        );
         assert!(!t.is_image());
         assert_eq!(t.text_info(), "Link · github.com");
     }
 
-    /// Ids far past any real history's, so the history's own pins (read by `filtered`) never
+    /// Ids far past any real history's.
     /// name one of these.
     const BASE: u64 = 1 << 60;
 
     fn text(n: u64, preview: &str) -> Clip {
         use crate::services::clips::Entry;
-        Clip {
-            key: (BASE + n).to_string(),
-            entry: Entry {
+        Clip::new(
+            Entry {
                 id: BASE + n,
                 mime: "text/plain;charset=utf-8".into(),
                 preview: preview.into(),
                 ..Entry::default()
             },
-            preview: preview.into(),
-            thumb: None,
-        }
+            None,
+            None,
+        )
     }
 
     fn picture(n: u64) -> Clip {
         use crate::services::clips::Entry;
-        Clip {
-            key: (BASE + n).to_string(),
-            entry: Entry {
+        Clip::new(
+            Entry {
                 id: BASE + n,
                 mime: "image/png".into(),
                 size: Some((10, 10)),
                 bytes: 3 * 1024 * 1024 / 2,
                 ..Entry::default()
             },
-            preview: String::new(),
-            thumb: None,
-        }
+            None,
+            None,
+        )
     }
 
     fn key(n: u64) -> String {
@@ -483,29 +564,60 @@ mod tests {
             text(1, "goodbye"),
             text(2, "WORLD news"),
         ];
-        assert_eq!(matching(&clips, "", &[]), [0, 1, 2]);
-        assert_eq!(matching(&clips, "  world ", &[]), [0, 2]);
-        assert_eq!(matching(&clips, "nothing", &[]), Vec::<usize>::new());
+        assert_eq!(matching(&clips, ""), [0, 1, 2]);
+        assert_eq!(matching(&clips, "  world "), [0, 2]);
+        assert_eq!(matching(&clips, "nothing"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_filter_looks_in_the_preview_lowercased_once() {
+        let c = text(0, "Ünïcode ÄND Case");
+        assert_eq!(c.search, "ünïcode änd case");
+        assert_eq!(matching(&[c], "ÄnD"), [0]);
+    }
+
+    /// The same query on the same list is not filtered again; a new query, or a change to
+    /// the list (a delete, a pin), is.
+    #[test]
+    fn the_rows_shown_are_kept_until_the_query_or_list_changes() {
+        let mut st = loaded(vec![
+            text(0, "apple"),
+            text(1, "banana"),
+            text(2, "apricot"),
+        ]);
+        let _ = update(&mut st, Message::Query("ap".into()));
+        let first = filtered(&st);
+        assert_eq!(&*first, [0, 2]);
+        assert!(Arc::ptr_eq(&first, &filtered(&st)), "kept");
+        let _ = update(&mut st, Message::Move(1));
+        assert!(Arc::ptr_eq(&first, &filtered(&st)), "kept across updates");
+        let _ = update(&mut st, Message::Query("b".into()));
+        assert_eq!(&*filtered(&st), [1]);
+        let _ = update(&mut st, Message::Query("ap".into()));
+        let _ = update(&mut st, Message::Pin(1));
+        assert_eq!(&*filtered(&st), [2, 0], "the pin comes first");
+        let _ = update(&mut st, Message::Delete(0));
+        assert_eq!(&*filtered(&st), [0]);
     }
 
     #[test]
     fn pictures_are_found_by_what_they_are() {
         let clips = vec![text(0, "an image of a cat"), picture(1), text(2, "cat")];
-        assert_eq!(matching(&clips, "image", &[]), [0, 1]);
-        assert_eq!(matching(&clips, "screenshot", &[]), [1]);
-        assert_eq!(matching(&clips, "pic", &[]), [1]);
-        assert_eq!(matching(&clips, "cat", &[]), [0, 2]);
+        assert_eq!(matching(&clips, "image"), [0, 1]);
+        assert_eq!(matching(&clips, "screenshot"), [1]);
+        assert_eq!(matching(&clips, "pic"), [1]);
+        assert_eq!(matching(&clips, "cat"), [0, 2]);
     }
 
     #[test]
     fn pinned_entries_come_first_in_the_order_pinned() {
-        let clips: Vec<Clip> = (0..5).map(|i| text(i, &format!("e{i}"))).collect();
-        let pins = [key(3), key(1)];
-        assert_eq!(matching(&clips, "", &pins), [3, 1, 0, 2, 4]);
+        let mut clips: Vec<Clip> = (0..5).map(|i| text(i, &format!("e{i}"))).collect();
+        assert_eq!(matching(&clips, ""), [0, 1, 2, 3, 4]);
+        clips[3].pin = Some(0);
+        clips[1].pin = Some(1);
+        assert_eq!(matching(&clips, ""), [3, 1, 0, 2, 4]);
         // Filtered too: a pin that does not match stays out.
-        assert_eq!(matching(&clips, "e1", &pins), [1]);
-        // A pin no longer in the history changes nothing.
-        assert_eq!(matching(&clips, "", &[key(99)]), [0, 1, 2, 3, 4]);
+        assert_eq!(matching(&clips, "e1"), [1]);
     }
 
     #[test]

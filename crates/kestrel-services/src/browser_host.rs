@@ -321,8 +321,9 @@ async fn fetch_art(url: &str) -> Option<String> {
         image::ImageFormat::WebP => "webp",
         _ => return None,
     };
+    // Whole: a cover being written is already a file the check above would hand out.
     let file = dir.join(format!("{stem}.{ext}"));
-    std::fs::write(&file, &bytes).ok()?;
+    crate::files::write_atomic(&file, &bytes).ok()?;
     Some(file.to_string_lossy().into_owned())
 }
 

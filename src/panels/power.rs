@@ -1,12 +1,10 @@
 //! Power: lock, suspend, log out, restart, shut down. The last three ask once more.
 
-use super::cx::Cx;
 use crate::services::{hyprland, logind};
 use crate::theme::text;
 use crate::theme::tok;
-use crate::ui::{Icon, control, icon, label};
-use iced::widget::{Space, column, row};
-use iced::{Alignment, Element, Length, Task};
+use crate::ui::Icon;
+use kestrel_runtime::Task;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -25,7 +23,7 @@ impl Action {
         Self::Restart,
         Self::ShutDown,
     ];
-    fn icon(self) -> Icon {
+    pub(crate) fn icon(self) -> Icon {
         match self {
             Self::Lock => Icon::Lock,
             Self::Suspend => Icon::Moon,
@@ -34,7 +32,7 @@ impl Action {
             Self::ShutDown => Icon::Power,
         }
     }
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Lock => "Lock",
             Self::Suspend => "Suspend",
@@ -44,7 +42,7 @@ impl Action {
         }
     }
     /// The armed row asks, in red ("Click again to …" was hint text: the design rules).
-    fn confirm(self) -> Option<&'static str> {
+    pub(crate) fn confirm(self) -> Option<&'static str> {
         match self {
             Self::LogOut => Some("Log out?"),
             Self::Restart => Some("Restart?"),
@@ -87,38 +85,51 @@ pub fn run(a: Action) -> Task<()> {
     }
 }
 
-pub fn view<'a>(st: &State, cx: &Cx<'a>) -> Element<'a, Message> {
-    let s = cx.scheme;
-    let armed = st.armed;
-    let rows = Action::ALL.map(|a| {
-        let is_armed = armed == Some(a);
+/// One row's height.
+const ROW: f32 = 40.0;
+
+/// The panel on kestrel's own core: the same rows as `view`, the armed one red and asking.
+pub fn core_view(st: &State, s: crate::theme::Scheme) -> crate::ui::core::View {
+    use crate::ui::core::{self as k, Outbox};
+    use kestrel_ui::{col, row};
+    let rows = Action::ALL.into_iter().map(|a| {
+        let is_armed = st.armed == Some(a);
         let fg = if is_armed { s.base } else { s.ink };
         let kind = if is_armed {
             crate::ui::control::Kind::Danger
         } else {
             crate::ui::control::Kind::Ghost
         };
-        let text_s = if is_armed {
+        let words = if is_armed {
             a.confirm().unwrap_or(a.label())
         } else {
             a.label()
         };
-        control(
-            row![
-                icon(a.icon(), tok::ICON, fg),
-                label(text_s, text::BODY, fg),
-                Space::new().width(Length::Fill),
-            ]
-            .spacing(tok::L)
-            .align_y(Alignment::Center),
+        k::kind(
+            row()
+                .key(a.label())
+                .w_full()
+                .h(ROW)
+                .padding(tok::L, tok::NONE)
+                .gap(tok::L)
+                .center_cross()
+                .radius(tok::R_ROW())
+                .child(k::icon(a.icon(), tok::ICON, fg))
+                .child(k::label(words, text::BODY, fg)),
+            s,
+            kind,
         )
-        .padding([tok::NONE, tok::L])
-        .height(40)
-        .width(Length::Fill)
-        .radius(tok::R_ROW())
-        .kind(s, kind)
-        .on_press(Message::Press(a))
-        .into()
+        .away(kestrel_ui::Away::FADE)
+        .on_press(move |o: &mut Outbox| {
+            o.messages
+                .push(crate::app::Message::Panel(super::Message::Power(
+                    Message::Press(a),
+                )));
+        })
     });
-    column(rows).spacing(tok::XXS).padding(tok::M).into()
+    col()
+        .w_full()
+        .padding(tok::PANEL_PAD, tok::PANEL_PAD)
+        .gap(tok::XXS)
+        .children(rows)
 }

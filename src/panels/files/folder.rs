@@ -84,21 +84,57 @@ pub(super) fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Reads `dir` and shows it.
-pub(super) fn load(st: &mut State, dir: PathBuf) {
-    let mut listing: Vec<Item> = std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| st.hidden || !e.file_name().to_string_lossy().starts_with('.'))
-                .filter_map(|e| item(e.path(), None))
-                .collect()
-        })
-        .unwrap_or_default();
+/// What is in `dir`, sorted by `s`, or why it cannot be read: a read and a stat per entry,
+/// slow on a big folder, a cold disk or a network drive. Blocking: for a background thread.
+pub(super) fn read(dir: &Path, hidden: bool, s: Sort) -> Read {
+    let rd = std::fs::read_dir(dir).map_err(|e| unreadable(&e))?;
+    let mut listing: Vec<Item> = rd
+        .flatten()
+        .filter(|e| hidden || !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|e| item(e.path(), None))
+        .collect();
+    sort(&mut listing, s);
+    Ok(listing)
+}
+
+/// Why a folder could not be read, in words.
+fn unreadable(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            "You don’t have permission to open this folder".into()
+        }
+        std::io::ErrorKind::NotFound => "This folder is no longer there".into(),
+        _ => format!("This folder can’t be read: {e}"),
+    }
+}
+
+/// Why something could not be made or saved, in words.
+pub(super) fn cannot(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::AlreadyExists => "already exists here".into(),
+        std::io::ErrorKind::PermissionDenied => "you can’t write in this folder".into(),
+        _ => e.to_string(),
+    }
+}
+
+/// Goes to `dir` at once (its path, its sort, a new list) and reads what is in it off the UI
+/// thread (`Message::Listed`), as GTK's and macOS's pickers do; the rows shown stay until
+/// then, so no empty list flashes.
+pub(super) fn load(st: &mut State, dir: PathBuf) -> Task<Message> {
+    enter(st, dir);
+    st.reading += 1;
+    let (token, dir, hidden, sort) = (st.reading, st.dir.clone(), st.hidden, st.sort);
+    reading_dir(
+        move || read(&dir, hidden, sort),
+        move |items| Message::Listed(token, items),
+    )
+}
+
+/// `dir` is the folder shown: everything but its items (`listed`).
+pub(super) fn enter(st: &mut State, dir: PathBuf) {
     st.sort = sort_for(&dir);
-    sort(&mut listing, st.sort);
     st.dir = dir;
-    st.items = listing.clone();
-    st.listing = listing;
+    st.items = st.listing.clone();
     st.mode = Mode::Folder;
     st.query.clear();
     new_list(st);
@@ -106,6 +142,92 @@ pub(super) fn load(st: &mut State, dir: PathBuf) {
     st.click = None;
     st.new_folder = None;
     st.searching = false;
+    // Arrived: the path bar shows where.
+    st.editing_path = false;
+}
+
+/// The folder's items are in (read for `enter`): its list, and what is shown of it.
+pub(super) fn listed(st: &mut State, read: Read) {
+    let (items, why) = match read {
+        Ok(v) => (v, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
+    st.unreadable = why;
+    st.listing = items;
+    match st.mode {
+        Mode::Folder => st.items = st.listing.clone(),
+        // Typed while it was read: this folder's matches, with those found below it.
+        Mode::Search => {
+            let low = st.query.trim().to_lowercase();
+            let dir = st.dir.clone();
+            let below: Vec<Item> = std::mem::take(&mut st.items)
+                .into_iter()
+                .filter(|it| it.path.parent() != Some(dir.as_path()))
+                .collect();
+            st.items = st
+                .listing
+                .iter()
+                .filter(|it| it.name.to_lowercase().contains(&low))
+                .cloned()
+                .chain(below)
+                .collect();
+            sort(&mut st.items, st.sort);
+        }
+        Mode::Path | Mode::Recent => return,
+    }
+    new_list(st);
+}
+
+/// The folder shown read again (it changed on disk), everything else kept: what was selected
+/// and picked (those still there), where the list is, the search or path typed.
+pub(super) fn refresh(st: &mut State) -> Task<Message> {
+    st.reading += 1;
+    let (token, dir, hidden, sort) = (st.reading, st.dir.clone(), st.hidden, st.sort);
+    reading_dir(
+        move || read(&dir, hidden, sort),
+        move |items| Message::Refreshed(token, items),
+    )
+}
+
+/// `refresh`'s read is in.
+pub(super) fn refreshed(st: &mut State, read: Read) {
+    let keep = st
+        .selected
+        .and_then(|i| st.items.get(i))
+        .map(|i| i.path.clone());
+    let (pos, top, picked, anchor) = (st.pos, st.top, st.picked.clone(), st.anchor.clone());
+    let (look, list_keys) = (st.look.is_open(), st.list_keys);
+    match st.mode {
+        Mode::Folder | Mode::Search => listed(st, read),
+        // A typed path's list is its own, recent files are not this folder's.
+        Mode::Path | Mode::Recent => {
+            st.unreadable = read.as_ref().err().cloned();
+            st.listing = read.unwrap_or_default();
+            return;
+        }
+    }
+    st.selected = keep.and_then(|p| st.items.iter().position(|i| i.path == p));
+    st.picked = picked
+        .into_iter()
+        .filter(|p| st.items.iter().any(|i| i.path == *p))
+        .collect();
+    st.anchor = anchor.filter(|p| st.items.iter().any(|i| i.path == *p));
+    st.list_keys = list_keys;
+    // Where it was, as far as the list still reaches.
+    let max = max_pos(st);
+    st.pos = pos.min(max);
+    st.top = top.min(st.pos.floor() as usize);
+    // Quick Look stays on a file still there.
+    if look && st.selected.is_none() {
+        st.look.close();
+    }
+}
+
+/// How far the list scrolls, in rows: a new folder's row above it takes one.
+pub(super) fn max_pos(st: &State) -> f32 {
+    let extra = usize::from(st.new_folder.is_some());
+    let lines = shown(st).len().div_ceil(per_line(st)) + extra;
+    (lines as f32 - lines_shown(st)).max(0.0)
 }
 
 /// A different list is shown (a folder, recent files, a search, another filter): nothing in it
@@ -114,6 +236,8 @@ pub(super) fn load(st: &mut State, dir: PathBuf) {
 /// with the next one's).
 pub(super) fn new_list(st: &mut State) {
     st.selected = None;
+    // Nothing selected: nothing to look at.
+    st.look.close();
     st.picked.clear();
     st.anchor = None;
     st.top = 0;
@@ -121,12 +245,12 @@ pub(super) fn new_list(st: &mut State) {
 }
 
 /// Goes to `dir`, remembering where it came from (Back).
-pub(super) fn go(st: &mut State, dir: PathBuf) {
+pub(super) fn go(st: &mut State, dir: PathBuf) -> Task<Message> {
     if dir != st.dir && !st.dir.as_os_str().is_empty() {
         st.back.push(st.dir.clone());
         st.forward.clear();
     }
-    load(st, dir);
+    load(st, dir)
 }
 
 /// `~/x` and `/x` as a path.
@@ -134,6 +258,34 @@ pub(super) fn expand(p: &str) -> PathBuf {
     match p.strip_prefix('~') {
         Some(rest) => home().join(rest.trim_start_matches('/')),
         None => PathBuf::from(p),
+    }
+}
+
+/// A path in the form another app hands it over, as the plain path: a `file://` URI (what file
+/// managers and browsers copy; percent-encoded, `file://localhost/` too) or a path in quotes
+/// (a shell's quoting, Windows' "Copy as path"). `None`: `q` is not one of those (a plain path,
+/// a name, a search), taken as it is.
+pub(super) fn plain_path(q: &str) -> Option<String> {
+    let t = q.trim();
+    let bare = ['\'', '"']
+        .into_iter()
+        .find_map(|c| t.strip_prefix(c)?.strip_suffix(c))
+        .unwrap_or(t);
+    if let Some(rest) = bare.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        return rest.starts_with('/').then(|| decode(rest));
+    }
+    (bare.len() < t.len() && (bare.starts_with('/') || bare.starts_with('~')))
+        .then(|| bare.to_string())
+}
+
+/// What is typed in the path bar as a whole path: `/…` and `~/…` as they are, anything else in
+/// the folder shown (`Documents/Notes`, as Files' location field takes it).
+pub(super) fn typed_path(dir: &Path, q: &str) -> String {
+    if q.starts_with('/') || q.starts_with('~') {
+        q.to_string()
+    } else {
+        format!("{}/{q}", dir.display())
     }
 }
 
@@ -153,18 +305,21 @@ pub(super) fn split_typed(q: &str) -> (PathBuf, String) {
     (dir, prefix)
 }
 
-/// The entries of a typed path's folder that start like it.
-pub(super) fn completions(st: &State, q: &str) -> Vec<Item> {
+/// Whether `name` in a typed path's folder is one of its completions (`completions`).
+pub(super) fn completes(name: &str, low_prefix: &str, hidden: bool) -> bool {
+    let n = name.to_lowercase();
+    n.starts_with(low_prefix) && (hidden || low_prefix.starts_with('.') || !n.starts_with('.'))
+}
+
+/// The entries of a typed path's folder that start like it. Blocking: for a background
+/// thread.
+pub(super) fn completions(q: &str, hidden: bool) -> Vec<Item> {
     let (dir, prefix) = split_typed(q);
     let low = prefix.to_lowercase();
     let mut v: Vec<Item> = std::fs::read_dir(&dir)
         .map(|rd| {
             rd.flatten()
-                .filter(|e| {
-                    let n = e.file_name().to_string_lossy().to_lowercase();
-                    n.starts_with(&low)
-                        && (st.hidden || low.starts_with('.') || !n.starts_with('.'))
-                })
+                .filter(|e| completes(&e.file_name().to_string_lossy(), &low, hidden))
                 .filter_map(|e| item(e.path(), None))
                 .collect()
         })
@@ -175,24 +330,11 @@ pub(super) fn completions(st: &State, q: &str) -> Vec<Item> {
 }
 
 /// Files opened lately: the desktop's recently-used list, newest first, those still there.
+/// Blocking (the list can be large, and each file is looked at): for a background thread.
 pub(super) fn recent() -> Vec<Item> {
-    let p = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".local/share"))
-        .join("recently-used.xbel");
-    let Ok(text) = std::fs::read_to_string(p) else {
-        return Vec::new();
-    };
-    let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<Item> = text
-        .split("<bookmark ")
-        .skip(1)
-        .filter_map(|b| {
-            let href = b.split("href=\"").nth(1)?.split('"').next()?;
-            let path = PathBuf::from(decode(href.strip_prefix("file://")?));
-            if !seen.insert(path.clone()) || !path.is_file() {
-                return None;
-            }
+    let mut out: Vec<Item> = crate::services::recent::files()
+        .into_iter()
+        .filter_map(|path| {
             let rel = path
                 .parent()
                 .map(|d| d.strip_prefix(home()).unwrap_or(d).display().to_string());
@@ -226,8 +368,9 @@ pub(super) fn decode(s: &str) -> String {
 }
 
 /// Search below `dir` (services::search: fast, respects .gitignore, skips hidden unless asked). It stays on
-/// `dir`'s drive: from `/` it searched /dev, /proc and /sys and listed device nodes.
-pub(super) async fn search_below(dir: PathBuf, q: String, hidden: bool) -> Vec<PathBuf> {
+/// `dir`'s drive: from `/` it searched /dev, /proc and /sys and listed device nodes. Each
+/// result is looked at there too, with where it is under `dir`.
+pub(super) async fn search_below(dir: PathBuf, q: String, hidden: bool) -> Vec<Item> {
     use crate::services::search::{Options, find};
     let o = Options {
         max_results: 120,
@@ -236,9 +379,47 @@ pub(super) async fn search_below(dir: PathBuf, q: String, hidden: bool) -> Vec<P
         hidden,
         one_file_system: true,
     };
-    tokio::task::spawn_blocking(move || find(&dir, &q, o))
-        .await
-        .unwrap_or_default()
+    tokio::task::spawn_blocking(move || {
+        find(&dir, &q, o)
+            .into_iter()
+            .filter_map(|p| {
+                let rel = p
+                    .parent()
+                    .and_then(|d| d.strip_prefix(&dir).ok())
+                    .map(|d| d.display().to_string())
+                    .filter(|d| !d.is_empty());
+                item(p, rel)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// A blocking read's items as a message, on a background thread.
+pub(super) fn reading(
+    read: impl FnOnce() -> Vec<Item> + Send + 'static,
+    then: impl FnOnce(Vec<Item>) -> Message + Send + 'static,
+) -> Task<Message> {
+    Task::perform(
+        async move { tokio::task::spawn_blocking(read).await.unwrap_or_default() },
+        then,
+    )
+}
+
+/// A folder's read (`read`) as a message, on a background thread.
+fn reading_dir(
+    read: impl FnOnce() -> Read + Send + 'static,
+    then: impl FnOnce(Read) -> Message + Send + 'static,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(read)
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        },
+        then,
+    )
 }
 
 /// A shell pattern (`*`, `?`, and `[…]` classes with ranges and `!`/`^`), any case. Classes
@@ -338,4 +519,76 @@ pub(super) fn shown(st: &State) -> Vec<usize> {
         .filter(|(_, it)| passes(st, it))
         .map(|(i, _)| i)
         .collect()
+}
+
+/// Where saving puts the file: the name typed, in the folder shown; a path typed in the name
+/// (`~/Notes/a.txt`, `/tmp/a`, `Drafts/a.txt`) is followed, as GTK's and macOS's name fields
+/// do.
+pub(super) fn target(st: &State) -> Option<PathBuf> {
+    let n = st.name.trim();
+    if n.is_empty() || n.ends_with('/') {
+        return None;
+    }
+    let p = if n.starts_with('/') || n.starts_with('~') {
+        expand(n)
+    } else {
+        st.dir.join(n)
+    };
+    p.file_name()?;
+    Some(p)
+}
+
+/// Where a name's extension starts (in characters), as GTK and macOS select it: before the
+/// last dot, and before `.tar` of a `.tar.gz`; a name that is all extension (`.bashrc`) or has
+/// none is selected whole.
+pub(super) fn stem_len(name: &str) -> usize {
+    let Some(dot) = name.rfind('.').filter(|&d| d > 0) else {
+        return name.chars().count();
+    };
+    let stem = &name[..dot];
+    let cut = match stem.strip_suffix(".tar") {
+        Some(s) if !s.is_empty() => s.len(),
+        _ => dot,
+    };
+    name[..cut].chars().count()
+}
+
+/// The extension a filter's first plain pattern names (`*.pdf`, Chromium's `*.[hH][tT][mM]`),
+/// lower case.
+pub(super) fn filter_ext(f: &filechooser::Filter) -> Option<String> {
+    f.globs.iter().find_map(|g| {
+        let rest = g.strip_prefix("*.")?;
+        let mut out = String::new();
+        let mut c = rest.chars();
+        while let Some(ch) = c.next() {
+            match ch {
+                // A class of one letter in its cases: that letter.
+                '[' => {
+                    let class: String = c.by_ref().take_while(|&x| x != ']').collect();
+                    let mut letters = class.chars().map(|x| x.to_ascii_lowercase());
+                    let first = letters.next()?;
+                    if !letters.all(|x| x == first) || !first.is_ascii_alphanumeric() {
+                        return None;
+                    }
+                    out.push(first);
+                }
+                '*' | '?' | ']' => return None,
+                ch => out.push(ch.to_ascii_lowercase()),
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    })
+}
+
+/// Saving, another file type chosen: the name's extension becomes the type's, as macOS's
+/// format menu does (`page.html` under "Webpage, Single File" is `page.mhtml`). A name the new
+/// type already takes, a name without an extension, or a type without one stays as it is.
+pub(super) fn retype(name: &str, to: &filechooser::Filter) -> Option<String> {
+    let ext = filter_ext(to)?;
+    let dot = name.rfind('.').filter(|&d| d > 0)?;
+    let lower = name.to_lowercase();
+    if to.globs.iter().any(|g| glob(&g.to_lowercase(), &lower)) {
+        return None;
+    }
+    Some(format!("{}.{ext}", &name[..dot]))
 }

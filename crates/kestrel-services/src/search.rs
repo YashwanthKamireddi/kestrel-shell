@@ -70,6 +70,51 @@ pub fn find(dir: &Path, query: &str, o: Options) -> Vec<PathBuf> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A file found by `list`: where it is, its name in lower case, and when it last changed.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub path: PathBuf,
+    pub name: String,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Every file below `dir` (fd's defaults, as `find`: hidden files and ignored ones skipped),
+/// for a search that narrows as it is typed: one walk (~25 000 files of a home folder in
+/// ~20 ms on every core), then each keystroke filters and ranks in memory, as Alfred and fzf
+/// do. Walking again per keystroke and keeping the first few found gave results in whatever
+/// order the threads found them, changing under the typing (a recording 2026-11-27).
+pub fn list(dir: &Path) -> Vec<Listed> {
+    let found = Mutex::new(Vec::new());
+    WalkBuilder::new(dir)
+        .hidden(true)
+        .add_custom_ignore_filename(".fdignore")
+        .threads(std::thread::available_parallelism().map_or(4, usize::from))
+        .build_parallel()
+        .run(|| {
+            Box::new(|entry| {
+                let Ok(e) = entry else {
+                    return WalkState::Continue;
+                };
+                if e.depth() == 0 || e.file_type().is_none_or(|t| t.is_dir()) {
+                    return WalkState::Continue;
+                }
+                let l = Listed {
+                    name: e.file_name().to_string_lossy().to_lowercase(),
+                    modified: e.metadata().ok().and_then(|m| m.modified().ok()),
+                    path: e.into_path(),
+                };
+                found
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(l);
+                WalkState::Continue
+            })
+        });
+    found
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

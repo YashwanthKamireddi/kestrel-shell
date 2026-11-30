@@ -36,18 +36,104 @@ use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 /// whatever the number of windows; anything not in after `limit` is left out. The Wayland
 /// follower runs on its own thread; the wait is on the runtime's timer (it was a thread started
 /// for every wait).
+///
+/// The follower is one thread with one Wayland connection kept for the process's life
+/// (`snapshots`): each snapshot used to start a thread and connect anew (a registry roundtrip,
+/// the globals bound again) for one picture. Only while it is busy with another snapshot
+/// does one get a thread and connection of its own, so an overview opening never waits
+/// behind a picture taken in the background.
 pub async fn snapshot(jobs: Vec<Job>, limit: std::time::Duration) -> Vec<Frame> {
     let want: std::collections::HashSet<String> = jobs.iter().map(|j| j.address.clone()).collect();
     let (tx, rx) = futures::channel::mpsc::unbounded();
-    let worker = std::thread::Builder::new()
+    let Some((stop, held)) = stop_pipe() else {
+        return Vec::new();
+    };
+    let request = match snapshots() {
+        Some(kept) if !SNAPSHOT_BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) => {
+            match kept.send((jobs, tx, stop)) {
+                Ok(()) => None,
+                Err(std::sync::mpsc::SendError(r)) => {
+                    SNAPSHOT_BUSY.store(false, std::sync::atomic::Ordering::Release);
+                    Some(r)
+                }
+            }
+        }
+        _ => Some((jobs, tx, stop)),
+    };
+    if let Some((jobs, tx, stop)) = request {
+        let worker = std::thread::Builder::new()
+            .name("kestrel-snapshot".into())
+            .spawn(move || {
+                let _ = follow(jobs, &tx, &stop);
+            });
+        if worker.is_err() {
+            return Vec::new();
+        }
+    }
+    let got = gather(rx, want.len(), limit).await;
+    // Done: the follower stops at once.
+    drop(held);
+    got
+}
+
+/// A snapshot for the kept follower: its windows, where their pictures go, and its stop pipe.
+type Request = (
+    Vec<Job>,
+    futures::channel::mpsc::UnboundedSender<Vec<Frame>>,
+    OwnedFd,
+);
+
+/// The kept follower is taking a snapshot.
+static SNAPSHOT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The kept snapshot follower (started with the first snapshot): it waits on its channel,
+/// costing nothing between snapshots, and connects again only after its connection failed.
+fn snapshots() -> Option<std::sync::mpsc::Sender<Request>> {
+    static KEPT: std::sync::Mutex<Option<std::sync::mpsc::Sender<Request>>> =
+        std::sync::Mutex::new(None);
+    let mut kept = KEPT.lock().ok()?;
+    if let Some(tx) = kept.as_ref() {
+        return Some(tx.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Request>();
+    std::thread::Builder::new()
         .name("kestrel-snapshot".into())
         .spawn(move || {
-            let _ = follow(jobs, &tx);
-        });
-    if worker.is_err() {
-        return Vec::new();
+            let mut session: Option<Session> = None;
+            while let Ok((jobs, out, stop)) = rx.recv() {
+                if session.is_none() {
+                    session = Session::connect();
+                }
+                if let Some(s) = session.as_mut()
+                    && follow_on(s, jobs, &out, &stop).is_none()
+                {
+                    // The connection failed (the compositor restarted): made again next time.
+                    session = None;
+                }
+                SNAPSHOT_BUSY.store(false, std::sync::atomic::Ordering::Release);
+            }
+        })
+        .ok()?;
+    *kept = Some(tx.clone());
+    Some(tx)
+}
+
+/// A pipe for stopping a follower thread: its reading end for the thread, its writing end for
+/// whoever waits on it; dropping the writing end wakes the thread's poll at once.
+fn stop_pipe() -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // Safety: pipe2 writes two new fds into `fds`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return None;
     }
-    gather(rx, want.len(), limit).await
+    // Safety: two new fds that nothing else owns.
+    Some(unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        )
+    })
 }
 
 /// The first picture of each window from `rx` until `want` windows are in, the follower ends,
@@ -408,16 +494,76 @@ pub fn own_capture() -> bool {
     now_ms() < OWN_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn follow(jobs: Vec<Job>, tx: &futures::channel::mpsc::UnboundedSender<Vec<Frame>>) -> Option<()> {
+/// A Wayland connection with the export manager bound, for following windows.
+struct Session {
+    conn: Connection,
+    queue: wayland_client::EventQueue<Live>,
+    qh: QueueHandle<Live>,
+    st: Live,
+}
+
+impl Session {
+    fn connect() -> Option<Session> {
+        let conn = Connection::connect_to_env().ok()?;
+        let mut queue = conn.new_event_queue();
+        let qh = queue.handle();
+        conn.display().get_registry(&qh, ());
+        let mut st = Live::default();
+        queue.roundtrip(&mut st).ok()?;
+        st.manager.as_ref()?;
+        Some(Session {
+            conn,
+            queue,
+            qh,
+            st,
+        })
+    }
+}
+
+/// `follow_on` on a connection of its own (the live overview's follower).
+fn follow(
+    jobs: Vec<Job>,
+    tx: &futures::channel::mpsc::UnboundedSender<Vec<Frame>>,
+    stop: &std::os::fd::OwnedFd,
+) -> Option<()> {
+    own_capture_now();
+    let mut s = Session::connect()?;
+    follow_on(&mut s, jobs, tx, stop)
+}
+
+/// Follows `jobs`' windows on session `s` until told to stop; then lets go of their frames
+/// and buffers, leaving the connection ready for the next. None: the connection failed.
+fn follow_on(
+    s: &mut Session,
+    jobs: Vec<Job>,
+    tx: &futures::channel::mpsc::UnboundedSender<Vec<Frame>>,
+    stop: &std::os::fd::OwnedFd,
+) -> Option<()> {
+    let r = follow_loop(s, jobs, tx, stop);
+    for slot in s.st.slots.drain(..) {
+        if let Some(f) = slot.frame {
+            f.destroy();
+        }
+    }
+    s.conn.flush().ok()?;
+    r
+}
+
+fn follow_loop(
+    s: &mut Session,
+    jobs: Vec<Job>,
+    tx: &futures::channel::mpsc::UnboundedSender<Vec<Frame>>,
+    stop: &std::os::fd::OwnedFd,
+) -> Option<()> {
     own_capture_now();
     use std::os::fd::AsRawFd;
     use std::time::Instant;
-    let conn = Connection::connect_to_env().ok()?;
-    let mut queue = conn.new_event_queue();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-    let mut st = Live::default();
-    queue.roundtrip(&mut st).ok()?;
+    let Session {
+        conn,
+        queue,
+        qh,
+        st,
+    } = s;
     let manager = st.manager.clone()?;
     st.slots = jobs
         .into_iter()
@@ -451,7 +597,7 @@ fn follow(jobs: Vec<Job>, tx: &futures::channel::mpsc::UnboundedSender<Vec<Frame
                 slot.ready = false;
                 slot.failed = false;
                 slot.asked = now;
-                slot.frame = Some(manager.capture_toplevel(0, slot.handle, &qh, k));
+                slot.frame = Some(manager.capture_toplevel(0, slot.handle, qh, k));
             }
         }
         conn.flush().ok()?;
@@ -469,18 +615,29 @@ fn follow(jobs: Vec<Job>, tx: &futures::channel::mpsc::UnboundedSender<Vec<Frame
             })
             .clamp(0, 100);
         if let Some(guard) = queue.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // Safety: one valid pollfd.
-            let n = unsafe { libc::poll(&mut pfd, 1, wait) };
-            if n > 0 {
+            let mut pfd = [
+                libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                // The overview closed (the stream's end of the pipe went): stop at once.
+                libc::pollfd {
+                    fd: stop.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // Safety: two valid pollfds.
+            let n = unsafe { libc::poll(pfd.as_mut_ptr(), 2, wait) };
+            if pfd[1].revents != 0 {
+                return Some(());
+            }
+            if n > 0 && pfd[0].revents != 0 {
                 guard.read().ok()?;
             }
         }
-        queue.dispatch_pending(&mut st).ok()?;
+        queue.dispatch_pending(st).ok()?;
         let now = Instant::now();
         for slot in &mut st.slots {
             if slot.ready {
@@ -526,10 +683,18 @@ pub fn live(jobs: Vec<Job>) -> impl futures::Stream<Item = Vec<Frame>> {
     crate::stream::channel(2, async move |mut out| {
         use futures::{SinkExt, StreamExt};
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        // A pipe whose writing end this stream holds: dropped with it (the overview closed),
+        // the thread's poll wakes at once and stops asking the compositor for pictures. It
+        // noticed only at its next wake (up to 100 ms), capturing every window meanwhile, all
+        // through the workspace switch a click had started: the switch ran at a low frame
+        // rate (a recording 2026-11-25).
+        let Some((stop, _held)) = stop_pipe() else {
+            return;
+        };
         let spawned = std::thread::Builder::new()
             .name("kestrel-previews".into())
             .spawn(move || {
-                let _ = follow(jobs, &tx);
+                let _ = follow(jobs, &tx, &stop);
             });
         if spawned.is_err() {
             return;

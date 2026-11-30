@@ -35,8 +35,9 @@ pub async fn in_burst<S: Stream + Unpin>(
 
 /// How often a service may fail before it is reported failed (Erlang/OTP's restart intensity):
 /// more than `max` failures within `within` and it is held off for `hold` between tries,
-/// instead of spinning. A failure is a panic, or an end before its first reading; a stream
-/// that ran and then ended (a dropped connection) is a normal reconnect and counts nothing.
+/// instead of spinning. A failure is a panic, or an end before its first reading that came
+/// sooner than `within` after it started; a stream that ran and then ended (a dropped
+/// connection, an agent whose daemon restarted) is a normal reconnect and counts nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
     pub max: usize,
@@ -108,7 +109,13 @@ where
                 Ok(true)
             };
             let r: Result<bool, Box<dyn std::any::Any + Send>> = run.await;
-            let worked = worked.load(Ordering::Relaxed);
+            let now = Instant::now();
+            // Up for a whole window counts as working even without a reading: an agent or a
+            // listener (Bluetooth pairing, the keyboard light's key) can rightly say nothing for
+            // hours, then end because its daemon restarted. Before, that end was reported as
+            // "ended before its first reading" and backed off like a crash.
+            let worked =
+                worked.load(Ordering::Relaxed) || now.duration_since(started) >= policy.within;
             let why = match r {
                 Ok(false) => return,
                 Ok(true) if worked => None,
@@ -123,10 +130,8 @@ where
                     Some(format!("panicked: {why}"))
                 }
             };
-            let now = Instant::now();
-            // Up for a whole window, or ended after it worked: it recovered, its count starts
-            // again.
-            if now.duration_since(started) >= policy.within || why.is_none() {
+            // Ended after it worked: it recovered, its count starts again.
+            if why.is_none() {
                 recent.clear();
                 failed = false;
             }
@@ -265,6 +270,40 @@ mod tests {
         }
         assert!(readings >= 135, "steady kept reading: {readings}");
         assert!(row("test-bad").is_none() && row("test-steady").is_none());
+    }
+
+    /// A listener that ran a whole window without a reading and then ended (its daemon
+    /// restarted) is a reconnect: no error, made again after 1 s, not backed off.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_quiet_run_is_not_a_failure() {
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        let s = supervise("test-quiet", TIGHT, || {
+            let n = RUNS.fetch_add(1, Ordering::SeqCst);
+            futures::stream::once(async move {
+                tokio::time::sleep(Duration::from_secs(90)).await;
+                if n > 0 {
+                    // The second run reads, then stays up.
+                    return Some(n);
+                }
+                None
+            })
+            .filter_map(std::future::ready)
+            .chain(
+                futures::stream::once(async move {
+                    if n > 0 {
+                        std::future::pending::<()>().await;
+                    }
+                })
+                .filter_map(|()| std::future::ready(None)),
+            )
+        });
+        futures::pin_mut!(s);
+        // Quiet for 90 s and ended, made again 1 s later, its reading 90 s after that.
+        let got = tokio::time::timeout(Duration::from_secs(200), s.next()).await;
+        assert_eq!(got.ok().flatten(), Some(1));
+        let e = row("test-quiet").expect("it has a row");
+        assert_eq!((e.state, e.restarts), (State::Running, 1));
+        assert!(e.error.is_none(), "{:?}", e.error);
     }
 
     /// A service that works again starts its count again: three failures, a reading, then

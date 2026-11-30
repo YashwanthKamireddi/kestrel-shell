@@ -1,0 +1,16 @@
+[package]
+name = "kestrel-ui"
+description = "kestrel's own UI core: element tree, layout, commit into the render thread's scene, input (docs/design/CORE.md)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+log = "0.4"
+rustc-hash = "2"
+# Grapheme clusters, for the caret to step over what reads as one character (an emoji with a
+# skin tone, a letter with a combining accent), as every platform's text field does.
+unicode-segmentation = "1"
+kestrel-scene = { path = "../kestrel-scene" }
+# The layout engine rune and Zed's GPUI use (flexbox); the version rune pins.
+taffy = { version = "0.15", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout", "content_size"] }

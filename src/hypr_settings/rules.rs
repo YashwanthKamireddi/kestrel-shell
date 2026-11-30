@@ -189,8 +189,14 @@ pub(super) fn window_rules_in(doc: &toml::Table) -> Vec<WindowRule> {
         .unwrap_or_default()
 }
 
-/// The window rules made in Settings.
-pub fn window_rules() -> Vec<WindowRule> {
+/// The window rules made in Settings, read by the disk writer after every change queued
+/// before (a rule set just now is in it); empty if the read did not run to its end.
+pub async fn kept_window_rules() -> Vec<WindowRule> {
+    crate::disk::run(window_rules).await.unwrap_or_default()
+}
+
+/// The window rules in config.toml now: only on the disk writer (`kept_window_rules` elsewhere).
+pub(super) fn window_rules() -> Vec<WindowRule> {
     let doc: toml::Table = std::fs::read_to_string(crate::config::path())
         .ok()
         .and_then(|t| t.parse().ok())
@@ -198,33 +204,40 @@ pub fn window_rules() -> Vec<WindowRule> {
     window_rules_in(&doc)
 }
 
-pub(super) fn keep_window_rules(list: &[WindowRule]) {
-    let mut arr = toml_edit::ArrayOfTables::new();
-    for r in list {
-        arr.push(r.toml());
-    }
-    crate::config::set(&[], "window_rules", toml_edit::Item::ArrayOfTables(arr));
-    write_lua();
+/// Changes the kept rules with `edit`, on the disk writer: config.toml is read there, after
+/// every change queued before, so two quick edits compose instead of the later one writing
+/// over the earlier from a stale read.
+fn edit_window_rules(edit: impl FnOnce(&mut Vec<WindowRule>) + Send + 'static) {
+    crate::disk::write(move || {
+        let mut list = window_rules();
+        edit(&mut list);
+        let mut arr = toml_edit::ArrayOfTables::new();
+        for r in &list {
+            arr.push(r.toml());
+        }
+        crate::config::set(&[], "window_rules", toml_edit::Item::ArrayOfTables(arr));
+        write_lua_now();
+    });
 }
 
 /// Sets an app's rule (replacing its old one): live at once for windows opened from now on,
-/// and kept.
-pub async fn set_window_rule(rule: WindowRule) {
-    crate::services::hyprland::eval(rule.lua()).await;
-    let mut list = window_rules();
-    match list.iter_mut().find(|r| r.class == rule.class) {
-        Some(r) => *r = rule,
-        None => list.push(rule),
-    }
-    keep_window_rules(&list);
+/// and kept (queued when called, so rules land in the order they were made).
+pub fn set_window_rule(rule: WindowRule) -> impl Future<Output = ()> + Send + 'static {
+    let lua = rule.lua();
+    edit_window_rules(
+        move |list| match list.iter_mut().find(|r| r.class == rule.class) {
+            Some(r) => *r = rule,
+            None => list.push(rule),
+        },
+    );
+    crate::services::hyprland::eval(lua)
 }
 
 /// Removes an app's rule: switched off live, gone from the file.
-pub async fn remove_window_rule(class: String) {
-    crate::services::hyprland::eval(WindowRule::lua_off(&class)).await;
-    let mut list = window_rules();
-    list.retain(|r| r.class != class);
-    keep_window_rules(&list);
+pub fn remove_window_rule(class: String) -> impl Future<Output = ()> + Send + 'static {
+    let lua = WindowRule::lua_off(&class);
+    edit_window_rules(move |list| list.retain(|r| r.class != class));
+    crate::services::hyprland::eval(lua)
 }
 
 /// Pointer speed for one device (`[[devices]]` in config.toml → `hl.device` in settings.lua),
@@ -265,8 +278,15 @@ pub(super) fn devices_in(doc: &toml::Table) -> Vec<DeviceSpeed> {
         .unwrap_or_default()
 }
 
-/// The per-device speeds set in Settings.
-pub fn device_speeds() -> Vec<DeviceSpeed> {
+/// The per-device speeds set in Settings, read by the disk writer after every change queued
+/// before (a speed kept just now is in it); empty if the read did not run to its end.
+pub async fn kept_device_speeds() -> Vec<DeviceSpeed> {
+    crate::disk::run(device_speeds).await.unwrap_or_default()
+}
+
+/// The per-device speeds in config.toml now: only on the disk writer (`kept_device_speeds`
+/// elsewhere).
+pub(super) fn device_speeds() -> Vec<DeviceSpeed> {
     let doc: toml::Table = std::fs::read_to_string(crate::config::path())
         .ok()
         .and_then(|t| t.parse().ok())
@@ -274,27 +294,30 @@ pub fn device_speeds() -> Vec<DeviceSpeed> {
     devices_in(&doc)
 }
 
-/// A device's speed: live at once; kept too when `keep` (a slider let go).
-pub async fn set_device_speed(d: DeviceSpeed, keep: bool) {
-    crate::services::hyprland::eval(d.lua()).await;
-    if !keep {
-        return;
+/// A device's speed: live at once; kept too when `keep` (a slider let go), by the disk writer
+/// (read-modify-write there, queued when called, so speeds land in the order they were set).
+pub fn set_device_speed(d: DeviceSpeed, keep: bool) -> impl Future<Output = ()> + Send + 'static {
+    let lua = d.lua();
+    if keep {
+        crate::disk::write(move || {
+            let mut list = device_speeds();
+            match list.iter_mut().find(|x| x.name == d.name) {
+                Some(x) => *x = d,
+                None => list.push(d),
+            }
+            let mut arr = toml_edit::ArrayOfTables::new();
+            for x in &list {
+                let mut t = toml_edit::Table::new();
+                t.insert("name", toml_edit::value(x.name.clone()));
+                t.insert(
+                    "sensitivity",
+                    toml_edit::value(f64::from((x.sensitivity * 100.0).round() / 100.0)),
+                );
+                arr.push(t);
+            }
+            crate::config::set(&[], "devices", toml_edit::Item::ArrayOfTables(arr));
+            write_lua_now();
+        });
     }
-    let mut list = device_speeds();
-    match list.iter_mut().find(|x| x.name == d.name) {
-        Some(x) => *x = d,
-        None => list.push(d),
-    }
-    let mut arr = toml_edit::ArrayOfTables::new();
-    for x in &list {
-        let mut t = toml_edit::Table::new();
-        t.insert("name", toml_edit::value(x.name.clone()));
-        t.insert(
-            "sensitivity",
-            toml_edit::value(f64::from((x.sensitivity * 100.0).round() / 100.0)),
-        );
-        arr.push(t);
-    }
-    crate::config::set(&[], "devices", toml_edit::Item::ArrayOfTables(arr));
-    write_lua();
+    crate::services::hyprland::eval(lua)
 }

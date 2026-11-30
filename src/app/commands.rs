@@ -66,6 +66,32 @@ impl App {
                 }
             },
             (Some("settings"), None) => self.open_settings(),
+            // `kestrel screenshot screen [copy]`, `kestrel record screen [sound|mic]`
+            // (app/capture.rs).
+            (Some("screenshot"), Some(what)) => {
+                let copy = cmd.split_whitespace().nth(2) == Some("copy");
+                self.screenshot(what, copy)
+            }
+            (Some("record"), Some(what)) => {
+                let sound = match cmd.split_whitespace().nth(2) {
+                    Some("sound") => Some(false),
+                    Some("mic") => Some(true),
+                    _ => None,
+                };
+                self.record(what, sound)
+            }
+            // `kestrel pick colour` (app/capture.rs).
+            (Some("pick"), Some("colour" | "color")) => self.pick_colour(),
+            // `kestrel keys`: the shortcuts pressed shown on screen, or no longer.
+            (Some("keys"), _) => {
+                self.keys_on = !self.keys_on;
+                if !self.keys_on {
+                    self.keys_shown = None;
+                }
+                Task::none()
+            }
+            // `kestrel pick text`: the text in a part of the screen, copied (app/capture.rs).
+            (Some("pick"), Some("text")) => self.pick_text(),
             (Some("toggle"), Some(name)) => {
                 let Some(kind) = PanelKind::from_name(name) else {
                     log::warn!("ipc: unknown panel {name}");
@@ -102,8 +128,8 @@ impl App {
                 // The music panel from its key hangs under the music bubble, as when it is
                 // clicked: the bubble sits just left of the centred time pill (6 px between
                 // pills, the pill as wide as it is now plus its 14 px padding a side).
-                let x = if kind == PanelKind::Media && self.config.bar.contains("media") {
-                    let pill = o.island_w.value + 28.0;
+                let x = if kind == PanelKind::Media && self.config.bar.stands_alone("media") {
+                    let pill = o.island_w + 28.0;
                     o.size.width / 2.0 - pill / 2.0 - 6.0 - crate::modules::island::BUBBLE / 2.0
                 } else {
                     x
@@ -121,7 +147,10 @@ impl App {
                     .as_ref()
                     .is_some_and(|p| p.open && p.kind == kind && p.output == id);
                 if kind == PanelKind::Overview && !open_now {
-                    let at = Rectangle::new(iced::Point::new(x, 0.0), Size::new(0.0, tok::BAR));
+                    let at = Rectangle::new(
+                        kestrel_runtime::Point::new(x, 0.0),
+                        Size::new(0.0, tok::BAR),
+                    );
                     let a =
                         panels::overview::prepare(&mut self.panels.overview, &self.hypr, id, at);
                     return panels::action::perform(self, a, |m| {
@@ -131,7 +160,10 @@ impl App {
                 let shown = self.toggle(
                     kind,
                     id,
-                    Rectangle::new(iced::Point::new(x, 0.0), Size::new(0.0, tok::BAR)),
+                    Rectangle::new(
+                        kestrel_runtime::Point::new(x, 0.0),
+                        Size::new(0.0, tok::BAR),
+                    ),
                 );
                 // "sound" (or "mixer") is the control centre opened on its Sound page.
                 if matches!(name, "sound" | "mixer") {
@@ -158,11 +190,50 @@ impl App {
             (Some("focus"), Some("bar")) => self.focus_bar(),
             (Some("close"), _) => self.close(),
             (Some("game-mode"), _) => self.change(Change::GameMode),
+            // A made-up shortcut on screen, for the rig (`shell::keys`).
+            #[cfg(feature = "devtools")]
+            (Some("preview"), Some("keys")) => {
+                let k = cmd.split_whitespace().nth(2).unwrap_or("Super+Shift+S");
+                Task::done(Message::Key(k.to_string()))
+            }
             #[cfg(feature = "devtools")]
             (Some("preview"), Some(which)) => {
                 use panels::auth::Preview;
                 if matches!(which, "volume" | "volume-boost") {
-                    self.show_osd(Icon::Volume2, if which == "volume" { 0.6 } else { 1.3 });
+                    // With the output it plays on, as the real one shows.
+                    let of = self
+                        .audio
+                        .sink()
+                        .map(|d| panels::control::sound::device_name(&d.description).to_string());
+                    let v = if which == "volume" { 0.6 } else { 1.3 };
+                    self.show_volume(PopUp::Reply, Icon::Volume2, v, of);
+                    return Task::none();
+                }
+                // Every other pop-up, with made-up values (the rig's levels are the host machine's).
+                let level = |icon, v| (icon, None, v);
+                let event =
+                    |icon, t: &str, sub: &str| (icon, Some((t.to_string(), sub.to_string())), 0.0);
+                let shown = match which {
+                    "brightness" => Some(level(Icon::Sun, 0.7)),
+                    "keyboard-light" => Some(level(Icon::Keyboard, 0.5)),
+                    "mic-off" => Some(event(Icon::MicOff, "Microphone off", "")),
+                    "airpods" => Some(event(Icon::Earbuds, "AirPods Pro", "L 80%  ·  R 75%")),
+                    "device" => Some(event(Icon::Headphones, "Headphones", "Connected · 60%")),
+                    "output" => Some(event(Icon::Speaker, "Speakers", "Sound output")),
+                    "charging" => Some(event(Icon::PlugZap, "Charging", "64%")),
+                    "caps" => return Task::done(Message::Locks(true, false, true)),
+                    "copied" => {
+                        return Task::done(Message::Copied(services::clipboard::Copied::Text(
+                            "A line of text that was copied\nand a second one".into(),
+                        )));
+                    }
+                    _ => None,
+                };
+                if let Some((icon, words, v)) = shown {
+                    match words {
+                        Some((t, sub)) => self.show_event(PopUp::Reply, icon, t, sub),
+                        None => self.show_osd(PopUp::Reply, icon, v),
+                    }
                     return Task::none();
                 }
                 match panels::auth::preview(which) {
@@ -213,10 +284,14 @@ impl App {
             (Some("mic"), Some("mute")) => {
                 if let Some(d) = self.audio.source().cloned() {
                     audio::command(audio::Command::SourceMute(d.name, !d.muted));
-                    self.show_osd(
-                        if d.muted { Icon::Mic } else { Icon::MicOff },
-                        if d.muted { d.volume.min(1.0) } else { 0.0 },
-                    );
+                    // On or off, said in words: an empty level read as "the microphone is
+                    // at 0", not "off" (as macOS and iOS say it).
+                    let (icon, title) = if d.muted {
+                        (Icon::Mic, "Microphone on")
+                    } else {
+                        (Icon::MicOff, "Microphone off")
+                    };
+                    self.show_event(PopUp::Levels, icon, title.into(), String::new());
                 }
                 Task::none()
             }
@@ -229,21 +304,54 @@ impl App {
                     let cur = self.ddc_level.get(&bus).copied().unwrap_or(0.5);
                     let v = (cur + step / 100.0).clamp(0.0, 1.0);
                     self.ddc_level.insert(bus, v);
-                    self.show_osd(Icon::Sun, v);
+                    self.show_osd(PopUp::Levels, Icon::Sun, v);
                     return Task::future(services::ddc::set(bus, v)).discard();
                 }
                 let laptop = self.outputs.iter().any(|o| o.name.starts_with("eDP"));
                 if !laptop || power::brightness().is_none() {
                     let v = (self.dim + step / 100.0).clamp(toggles::MIN_GAMMA as f32 / 100.0, 1.0);
                     self.dim = v;
-                    self.show_osd(Icon::Sun, v);
+                    self.show_osd(PopUp::Levels, Icon::Sun, v);
                     return Task::future(toggles::set_dim(v)).discard();
                 }
                 let cur = self.brightness.or_else(power::brightness).unwrap_or(0.5);
                 let v = (cur + step / 100.0).clamp(0.01, 1.0);
                 self.brightness = Some(v);
-                self.show_osd(Icon::Sun, v);
+                self.show_osd(PopUp::Levels, Icon::Sun, v);
                 Task::future(power::set_brightness(v)).discard()
+            }
+            // A script's question (`kestrel dmenu`): its lines in the launcher.
+            (Some("dmenu"), Some(id)) => match id.parse::<u64>() {
+                Ok(id) => {
+                    let ask = cmd.splitn(3, ' ').nth(2).unwrap_or("{}").to_string();
+                    self.dmenu(id, &ask)
+                }
+                Err(_) => Task::none(),
+            },
+            // `kestrel wallpaper play | pause | toggle | status`, numbered by the socket (`ipc`):
+            // the live wallpaper (`app::live`).
+            (Some("wallpaper"), Some(id)) => {
+                if let Ok(id) = id.parse::<u64>() {
+                    let what = cmd.splitn(3, ' ').nth(2).unwrap_or("status").to_string();
+                    self.wallpaper_command(id, &what);
+                }
+                Task::none()
+            }
+            // The screen-share portal's question, numbered by the socket (`ipc`).
+            (Some("share-pick"), Some(id)) => match id.parse::<u64>() {
+                Ok(id) => {
+                    let ask = cmd.splitn(3, ' ').nth(2).unwrap_or("{}").to_string();
+                    self.share_pick(id, &ask)
+                }
+                Err(_) => Task::none(),
+            },
+            // `kestrel timer 25m`, `stopwatch`, `alarm 7:30`, `timer pause`… (crate::clocks).
+            (Some("timer" | "stopwatch" | "alarm"), _) => {
+                match crate::clocks::parse(cmd) {
+                    Some(ask) => self.clock(&ask),
+                    None => log::warn!("ipc: not understood: {cmd}"),
+                }
+                Task::none()
             }
             _ => {
                 log::warn!("ipc: unknown command {cmd}");
@@ -296,16 +404,14 @@ pub(crate) fn stepped(cur: f32, step: f32, max: f32) -> f32 {
     if step > 0.0 { v.max(cur) } else { v.min(cur) }
 }
 
-/// Opens a file with its default app.
-pub(crate) fn open_file(path: &str) -> Message {
-    Message::Dispatch(crate::services::compositor::Action::Open(path.into()))
-}
-
 pub(crate) fn game_mode_flag() -> std::path::PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("kestrel-game-mode")
+        .join(format!(
+            "kestrel-game-mode-{}",
+            std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default()
+        ))
 }
 
 /// Records game mode in the runtime directory (cleared at logout), so a restarted shell agrees

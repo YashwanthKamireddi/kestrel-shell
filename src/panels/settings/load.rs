@@ -20,6 +20,22 @@ pub(super) fn read_doc() -> Task<Message> {
     )
 }
 
+/// Hyprland's binds and the shortcuts kept in config.toml, read once `change` is done: a
+/// shortcut's live change (its file change already queued on the disk writer, which the
+/// shortcuts' read waits behind), or nothing when the page is opened.
+pub(super) fn read_binds(change: impl Future<Output = ()> + Send + 'static) -> Task<Message> {
+    Task::perform(
+        async move {
+            change.await;
+            futures::join!(
+                crate::services::hyprland::binds(),
+                crate::hypr_settings::kept_shortcuts()
+            )
+        },
+        |(binds, kept)| Message::Binds(binds, kept),
+    )
+}
+
 pub fn open(st: &mut State, cx: &Cx<'_>) -> Action {
     // Each open starts fresh: no search left from last time.
     st.query.clear();
@@ -39,8 +55,7 @@ pub fn open(st: &mut State, cx: &Cx<'_>) -> Action {
         );
     }
     tasks.push(load(st.page));
-    // The search takes the focus once the window is on screen (`Message::Shown`): here, in the
-    // same batch that makes the window, it has no widgets yet.
+    // The search takes the keyboard at the window's first frame (`render::Windows::sync`).
     Act::Run(Task::batch(tasks))
 }
 
@@ -63,16 +78,15 @@ pub fn closed(st: &mut State) {
     st.password = None;
 }
 
-/// The page scrolled to its end (where a rule opened from the overview is).
-pub fn to_end<M: Send + 'static>() -> Task<M> {
-    Task::Iced(iced::widget::snap_to(
-        BODY_ID.clone(),
-        iced::widget::scrollable::RelativeOffset { x: 0.0, y: 1.0 },
-    ))
+/// Prepares app icons at the size the Default apps and Startup pages draw them (looked up and
+/// decoded), so drawing the page only finds them kept. Blocking: for a background thread.
+fn warm_icons<'a>(names: impl Iterator<Item = &'a str>) {
+    for n in names {
+        if let Some(p) = crate::services::icons::lookup(n) {
+            crate::ui::warm_picture(&p, super::APP_CHIP_ICON);
+        }
+    }
 }
-
-pub(super) static BODY_ID: std::sync::LazyLock<iced::widget::Id> =
-    std::sync::LazyLock::new(|| iced::widget::Id::new("settings-body"));
 
 /// What a system page shows, read fresh when it opens (off the UI thread).
 pub(super) fn load(p: Page) -> Task<Message> {
@@ -108,11 +122,12 @@ pub(super) fn load(p: Page) -> Task<Message> {
             }),
             Task::perform(
                 async {
-                    tokio::task::spawn_blocking(|| {
+                    let ours = crate::services::idle::kestrel_in_charge().await;
+                    tokio::task::spawn_blocking(move || {
                         (
                             crate::services::power::health(),
                             crate::services::power::charging(),
-                            crate::services::idle::read(),
+                            crate::idle::settings_times(ours),
                         )
                     })
                     .await
@@ -123,20 +138,30 @@ pub(super) fn load(p: Page) -> Task<Message> {
         ]),
         Page::Account => Task::perform(
             async {
-                tokio::task::spawn_blocking(crate::services::about::account)
-                    .await
-                    .unwrap_or_default()
+                tokio::task::spawn_blocking(|| {
+                    // The account picture read and decoded here, off the UI thread: the page
+                    // draws it once the account is in (it was read from disk while drawing,
+                    // 13.5 ms of waiting on the UI thread).
+                    if let Some(face) = super::face_path().filter(|p| p.exists()) {
+                        let _ = crate::ui::rounded_file(&face, FACE, FACE, FACE / 2.0);
+                    }
+                    crate::services::about::account()
+                })
+                .await
+                .unwrap_or_default()
             },
             Message::Account,
         ),
         Page::Storage => Task::perform(crate::services::disks::list(), Message::Volumes),
+        Page::ScreenTime => Task::perform(week(), Message::UsageWeek),
         Page::Privacy => Task::perform(
             async {
-                tokio::task::spawn_blocking(|| {
+                let ours = crate::services::idle::kestrel_in_charge().await;
+                tokio::task::spawn_blocking(move || {
                     use crate::services::gsettings as g;
                     const P: &str = "org.gnome.desktop.privacy";
                     (
-                        crate::services::idle::lock_on_sleep(),
+                        crate::idle::settings_lock_on_sleep(ours),
                         g::get_bool(P, "remember-recent-files").unwrap_or(true),
                         g::get_i64(P, "recent-files-max-age")
                             .and_then(|v| i32::try_from(v).ok())
@@ -161,7 +186,16 @@ pub(super) fn load(p: Page) -> Task<Message> {
                         monos,
                         icons: crate::look::icon_themes(),
                         cursors: crate::look::cursor_themes(),
-                        icons_now: get("icon-theme"),
+                        // kestrel's own theme is the chosen one with folders in the accent:
+                        // the one under it is what is in use.
+                        icons_now: {
+                            let now = get("icon-theme");
+                            if crate::apptheme::is_own_icons(&now) {
+                                crate::apptheme::icon_base(None)
+                            } else {
+                                now
+                            }
+                        },
                         cursor_now: get("cursor-theme"),
                         font_now: font_pair(&get("font-name")),
                         mono_now: font_pair(&get("monospace-font-name")),
@@ -192,10 +226,14 @@ pub(super) fn load(p: Page) -> Task<Message> {
         Page::Startup => Task::perform(
             async {
                 tokio::task::spawn_blocking(|| {
-                    (
+                    let (list, apps) = (
                         crate::services::autostart::list(),
                         crate::services::apps::load(),
-                    )
+                    );
+                    // The icons the page and its app list draw, prepared here.
+                    warm_icons(list.iter().map(|e| e.icon.as_str()));
+                    warm_icons(apps.iter().map(|a| a.icon.as_str()));
+                    (list, apps)
                 })
                 .await
                 .unwrap_or_default()
@@ -227,6 +265,15 @@ pub(super) fn load(p: Page) -> Task<Message> {
                             .iter()
                             .map(|k| crate::services::defaults::current(k.types[0]))
                             .collect();
+                        // The icons of the defaults and their choices, prepared here: decoded
+                        // while the page was drawn, opening it kept the UI thread 20 ms
+                        // (the journal, 2026-11).
+                        warm_icons(
+                            crate::services::defaults::KINDS
+                                .iter()
+                                .flat_map(|k| crate::services::defaults::candidates(&apps, k))
+                                .map(|a| a.icon.as_str()),
+                        );
                         (apps, now)
                     })
                     .await
@@ -235,7 +282,7 @@ pub(super) fn load(p: Page) -> Task<Message> {
                 |(a, n)| Message::Defaults(a, n),
             ),
         ]),
-        Page::Shortcuts => Task::perform(crate::services::hyprland::binds(), Message::Binds),
+        Page::Shortcuts => read_binds(async {}),
         Page::Access => Task::batch([
             Task::perform(crate::services::audio::mono(), Message::Mono),
             Task::perform(crate::hypr_settings::text_scale(), |f| {
@@ -255,11 +302,15 @@ pub(super) fn load(p: Page) -> Task<Message> {
                 ),
                 Task::perform(
                     async {
-                        tokio::task::spawn_blocking(|| {
-                            (
-                                crate::hypr_settings::window_rules(),
-                                crate::services::apps::load(),
-                            )
+                        // Read behind any rule change still queued, so never stale.
+                        let rules = crate::hypr_settings::kept_window_rules().await;
+                        tokio::task::spawn_blocking(move || {
+                            // Their icons prepared here, off the UI thread, before the page
+                            // shows them.
+                            for r in &rules {
+                                crate::ui::core::warm_app_icon(&r.class, super::RULE_ICON);
+                            }
+                            (rules, crate::services::apps::load())
                         })
                         .await
                         .unwrap_or_default()
@@ -278,10 +329,8 @@ pub(super) fn load(p: Page) -> Task<Message> {
                 Task::perform(
                     async {
                         let devices = crate::services::hyprland::pointer_devices().await;
-                        let speeds =
-                            tokio::task::spawn_blocking(crate::hypr_settings::device_speeds)
-                                .await
-                                .unwrap_or_default();
+                        // Read behind any speed change still queued, so never stale.
+                        let speeds = crate::hypr_settings::kept_device_speeds().await;
                         (devices, speeds)
                     },
                     |(d, sp)| Message::Pointers(d, sp),

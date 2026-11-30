@@ -17,9 +17,11 @@ merge network, sound and battery into one button; kestrel does not: one function
 3. **Settings arranges everything.** Settings › Bar edits the layout: modules in Left /
    Centre / Right, in order, moved between sections, added and removed; each module's options
    under it. Nothing needs the config file by hand (it stays the source of truth: `[bar]`).
-4. **One design language.** Every module is drawn from the same pieces (`ui::control` with
-   `bar()` state colours, `size::CONTROL` height, `size::ICON` icons, `text::SMALL` labels),
-   so heights, padding, hover and pressed states match everywhere.
+4. **One design language.** Every module is drawn on kestrel's own core from the same pieces
+   (`modules::kit`: `chip` and `round` buttons at `tok::BAR_ITEM`, their states, `tok::ICON`
+   icons, `text::SMALL` labels, a panel opened under the button pressed), so heights, padding,
+   hover and pressed states match everywhere. The bar's lanes and styles are
+   `shell::core_bar`.
 5. **Nothing costs anything while hidden.** A module only asks for the services it needs
    (`modules::needs`); a module not in the layout runs nothing.
 
@@ -50,7 +52,14 @@ older config keeps working and shows the separate buttons.
 
 ## Pills
 
-In the pill style, neighbouring modules of one group share a pill (`[bar] groups`); each is
-still its own button inside it, with its own hover. The default groups the status buttons
-(network, bluetooth, volume, battery, notifications) the way macOS keeps its status items
-together.
+Three styles (`[bar] style`, also in Settings → Bar):
+
+- `pills`: each section (left, centre, right) is one floating pill with its modules' buttons
+  inside; the island is the centre's own pill.
+- `bubbles`: a floating bubble per module; neighbours of one `[bar] groups` entry share one
+  (the default groups the status buttons the way macOS keeps its status items together).
+- `full`: one band across the top, joined to the screen frame.
+
+Buttons are bare in all of them: only an active one turns the accent. Weather and music show
+inside the island in the pill style (whatever the lists say), and when they are not listed;
+otherwise they are modules of their own.

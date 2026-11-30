@@ -3,9 +3,14 @@
 use super::*;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
-pub(super) fn datetime_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// The page on kestrel's own core.
+pub(super) fn datetime_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{
+        app, button_ink, dropdown_text, group, pick_row, pick_search, row_of, segments, switch,
+    };
+    use crate::ui::core::label;
+    use kestrel_ui::{col, el};
     let s = cx.scheme;
     let Some(t) = &st.time else {
         return Vec::new();
@@ -18,7 +23,7 @@ pub(super) fn datetime_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, M
             s,
             "Set time automatically",
             None,
-            ui::switch(s, t.ntp, Message::Ntp(!t.ntp)),
+            switch(s, t.ntp, "ntp", Message::Ntp(!t.ntp)),
         ));
     }
     let sunday = cx.config.clock.week_starts_sunday;
@@ -38,64 +43,47 @@ pub(super) fn datetime_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, M
         s,
         "Time zone",
         None,
-        control(label(zone_name, text::SMALL, s.ink))
-            .pill(s, crate::ui::control::Pill::Plain)
-            .on_press(Message::ZonesOpen(!st.zones_open))
-            .into(),
+        button_ink(s, &zone_name, s.ink, Message::ZonesOpen(!st.zones_open)),
     ));
     out.extend(group(s, None, rows));
     if st.zones_open {
-        // Every zone, filtered as you type ("paris", "new york", "kolkata").
+        // Every zone, filtered as you type ("paris", "new york", "kolkata"); Enter takes the
+        // first match.
         let q = st.zone_query.trim().to_lowercase().replace(' ', "_");
-        let search = container(
-            text_input("Search", &st.zone_query)
-                .id(iced::widget::Id::new("zone-search"))
-                .on_input(Message::ZoneQuery)
-                .on_submit(Message::Zone(
-                    t.zones
-                        .iter()
-                        .find(|z| z.to_lowercase().contains(&q))
-                        .cloned()
-                        .unwrap_or_else(|| t.timezone.clone()),
-                ))
-                .padding([tok::S, tok::L])
-                .size(text::BODY)
-                .font(theme::FONT)
-                .style(crate::ui::input_style(s)),
-        )
-        .style(move |_| ui::field_style(s));
-        let mut list = column![search].spacing(tok::XXS);
+        let first = t
+            .zones
+            .iter()
+            .find(|z| z.to_lowercase().contains(&q))
+            .cloned()
+            .unwrap_or_else(|| t.timezone.clone());
+        let search = crate::ui::core::input(
+            s,
+            "Search",
+            &st.zone_query,
+            false,
+            |o, v| o.messages.push(app(Message::ZoneQuery(v))),
+            Some(app(Message::Zone(first))),
+            true,
+        );
+        let mut list = col().w_full().gap(tok::XXS).child(search);
         for z in t
             .zones
             .iter()
             .filter(|z| q.is_empty() || z.to_lowercase().contains(&q))
             .take(40)
         {
-            let on = *z == t.timezone;
-            list = list.push(
-                control(
-                    row![
-                        label(
-                            z.replace('_', " "),
-                            text::BODY,
-                            if on { s.accent } else { s.ink }
-                        )
-                        .width(Length::Fill),
-                    ]
-                    .align_y(Alignment::Center),
+            list = list.child(
+                pick_row(
+                    s,
+                    z.replace('_', " "),
+                    *z == t.timezone,
+                    Message::Zone(z.clone()),
                 )
-                .padding([tok::NONE, tok::L])
-                .height(34)
-                .width(Length::Fill)
-                .radius(tok::R_ROW())
-                .kind(s, crate::ui::control::Kind::Ghost)
-                .no_press_scale()
-                .on_press(Message::Zone(z.clone())),
+                .key(z.clone()),
             );
         }
-        out.push(list.into());
+        out.push(list);
     }
-    // Region formats: how dates, numbers and money read in apps (locale.conf's LC_* values).
     if !st.regions.is_empty() {
         let (lang, formats) = &st.region_now;
         let norm = |l: &str| l.to_lowercase().replace(".utf-8", "").replace(".utf8", "");
@@ -118,19 +106,15 @@ pub(super) fn datetime_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, M
         )];
         if st.region_open {
             let q = st.region_query.trim().to_lowercase();
-            let mut list = column![
-                container(pick_search(
+            let mut list = col().w_full().gap(tok::XXS).child(
+                el().w_full().padding(tok::NONE, tok::XS).child(pick_search(
                     s,
-                    "region-search",
                     &st.region_query,
-                    Message::RegionQuery
-                ))
-                .padding([tok::XS, tok::NONE])
-            ]
-            .spacing(tok::XXS);
-            // The language's own formats first (no LC_* values).
+                    Message::RegionQuery,
+                )),
+            );
             if norm(formats) != norm(lang) && q.is_empty() {
-                list = list.push(pick_row(
+                list = list.child(pick_row(
                     s,
                     format!("Same as the language ({})", name_of(lang)),
                     false,
@@ -147,19 +131,22 @@ pub(super) fn datetime_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, M
                 })
                 .take(40)
             {
-                list = list.push(pick_row(
-                    s,
-                    r.name.clone(),
-                    norm(&r.locale) == norm(formats),
-                    Message::RegionSet(r.clone()),
-                ));
+                list = list.child(
+                    pick_row(
+                        s,
+                        r.name.clone(),
+                        norm(&r.locale) == norm(formats),
+                        Message::RegionSet(r.clone()),
+                    )
+                    .key(r.locale.clone()),
+                );
             }
-            rows.push(Some(container(list).padding([tok::XS, tok::L]).into()));
+            rows.push(Some(el().w_full().padding(tok::L, tok::XS).child(list)));
         }
         out.extend(group(s, Some("Region"), rows));
     }
     if let Some(e) = &st.error {
-        out.push(label(e.clone(), text::SMALL, s.bad).into());
+        out.push(label(e.clone(), text::SMALL, s.bad));
     }
     out
 }

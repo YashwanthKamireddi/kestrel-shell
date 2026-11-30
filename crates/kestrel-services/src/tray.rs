@@ -1,5 +1,10 @@
 //! System tray: kestrel is the StatusNotifier watcher and host, and renders the items' menus
 //! (com.canonical.dbusmenu) itself.
+//!
+//! The watcher lives in the long-lived prompt process when there is one (`Role::Watcher`), the
+//! shell being only a host (`Role::Host`), as KDE keeps it in kded apart from plasmashell: an
+//! app that hides to the tray (Spotify, through libayatana-appindicator) shows its window
+//! again whenever the watcher goes, so every shell restart opened it (a report, 2026-11-26).
 
 use super::dbus;
 use futures::{SinkExt, Stream, StreamExt};
@@ -186,18 +191,28 @@ fn argb_to_rgba(w: i32, h: i32, data: &[u8]) -> Option<super::notifications::Pix
 async fn read_item(c: &Connection, key: &str) -> Option<Item> {
     let i = key.find('/')?;
     let (bus, path) = (&key[..i], &key[i..]);
-    let p = dbus::proxy(c, bus, path, ITEM).await.ok()?;
-    let get = |n: &'static str| {
-        let p = p.clone();
-        async move { p.get_property::<OwnedValue>(n).await.ok() }
-    };
+    // Every property in one call (`Properties.GetAll`, as KDE's tray host reads an item): one
+    // property at a time was eight round trips an item, one after another. An app that no
+    // longer answers (it restarted under a new bus name, or quit) is gone: reading it
+    // "worked" with every field empty and left a blank icon in the bar.
+    let reply = c
+        .call_method(
+            Some(bus),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &(ITEM,),
+        )
+        .await
+        .ok()?;
+    let mut all: HashMap<String, OwnedValue> = reply.body().deserialize().ok()?;
+    let mut take = |n: &str| all.remove(n);
     let s = |v: Option<OwnedValue>| v.and_then(|v| String::try_from(v).ok()).unwrap_or_default();
-    // An app that no longer answers (it restarted under a new bus name, or quit) is gone:
-    // reading it "worked" with every field empty and left a blank icon in the bar.
-    let id = s(Some(get("Id").await?));
-    let status = s(get("Status").await);
-    let icon_name = s(get("IconName").await);
-    let theme_path = s(get("IconThemePath").await);
+    let id = s(Some(take("Id")?));
+    let status = s(take("Status"));
+    let icon_name = s(take("IconName"));
+    let theme_path = s(take("IconThemePath"));
+    let pixmap = take("IconPixmap");
     let icon = if !icon_name.is_empty() {
         let from_theme_path = (!theme_path.is_empty())
             .then(|| {
@@ -212,23 +227,24 @@ async fn read_item(c: &Connection, key: &str) -> Option<Item> {
             None => Some(TrayIcon::Name(icon_name)),
         }
     } else {
-        get("IconPixmap").await.and_then(best_pixmap)
+        pixmap.and_then(best_pixmap)
     };
     // Electron leaves Title empty and names the app in the tooltip instead.
-    let mut title = s(get("Title").await);
+    let mut title = s(take("Title"));
     if title.is_empty() {
         type ToolTip = (String, Vec<(i32, i32, Vec<u8>)>, String, String);
-        title = p
-            .get_property::<ToolTip>("ToolTip")
-            .await
+        title = take("ToolTip")
+            .and_then(|v| ToolTip::try_from(v).ok())
             .map(|t| t.2)
             .unwrap_or_default();
     }
-    let menu = get("Menu")
-        .await
+    let menu = take("Menu")
         .and_then(|v| zbus::zvariant::OwnedObjectPath::try_from(v).ok())
         .map(|p| p.to_string())
         .filter(|p| p != "/");
+    let item_is_menu = take("ItemIsMenu")
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false);
     Some(Item {
         key: key.to_string(),
         bus: bus.to_string(),
@@ -237,10 +253,7 @@ async fn read_item(c: &Connection, key: &str) -> Option<Item> {
         id,
         icon,
         menu,
-        item_is_menu: get("ItemIsMenu")
-            .await
-            .and_then(|v| bool::try_from(v).ok())
-            .unwrap_or(false),
+        item_is_menu,
         passive: status == "Passive",
     })
 }
@@ -625,14 +638,21 @@ struct Driver {
 }
 
 impl Driver {
-    async fn apply(&mut self, ev: Ev) {
+    /// One event. False when the stream must start over: the other watcher kestrel was a host
+    /// of left, and the name is free for kestrel to take (before, the tray stayed empty with no
+    /// watcher at all until the shell restarted).
+    async fn apply(&mut self, ev: Ev) -> bool {
         let e = match ev {
             Ev::Local(e) => e,
             Ev::Bus(m) => match Event::from_message(&m) {
                 Some(e) => e,
-                None => return,
+                None => return true,
             },
         };
+        if !self.t.watcher && matches!(&e, Event::OwnerLeft { name, .. } if name == WATCHER) {
+            log::info!("tray: the other watcher left; taking its place");
+            return false;
+        }
         match self.t.event(e) {
             Todo::Nothing => {}
             Todo::Read(asks) => {
@@ -647,17 +667,22 @@ impl Driver {
                 self.announce(&[], &keys).await;
             }
         }
+        true
     }
 
     /// The burst ended: each item asked for is read once.
+    /// The items are read at once (each app answers on its own; one slow app no longer holds
+    /// the others back), then learned in the order they were asked for.
     async fn refresh(&mut self) {
-        for ask in std::mem::take(&mut self.pending) {
-            self.read(ask).await;
+        let asks = std::mem::take(&mut self.pending);
+        let c = &self.c;
+        let known = futures::future::join_all(asks.iter().map(|a| learn(c, &a.key))).await;
+        for (ask, k) in asks.into_iter().zip(known) {
+            self.read(ask, k).await;
         }
     }
 
-    async fn read(&mut self, ask: Ask) {
-        let k = learn(&self.c, &ask.key).await;
+    async fn read(&mut self, ask: Ask, k: Option<Known>) {
         match self.t.learned(ask, k) {
             News::Nothing => {}
             News::Added(key) => self.announce(&[key], &[]).await,
@@ -686,12 +711,41 @@ impl Driver {
     }
 }
 
+/// What this process is to the tray.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// The watcher, or a host of another's until it leaves, then the watcher (a shell alone).
+    Either,
+    /// The watcher (`kestrel tray`, its own process): kept while the shell and the prompts
+    /// restart. It queues for the name, so a new one takes it the moment the old one leaves,
+    /// with no time without a watcher (in that gap, a tray-resident Spotify shows its window).
+    Watcher,
+    /// Only a host (the shell beside the prompt process): it waits for the watcher and never
+    /// takes its name, so a restart of the prompt process does not move it into the shell.
+    Host,
+}
+
 /// The service's state stream: a snapshot on start and after every change.
 pub fn stream() -> impl Stream<Item = State> {
-    crate::stream::channel(4, async |mut out| {
-        let Ok(c) = Connection::session().await else {
+    stream_as(Role::Either)
+}
+
+/// The watcher alone (the prompt process): nothing to show, so nothing comes out.
+pub fn watcher() -> impl Stream<Item = State> {
+    stream_as(Role::Watcher).filter(|_| std::future::ready(false))
+}
+
+/// As `stream`, being `role`.
+pub fn stream_as(role: Role) -> impl Stream<Item = State> {
+    crate::stream::channel(4, async move |mut out| {
+        let Ok(c) = dbus::connect(dbus::Bus::Session).await else {
             return;
         };
+        if role == Role::Host && !watcher_up(&c).await {
+            // Nothing in the tray until the watcher is there; then this starts over as its host.
+            let _ = out.send(State::default()).await;
+            return;
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         let items = Arc::new(Mutex::new(Vec::<String>::new()));
         let watcher = Watcher {
@@ -726,13 +780,31 @@ pub fn stream() -> impl Stream<Item = State> {
         let (Ok(a), Ok(b), Ok(w)) = streams else {
             return;
         };
-        let own = async {
-            c.object_server()
-                .at("/StatusNotifierWatcher", watcher)
-                .await?;
-            c.request_name(WATCHER).await
-        }
-        .await;
+        let own = if role == Role::Host {
+            Err(zbus::Error::Failure("a host only".into()))
+        } else {
+            async {
+                c.object_server()
+                    .at("/StatusNotifierWatcher", watcher)
+                    .await?;
+                if role == Role::Watcher {
+                    // In the queue behind one still running (a new version starting): the name
+                    // passes straight over when it leaves; apps then register again. A later
+                    // watcher may take it over the same way (AllowReplacement).
+                    let r = c
+                        .request_name_with_flags(
+                            WATCHER,
+                            zbus::fdo::RequestNameFlags::AllowReplacement.into(),
+                        )
+                        .await?;
+                    log::info!("tray: watcher name {r:?}");
+                    Ok(())
+                } else {
+                    c.request_name(WATCHER).await
+                }
+            }
+            .await
+        };
         let mut tray = Driver {
             c: c.clone(),
             t: Tracker::new(items, own.is_ok()),
@@ -752,9 +824,10 @@ pub fn stream() -> impl Stream<Item = State> {
                     .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
                     .await
                 {
-                    for key in list {
-                        tray.read(Ask { key, owner: None }).await;
-                    }
+                    // Every app already there, read at once (`refresh`).
+                    tray.pending
+                        .extend(list.into_iter().map(|key| Ask { key, owner: None }));
+                    tray.refresh().await;
                 }
             }
         }
@@ -774,15 +847,45 @@ pub fn stream() -> impl Stream<Item = State> {
             let Some(ev) = events.next().await else {
                 return;
             };
-            tray.apply(ev).await;
+            if !tray.apply(ev).await {
+                return;
+            }
             let start = tokio::time::Instant::now();
             while let Some(ev) = crate::stream::in_burst(&mut events, start, QUIET).await {
                 let Some(ev) = ev else { return };
-                tray.apply(ev).await;
+                if !tray.apply(ev).await {
+                    return;
+                }
             }
             tray.refresh().await;
         }
     })
+}
+
+/// Whether the watcher is on the bus; if not, waits until it comes (false then: start over and
+/// be its host).
+async fn watcher_up(c: &Connection) -> bool {
+    let Ok(bus) = zbus::fdo::DBusProxy::new(c).await else {
+        return false;
+    };
+    let Ok(mut came) = bus
+        .receive_name_owner_changed_with_args(&[(0, WATCHER)])
+        .await
+    else {
+        return false;
+    };
+    let name = zbus::names::BusName::try_from(WATCHER).ok();
+    if let Some(n) = name
+        && bus.name_has_owner(n).await.unwrap_or(false)
+    {
+        return true;
+    }
+    while let Some(change) = came.next().await {
+        if change.args().is_ok_and(|a| a.new_owner().is_some()) {
+            break;
+        }
+    }
+    false
 }
 
 fn tokio_stream_unbounded<T>(mut rx: mpsc::UnboundedReceiver<T>) -> impl Stream<Item = T> {

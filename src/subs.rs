@@ -1,4 +1,4 @@
-//! Service streams as iced subscriptions. Each subscription exists only while the app asks for
+//! Service streams as subscriptions (`kestrel_runtime::Subscription`). Each subscription exists only while the app asks for
 //! it, so a module that is switched off never starts its service. Every one but the one-shot
 //! `at` runs under `forever`: if its stream ends or panics it is made again, so nothing freezes
 //! on its last answer (docs/ARCHITECTURE.md, Stability: truth over events).
@@ -8,7 +8,7 @@ use crate::services::{
     audio, bluetooth, clock, hyprland, mpris, network, notifications, power, system, tray, updates,
     vpn, web,
 };
-use iced::Subscription;
+use kestrel_runtime::Subscription;
 
 pub fn hyprland() -> Subscription<hyprland::State> {
     Subscription::run(|| forever("hyprland", hyprland::stream))
@@ -19,8 +19,40 @@ pub fn clock() -> Subscription<()> {
 pub fn seconds() -> Subscription<()> {
     Subscription::run(|| forever("seconds", clock::seconds))
 }
+/// Memory running short, as systemd tells its services (`services::pressure`).
+pub fn pressure() -> Subscription<()> {
+    Subscription::run(|| forever("pressure", crate::services::pressure::stream))
+}
+/// Away from the computer or back (`services::away`).
+pub fn away() -> Subscription<bool> {
+    Subscription::run(|| forever("away", crate::services::away::stream))
+}
+/// Caffeine as `kestrel idle` holds it (`services::idle::caffeine`).
+pub fn idle_caffeine() -> Subscription<Option<bool>> {
+    Subscription::run(|| forever("idle", crate::services::idle::caffeine))
+}
+/// The network's speed (`services::netspeed`).
+pub fn netspeed() -> Subscription<(u64, u64)> {
+    Subscription::run(|| forever("netspeed", crate::services::netspeed::stream))
+}
+/// How many containers run (`services::containers::count`).
+pub fn containers() -> Subscription<usize> {
+    Subscription::run(|| forever("containers", crate::services::containers::count))
+}
+/// The ports this user listens on (`services::ports`).
+pub fn ports() -> Subscription<Vec<crate::services::ports::Port>> {
+    Subscription::run(|| forever("ports", crate::services::ports::stream))
+}
+/// Drives plugged in (`services::disks::plugged`).
+pub fn plugged() -> Subscription<crate::services::disks::Volume> {
+    Subscription::run(|| forever("drives", crate::services::disks::plugged))
+}
 pub fn camera() -> Subscription<Vec<String>> {
     Subscription::run(|| forever("camera", crate::services::camera::stream))
+}
+/// The apps the screen is shared with (PipeWire's picture, `services::pipewire`).
+pub fn screen_shared() -> Subscription<Vec<String>> {
+    Subscription::run(|| forever("screen-shared", crate::services::pipewire::screen_shared))
 }
 pub fn audio() -> Subscription<audio::State> {
     Subscription::run(|| forever("audio", audio::stream))
@@ -72,14 +104,24 @@ pub fn portal() -> Subscription<crate::services::portal::Event> {
 pub fn power() -> Subscription<power::State> {
     Subscription::run(|| forever("power", power::stream))
 }
+/// The keyboard backlight changed by its key: (level, top).
+pub fn keyboard_light() -> Subscription<(i32, i32)> {
+    Subscription::run(|| forever("keyboard-light", power::keyboard_light))
+}
 pub fn mpris() -> Subscription<mpris::State> {
     Subscription::run(|| forever("mpris", mpris::stream))
 }
 pub fn copied() -> Subscription<crate::services::clipboard::Copied> {
     Subscription::run(|| forever("clipboard", crate::services::clipboard::stream))
 }
+/// The tray: only its host beside the prompt process (which keeps the watcher through shell
+/// restarts, `services::tray::Role`), the whole of it otherwise.
 pub fn tray() -> Subscription<tray::State> {
-    Subscription::run(|| forever("tray", tray::stream))
+    if crate::app::separate_prompts() {
+        Subscription::run(|| forever("tray", || tray::stream_as(tray::Role::Host)))
+    } else {
+        Subscription::run(|| forever("tray", tray::stream))
+    }
 }
 pub fn notifications() -> Subscription<notifications::Event> {
     Subscription::run(|| forever("notifications", notifications::stream))
@@ -92,6 +134,19 @@ pub fn system() -> Subscription<system::State> {
 }
 pub fn updates() -> Subscription<updates::State> {
     Subscription::run(|| forever("updates", updates::stream))
+}
+/// Filesystems nearly full (`/` and the home folder), read every five minutes.
+pub fn low_space() -> Subscription<Vec<crate::services::housekeeping::Low>> {
+    Subscription::run(|| forever("low-space", crate::services::housekeeping::low_space))
+}
+/// The user's failed systemd units, whole after every change.
+pub fn failed_units() -> Subscription<Vec<crate::services::housekeeping::Failed>> {
+    Subscription::run(|| forever("failed-units", crate::services::housekeeping::failed_units))
+}
+/// The desktop entries and icons read again after a package change, the new answers in
+/// (`services::stale::rebuilt`).
+pub fn desktop_entries() -> Subscription<()> {
+    Subscription::run(|| forever("desktop-entries", crate::services::stale::rebuilt))
 }
 
 /// Weather for a city, or exact coordinates with the city as the label.
@@ -190,6 +245,65 @@ fn config_stream() -> impl futures::Stream<Item = ConfigFile> {
     })
 }
 
+/// Something in `dir` appeared, went, was renamed or finished being written: once per burst
+/// (a copy of many files, an app saving through a temporary file), at most every
+/// `FOLDER_QUIET`. Only while asked for (the file picker showing that folder).
+pub fn folder(dir: std::path::PathBuf) -> Subscription<()> {
+    Subscription::run_with(dir, |d| {
+        let d = d.clone();
+        forever("folder", move || folder_stream(d.clone()))
+    })
+}
+
+/// How long a burst of changes in a watched folder is gathered into one.
+const FOLDER_QUIET: std::time::Duration = std::time::Duration::from_millis(150);
+
+fn folder_stream(dir: std::path::PathBuf) -> impl futures::Stream<Item = ()> {
+    use futures::{SinkExt, StreamExt};
+    crate::services::stream::channel(1, async move |mut out| {
+        let Ok(ino) = inotify::Inotify::init() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        let mask = inotify::WatchMask::CREATE
+            | inotify::WatchMask::DELETE
+            | inotify::WatchMask::MOVED_FROM
+            | inotify::WatchMask::MOVED_TO
+            | inotify::WatchMask::CLOSE_WRITE
+            | inotify::WatchMask::DELETE_SELF
+            | inotify::WatchMask::MOVE_SELF;
+        if ino.watches().add(&dir, mask).is_err() {
+            // Not watchable (gone, no permission): nothing will come.
+            std::future::pending::<()>().await;
+            return;
+        }
+        let Ok(mut events) = ino.into_event_stream([0u8; 4096]) else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        while let Some(Ok(_)) = events.next().await {
+            // The rest of the burst, then one change.
+            let gather = tokio::time::sleep(FOLDER_QUIET);
+            tokio::pin!(gather);
+            loop {
+                tokio::select! {
+                    () = &mut gather => break,
+                    e = events.next() => if !matches!(e, Some(Ok(_))) { break },
+                }
+            }
+            if out.send(()).await.is_err() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    })
+}
+
+/// Drives coming and going (udisks), while something shows them.
+pub fn drives() -> Subscription<()> {
+    Subscription::run(|| forever("drives", crate::services::disks::changed))
+}
+
 pub fn lua() -> Subscription<crate::lua::Event> {
     Subscription::run(|| forever("lua", crate::lua::stream))
 }
@@ -206,6 +320,33 @@ pub fn level() -> Subscription<crate::services::level::Bands> {
     Subscription::run(|| forever("level", crate::services::level::stream))
 }
 
+/// One message when the wall clock reaches `at` (ms since 1970; then nothing): a timer's end
+/// or an alarm, right after a sleep too (`clock::wall_at`).
+pub fn wall_at(at: u64) -> Subscription<()> {
+    Subscription::run_with(at, |at: &u64| clock::wall_at(*at))
+}
+
+/// A message each time a whole second passes counted from `phase` (ms past a wall-clock
+/// second): a running timer's or stopwatch's figures change exactly then, and only while this
+/// is asked for.
+pub fn ticks(phase: u64) -> Subscription<()> {
+    use futures::SinkExt;
+    Subscription::run_with(phase, |phase: &u64| {
+        let phase = *phase;
+        crate::services::stream::channel(1, async move |mut out| {
+            loop {
+                let now = crate::clocks::now_ms();
+                let wait = 1000 - (now + 1000 - phase % 1000) % 1000;
+                // A couple of ms past it, so the figure read then has already changed.
+                tokio::time::sleep(std::time::Duration::from_millis(wait + 2)).await;
+                if out.send(()).await.is_err() {
+                    return;
+                }
+            }
+        })
+    })
+}
+
 /// One message at `at` (then nothing): a deadline, instead of polling for it.
 pub fn at(at: std::time::Instant) -> Subscription<std::time::Instant> {
     Subscription::run_with(at, |at: &std::time::Instant| {
@@ -214,5 +355,77 @@ pub fn at(at: std::time::Instant) -> Subscription<std::time::Instant> {
             tokio::time::sleep_until(at.into()).await;
             at
         })
+    })
+}
+
+/// The session locked (true) or unlocked, as the compositor says (hyprland-lock-notify-v1, on
+/// a Wayland connection of its own: `services::idle_notify`), for the live wallpaper's pause.
+pub fn locked() -> Subscription<bool> {
+    Subscription::run(|| forever("lock-state", lock_state))
+}
+
+fn lock_state() -> impl futures::Stream<Item = bool> {
+    use futures::SinkExt;
+    crate::services::stream::channel(4, async |mut out| {
+        let Ok((timers, mut rx)) = crate::services::idle_notify::Timers::connect() else {
+            return;
+        };
+        if !timers.lock_notify {
+            // Nothing will say: the frame callbacks stopping is the pause then.
+            std::future::pending::<()>().await;
+        }
+        while let Some(e) = rx.recv().await {
+            match e {
+                crate::services::idle_notify::Event::Locked(l) => {
+                    if out.send(l).await.is_err() {
+                        break;
+                    }
+                }
+                crate::services::idle_notify::Event::Closed => break,
+                _ => {}
+            }
+        }
+        drop(timers);
+    })
+}
+
+/// What the live wallpaper's threads tell (`app::live::event_stream`), always listened to (a
+/// channel: nothing runs while nothing is sent).
+pub fn live_events() -> Subscription<crate::app::live::Msg> {
+    Subscription::run(crate::app::live::event_stream)
+}
+
+/// A shader wallpaper's file saved (its folder watched, as config.toml's: editors replace
+/// files), so it is compiled again.
+pub fn shader_saved(path: std::path::PathBuf) -> Subscription<()> {
+    Subscription::run_with(path, |p: &std::path::PathBuf| {
+        let p = p.clone();
+        forever("shader-file", move || shader_stream(p.clone()))
+    })
+}
+
+fn shader_stream(path: std::path::PathBuf) -> impl futures::Stream<Item = ()> {
+    use futures::{SinkExt, StreamExt};
+    crate::services::stream::channel(4, async move |mut out| {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        let Ok(ino) = inotify::Inotify::init() else {
+            return;
+        };
+        let mask = inotify::WatchMask::CLOSE_WRITE | inotify::WatchMask::MOVED_TO;
+        if ino.watches().add(dir, mask).is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+        let Ok(mut events) = ino.into_event_stream([0u8; 1024]) else {
+            return;
+        };
+        while let Some(Ok(e)) = events.next().await {
+            if e.name.as_deref() == Some(name) && out.send(()).await.is_err() {
+                break;
+            }
+        }
     })
 }

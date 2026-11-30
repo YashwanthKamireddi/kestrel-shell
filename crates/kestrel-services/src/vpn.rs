@@ -357,7 +357,7 @@ pub async fn warp_mode(mode: String) {
 /// The service's state stream: a snapshot on start and after every change.
 pub fn stream() -> impl Stream<Item = State> {
     crate::stream::channel(4, async |mut out| {
-        let Ok(c) = Connection::system().await else {
+        let Ok(c) = dbus::connect(dbus::Bus::System).await else {
             return;
         };
         // systemd only signals unit changes to subscribers.
@@ -377,6 +377,10 @@ pub fn stream() -> impl Stream<Item = State> {
                 streams.push(s.map(|_| ()));
             }
         }
+        // Neither installed: nothing will change until the bus goes (then this starts over
+        // and looks again). Before, the stream waited forever whenever the changes ended,
+        // the bus going too, so the toggles froze on their last answer for good.
+        let watched = !streams.is_empty();
         let mut changes = Box::pin(dbus::debounce(
             futures::stream::select_all(streams),
             std::time::Duration::from_millis(150),
@@ -388,8 +392,12 @@ pub fn stream() -> impl Stream<Item = State> {
                 last = Some(s.clone());
                 let _ = out.send(s).await;
             }
+            if !watched {
+                c.closed().await;
+                return;
+            }
             if changes.next().await.is_none() {
-                std::future::pending::<()>().await;
+                return;
             }
         }
     })

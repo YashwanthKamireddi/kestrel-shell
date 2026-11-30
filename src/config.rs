@@ -37,6 +37,8 @@ pub struct Config {
     pub night_light_temperature: u32,
     /// Night light on by itself from sunset to sunrise (the weather's sun times).
     pub night_light_schedule: bool,
+    /// Draw the shell on the GPU (GL ES); off: on the CPU, as before (Settings > Developer).
+    pub gpu: bool,
     /// The pointer's size everywhere (Settings > Accessibility); unset: the session's own.
     pub cursor_size: Option<u32>,
     /// Do not disturb by itself between these times ("22:00" to "07:00"); off when unset.
@@ -56,6 +58,187 @@ pub struct Config {
     /// Per-app notification rules: `[notifications] muted = ["Discord"]` (dropped),
     /// `quiet = ["Steam"]` (kept in the list, no banner).
     pub notifications: NotificationRules,
+    /// Power by source: the power mode and brightness set when the charger is plugged in or
+    /// out, and the charge at which power saver turns on by itself.
+    pub power: PowerConfig,
+    /// What `kestrel idle` does after a while without input (docs/IDLE.md): `[idle] lock = 1800`,
+    /// `screen_off`, `suspend` (seconds; 0 never), `dim` (seconds before the lock),
+    /// `lock_before_sleep`; `[idle.on_battery]` the same times on battery.
+    pub idle: IdleConfig,
+    /// Live wallpapers (a video or a shader as `wallpaper`, docs/LIVE-WALLPAPER.md): `[live]
+    /// pause = ["fullscreen", "battery", "locked", "game"]`, `fps` (0: the clip's own;
+    /// shaders 30), `release_after` (seconds paused before the decoder is freed),
+    /// `render_node` ("auto" or a /dev/dri/renderD* path).
+    pub live: LiveConfig,
+    /// The control centre's tiles, in order: `[control] tiles = ["wifi", "bluetooth", …]`
+    /// (empty: every tile, in kestrel's order).
+    pub control: ControlConfig,
+    /// Saved texts pasted from the launcher (`;` and a name), as Raycast's and Alfred's
+    /// snippets: `[[snippets]] name = "addr"`, `text = "…"`; `{date}` and `{time}` in a text
+    /// become today's date and the time when it is pasted.
+    pub snippets: Vec<Snippet>,
+}
+
+/// One saved text (`[[snippets]]`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Snippet {
+    pub name: String,
+    pub text: String,
+}
+
+impl Snippet {
+    /// Its text as pasted now: `{date}` and `{time}` filled in.
+    pub fn expanded(&self) -> String {
+        let now = chrono::Local::now();
+        self.text
+            .replace("{date}", &now.format("%Y-%m-%d").to_string())
+            .replace("{time}", &now.format("%H:%M").to_string())
+    }
+}
+
+/// `[control]`: which quick-settings tiles show and in what order (`panels::control::TILES`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ControlConfig {
+    pub tiles: Vec<String>,
+}
+
+/// `[power]`: what each power source sets when the laptop changes to it. A change made while
+/// on a source (the power mode tile, the brightness keys) is kept here for that source when it
+/// is left, as Windows' power plans keep their own brightness per source.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PowerConfig {
+    /// The power mode set when the charger is plugged in (`plugged_in = "performance"`).
+    pub plugged_in: crate::services::power::Profile,
+    /// The power mode set when it is unplugged (`on_battery = "balanced"`).
+    pub on_battery: crate::services::power::Profile,
+    /// The screen's brightness (percent) set on each; unset: brightness is left alone.
+    pub plugged_in_brightness: Option<u32>,
+    pub on_battery_brightness: Option<u32>,
+    /// On battery, power saver turns on by itself at this charge (percent), and the plugged-in
+    /// mode comes back with the charger; 0: never.
+    pub saver_at: u32,
+}
+
+impl Default for PowerConfig {
+    fn default() -> Self {
+        use crate::services::power::Profile;
+        Self {
+            plugged_in: Profile::Performance,
+            on_battery: Profile::Balanced,
+            plugged_in_brightness: None,
+            on_battery_brightness: None,
+            saver_at: 0,
+        }
+    }
+}
+
+impl PowerConfig {
+    /// The power mode for a source (`battery`: on battery).
+    pub fn profile(&self, battery: bool) -> crate::services::power::Profile {
+        if battery {
+            self.on_battery
+        } else {
+            self.plugged_in
+        }
+    }
+
+    /// The brightness kept for a source (percent), if brightness follows the source.
+    pub fn brightness(&self, battery: bool) -> Option<u32> {
+        if battery {
+            self.on_battery_brightness
+        } else {
+            self.plugged_in_brightness
+        }
+    }
+
+    /// The config.toml keys for a source's power mode and brightness.
+    pub fn keys(battery: bool) -> (&'static str, &'static str) {
+        if battery {
+            ("on_battery", "on_battery_brightness")
+        } else {
+            ("plugged_in", "plugged_in_brightness")
+        }
+    }
+}
+
+/// `[idle]`: `kestrel idle`'s times, in seconds without input (0: never). The defaults are the
+/// hypridle.conf they replace (lock at 30 min, screen off at 45 min, suspend at 1 h 30 min, lock
+/// before sleep), with no dim: nothing changes at the switch until a time is set here.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct IdleConfig {
+    pub lock: u32,
+    pub screen_off: u32,
+    pub suspend: u32,
+    /// The screen dims to 30 % of its brightness this many seconds before the lock (KDE's
+    /// "dim screen"); 0: no dim.
+    pub dim: u32,
+    /// Lock the session before the computer sleeps, and hold the sleep until the lock shows.
+    pub lock_before_sleep: bool,
+    /// On battery: any time set here replaces the one above (`[idle.on_battery] lock = 600`).
+    pub on_battery: IdleOnBattery,
+}
+
+impl Default for IdleConfig {
+    fn default() -> Self {
+        Self {
+            lock: 1800,
+            screen_off: 2700,
+            suspend: 5400,
+            dim: 0,
+            lock_before_sleep: true,
+            on_battery: IdleOnBattery::default(),
+        }
+    }
+}
+
+/// `[live]`: when a live wallpaper holds still, and how it plays.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LiveConfig {
+    /// When it holds still (the last picture stays): any of "fullscreen" (a fullscreen window
+    /// on that screen), "maximized" (a maximized one), "battery" (on battery), "locked"
+    /// (the session is locked), "game" (game mode).
+    pub pause: Vec<String>,
+    /// Pictures per second at most; 0: the clip's own (shaders: 30).
+    pub fps: u32,
+    /// Seconds paused before the decoder and its buffers are freed (0: never).
+    pub release_after: u64,
+    /// The GPU that decodes ("auto": the first render node).
+    pub render_node: String,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            pause: ["fullscreen", "battery", "locked", "game"]
+                .map(String::from)
+                .to_vec(),
+            fps: 0,
+            release_after: 30,
+            render_node: "auto".into(),
+        }
+    }
+}
+
+impl LiveConfig {
+    /// Whether it holds still for `reason` (one of `pause`'s words).
+    pub fn pauses_for(&self, reason: &str) -> bool {
+        self.pause.iter().any(|p| p == reason)
+    }
+}
+
+/// `[idle.on_battery]`: times on battery; an unset one is the plugged-in time.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct IdleOnBattery {
+    pub lock: Option<u32>,
+    pub screen_off: Option<u32>,
+    pub suspend: Option<u32>,
+    pub dim: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -71,6 +254,13 @@ pub struct NotificationRules {
     pub banner: u64,
     /// Urgent notifications (a call, a low battery) show even in Do not disturb.
     pub urgent_in_dnd: bool,
+    /// Kinds of pop-up turned off (`PopUp::id`): `pop_ups_off = ["power"]`.
+    pub pop_ups_off: Vec<String>,
+    /// While the screen is shared, recorded or mirrored, banners wait in the list and make no
+    /// sound (urgent ones still show).
+    pub quiet_while_sharing: bool,
+    /// A notification when a disk is nearly full or one of the user's services fails.
+    pub health: bool,
 }
 
 impl Default for NotificationRules {
@@ -82,6 +272,9 @@ impl Default for NotificationRules {
             silent: Vec::new(),
             banner: 5,
             urgent_in_dnd: true,
+            pop_ups_off: Vec::new(),
+            quiet_while_sharing: true,
+            health: true,
         }
     }
 }
@@ -258,8 +451,18 @@ pub enum BarStyle {
     /// One continuous bar joined to the screen frame.
     #[default]
     Full,
-    /// Separate floating pills, one per section; no frame.
+    /// Floating pills, one per section (left, centre, right); no frame. One shape per place.
     Pills,
+    /// Floating bubbles, one per module (neighbours in one `[bar] groups` entry share one); no
+    /// frame.
+    Bubbles,
+}
+
+impl BarStyle {
+    /// The bar floats over the desktop in pieces (pills or bubbles), with no frame.
+    pub fn floating(self) -> bool {
+        self != BarStyle::Full
+    }
 }
 
 /// `[bar]`: module ids per section, in order. A module not listed is off.
@@ -270,7 +473,7 @@ pub struct BarConfig {
     pub left: Vec<String>,
     pub center: Vec<String>,
     pub right: Vec<String>,
-    /// Pill style: modules that share one pill when they sit next to each other, e.g.
+    /// Bubble style: modules that share one bubble when they sit next to each other, e.g.
     /// `groups = [["network", "bluetooth", "volume", "battery"]]`. Everything else stands alone.
     pub groups: Vec<Vec<String>>,
     /// The music visualiser in the time pill.
@@ -346,6 +549,14 @@ impl BarConfig {
         }
     }
 
+    /// Whether music or weather (`id`) shows as a module of its own. Not in the pill style
+    /// with the island: there the island holds them (one shape per place), whatever the lists
+    /// say, so switching style never needs the lists edited. Not when unlisted either: the
+    /// island shows them then.
+    pub fn stands_alone(&self, id: &str) -> bool {
+        self.contains(id) && !(self.style == BarStyle::Pills && self.contains("island"))
+    }
+
     pub fn contains(&self, id: &str) -> bool {
         self.left
             .iter()
@@ -389,6 +600,7 @@ impl Default for Config {
             weather_longitude: None,
             night_light_temperature: 4500,
             night_light_schedule: false,
+            gpu: true,
             cursor_size: None,
             quiet_from: None,
             quiet_to: None,
@@ -398,6 +610,11 @@ impl Default for Config {
             sound: SoundConfig::default(),
             weather_units: Units::Celsius,
             notifications: NotificationRules::default(),
+            power: PowerConfig::default(),
+            idle: IdleConfig::default(),
+            live: LiveConfig::default(),
+            control: ControlConfig::default(),
+            snippets: Vec::new(),
         }
     }
 }
@@ -444,7 +661,7 @@ pub fn load() -> Config {
 }
 
 /// The config, or what is wrong with it: "config.toml, line 12: unknown variant `pils`,
-/// expected `full` or `pills`". A missing file is the defaults, not an error.
+/// expected one of `full`, `pills`, `bubbles`". A missing file is the defaults, not an error.
 pub fn read() -> Result<Config, String> {
     let p = path();
     let Ok(s) = std::fs::read_to_string(&p) else {
@@ -523,6 +740,9 @@ impl Edit {
     }
 }
 
+/// Sets one key in config.toml (read, changed, written). Only from a job on the disk writer
+/// (`crate::disk::write`): two threads doing this at once could each write over the other's
+/// change from a stale read.
 pub fn set(table: &[&str], key: &str, value: toml_edit::Item) {
     let p = self::path();
     let text = std::fs::read_to_string(&p).unwrap_or_default();
@@ -533,10 +753,11 @@ pub fn set(table: &[&str], key: &str, value: toml_edit::Item) {
             return;
         }
     };
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
+    // Whole or not at all: a crash in the middle never leaves the user's config empty or cut,
+    // and the watcher (and the prompt process) never read half of it.
+    if let Err(e) = crate::services::files::write_atomic(&p, changed.as_bytes()) {
+        log::warn!("config: {}: {e}", p.display());
     }
-    let _ = std::fs::write(&p, changed);
 }
 
 /// config.toml's `text` with one key set (`Item::None` removes it), its tables made as needed,

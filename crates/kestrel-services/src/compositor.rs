@@ -18,6 +18,26 @@ pub enum Action {
     /// Escape in the real layout, so Ctrl+Shift+V reached Hyprland as Ctrl+Shift+Escape).
     /// The window it goes to (by address); None: the focused one.
     Shortcut(String, String, Option<String>),
+    /// Something done to a window (by its compositor address).
+    Window(String, WindowOp),
+}
+
+/// What can be done to a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowOp {
+    /// Asked to close, as its own close button does (it may ask to save).
+    Close,
+    /// Its process ended at once (SIGKILL), for an app that no longer answers.
+    Kill,
+    /// Floating or tiled, whichever it is not.
+    Float,
+    /// Shown on every workspace over the others, or no longer; a tiled window floats first
+    /// (only a floating window can be pinned).
+    Pin,
+    /// Fullscreen, or back from it.
+    Fullscreen,
+    /// Moved to a workspace, staying where you are.
+    MoveTo(i32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +72,12 @@ pub async fn run(a: Action) {
         a => a,
     };
     match detect() {
-        Kind::Hyprland => super::hyprland::dispatch(hyprland_lua(&a)).await,
+        Kind::Hyprland => {
+            // In order, each once the last is done (pinning floats the window first).
+            for lua in hyprland_lua(&a) {
+                super::hyprland::dispatch(lua).await;
+            }
+        }
         Kind::Other => {
             if let Action::Exec(cmd) = a {
                 let _ = tokio::process::Command::new("systemd-run")
@@ -65,10 +90,10 @@ pub async fn run(a: Action) {
     }
 }
 
-/// The action as a Hyprland Lua dispatcher.
-fn hyprland_lua(a: &Action) -> String {
+/// The action as Hyprland Lua dispatchers, run in order.
+fn hyprland_lua(a: &Action) -> Vec<String> {
     let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    match a {
+    let one = match a {
         Action::FocusWorkspace(id) => format!("hl.dsp.focus({{ workspace = \"{id}\" }})"),
         Action::FocusWindow(addr) => {
             format!("hl.dsp.focus({{ window = \"address:{}\" }})", quote(addr))
@@ -89,22 +114,65 @@ fn hyprland_lua(a: &Action) -> String {
                 quote(key)
             )
         }
-    }
+        // Hyprland 0.56's window dispatchers each take the window as `window`
+        // (src/config/lua/bindings/LuaBindingsDispatchers.cpp: `pushWindowUpval`).
+        Action::Window(addr, op) => {
+            let w = format!("window = \"address:{}\"", quote(addr));
+            match op {
+                WindowOp::Close => format!("hl.dsp.window.close({{ {w} }})"),
+                WindowOp::Kill => format!("hl.dsp.window.kill({{ {w} }})"),
+                WindowOp::Float => {
+                    format!("hl.dsp.window.float({{ action = \"toggle\", {w} }})")
+                }
+                WindowOp::Pin => {
+                    return vec![
+                        format!("hl.dsp.window.float({{ action = \"enable\", {w} }})"),
+                        format!("hl.dsp.window.pin({{ action = \"toggle\", {w} }})"),
+                    ];
+                }
+                WindowOp::Fullscreen => format!(
+                    "hl.dsp.window.fullscreen({{ mode = \"fullscreen\", action = \"toggle\", {w} }})"
+                ),
+                WindowOp::MoveTo(id) => {
+                    format!("hl.dsp.window.move({{ workspace = \"{id}\", follow = false, {w} }})")
+                }
+            }
+        }
+    };
+    vec![one]
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, hyprland_lua};
+    use super::{Action, WindowOp, hyprland_lua};
 
     #[test]
     fn hyprland_dispatchers() {
         assert_eq!(
             hyprland_lua(&Action::FocusWorkspace(3)),
-            "hl.dsp.focus({ workspace = \"3\" })"
+            ["hl.dsp.focus({ workspace = \"3\" })"]
         );
         assert_eq!(
             hyprland_lua(&Action::Exec("kitty --title \"x\"".into())),
-            "hl.dsp.exec_cmd(\"kitty --title \\\"x\\\"\")"
+            ["hl.dsp.exec_cmd(\"kitty --title \\\"x\\\"\")"]
+        );
+        let w = |op| hyprland_lua(&Action::Window("0x5a".into(), op));
+        assert_eq!(
+            w(WindowOp::MoveTo(4)),
+            [
+                "hl.dsp.window.move({ workspace = \"4\", follow = false, window = \"address:0x5a\" })"
+            ]
+        );
+        assert_eq!(
+            w(WindowOp::Pin),
+            [
+                "hl.dsp.window.float({ action = \"enable\", window = \"address:0x5a\" })",
+                "hl.dsp.window.pin({ action = \"toggle\", window = \"address:0x5a\" })"
+            ]
+        );
+        assert_eq!(
+            w(WindowOp::Kill),
+            ["hl.dsp.window.kill({ window = \"address:0x5a\" })"]
         );
     }
 }

@@ -95,7 +95,24 @@ fn main() {
             p.axis_discrete(t(), Axis::VerticalScroll, lines * 15.0, lines as i32);
             p.frame();
         }
-        _ => eprintln!("rig-pointer move X Y | click X Y [right|middle] | drag X1 Y1 X2 Y2 | hold X1 Y1 X2 Y2 MS | sweep X1 Y1 X2 Y2 N MS | scroll X Y LINES"),
+        "fingers" => {
+            // A touchpad's two-finger scroll: N steps of PX pixels each (negative: up), as
+            // fingers send them (source Finger, plain axis values), then the fingers lift.
+            mv(num(1), num(2));
+            let px: f64 = a[3].parse().unwrap();
+            let n: u32 = a[4].parse().unwrap();
+            for _ in 0..n {
+                p.axis_source(wayland_client::protocol::wl_pointer::AxisSource::Finger);
+                p.axis(t(), Axis::VerticalScroll, px);
+                p.frame();
+                q.roundtrip(&mut S).ok();
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            p.axis_source(wayland_client::protocol::wl_pointer::AxisSource::Finger);
+            p.axis_stop(t(), Axis::VerticalScroll);
+            p.frame();
+        }
+        _ => eprintln!("rig-pointer move X Y | click X Y [right|middle] | drag X1 Y1 X2 Y2 | hold X1 Y1 X2 Y2 MS | sweep X1 Y1 X2 Y2 N MS | scroll X Y LINES | fingers X Y PX N"),
     }
     q.roundtrip(&mut S).ok();
     std::thread::sleep(std::time::Duration::from_millis(50));

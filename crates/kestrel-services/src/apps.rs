@@ -17,6 +17,17 @@ pub struct App {
     pub wm_class: String,
     /// The file and link types it opens ("text/html;x-scheme-handler/https;…").
     pub mime: String,
+    /// Its own actions ("New Private Window"), in the order its `Actions=` key lists them.
+    pub actions: Vec<AppAction>,
+}
+
+/// One of an app's own actions: a `[Desktop Action <id>]` group its entry lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppAction {
+    pub name: String,
+    pub exec: String,
+    /// Its own icon, if it names one (else the app's).
+    pub icon: String,
 }
 
 fn dirs() -> Vec<PathBuf> {
@@ -28,21 +39,60 @@ fn dirs() -> Vec<PathBuf> {
 
 fn parse(path: &Path, id: String) -> Option<App> {
     let text = std::fs::read_to_string(path).ok()?;
-    let mut in_entry = false;
+    parse_text(&text, id)
+}
+
+fn parse_text(text: &str, id: String) -> Option<App> {
+    // The group each line is in: None for [Desktop Entry], Some(id) for [Desktop Action id];
+    // other groups are skipped.
+    let mut group: Option<Option<&str>> = None;
     let mut f: HashMap<&str, &str> = HashMap::new();
+    let mut groups: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
+            group = if line == "[Desktop Entry]" {
+                Some(None)
+            } else {
+                line.strip_prefix("[Desktop Action ")
+                    .and_then(|r| r.strip_suffix(']'))
+                    .map(Some)
+            };
             continue;
         }
-        if !in_entry {
+        let Some((k, v)) = line.split_once('=') else {
             continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            f.entry(k.trim()).or_insert(v.trim());
+        };
+        match group {
+            Some(None) => {
+                f.entry(k.trim()).or_insert(v.trim());
+            }
+            Some(Some(a)) => {
+                groups
+                    .entry(a)
+                    .or_default()
+                    .entry(k.trim())
+                    .or_insert(v.trim());
+            }
+            None => {}
         }
     }
+    // Only the actions the entry lists, in its order (the specification's rule: a group not
+    // listed in `Actions=` is ignored).
+    let actions = f
+        .get("Actions")
+        .unwrap_or(&"")
+        .split(';')
+        .filter(|a| !a.is_empty())
+        .filter_map(|a| {
+            let g = groups.get(a)?;
+            Some(AppAction {
+                name: g.get("Name")?.to_string(),
+                exec: g.get("Exec")?.to_string(),
+                icon: g.get("Icon").unwrap_or(&"").to_string(),
+            })
+        })
+        .collect();
     if f.get("Type") != Some(&"Application")
         || f.get("NoDisplay") == Some(&"true")
         || f.get("Hidden") == Some(&"true")
@@ -70,6 +120,7 @@ fn parse(path: &Path, id: String) -> Option<App> {
         terminal: f.get("Terminal") == Some(&"true"),
         wm_class: f.get("StartupWMClass").unwrap_or(&"").to_string(),
         mime: f.get("MimeType").unwrap_or(&"").to_string(),
+        actions,
     })
 }
 
@@ -120,30 +171,72 @@ pub fn load() -> Vec<App> {
     apps
 }
 
+/// (name, icon) of a desktop entry, by window class (lowercased).
+type Entries = HashMap<String, (String, String)>;
+
+/// Every visible entry by the window classes it may be matched by: its StartupWMClass, its
+/// desktop file name (also its last dotted part), and its shown name last.
+fn by_class(apps: Vec<App>) -> Entries {
+    let mut m = HashMap::new();
+    for a in apps {
+        let v = (a.name.clone(), a.icon.clone());
+        let id = a.id.trim_end_matches(".desktop").to_lowercase();
+        // org.kde.dolphin -> dolphin, too.
+        if let Some(last) = id.rsplit('.').next() {
+            m.entry(last.to_string()).or_insert_with(|| v.clone());
+        }
+        m.insert(id, v.clone());
+        if !a.wm_class.is_empty() {
+            m.insert(a.wm_class.to_lowercase(), v.clone());
+        }
+        // By its shown name last (an app that reports "Camera": Snapshot), never over an id.
+        m.entry(a.name.to_lowercase()).or_insert(v);
+    }
+    m
+}
+
+// Read again when an applications folder changes (an app installed, updated or removed:
+// crate::stale), on the stale thread, and swapped in once read; held for the life of the
+// process, an app reinstalled from another package kept its old entry, whose icon was gone.
+static ENTRIES: std::sync::Mutex<Option<Entries>> = std::sync::Mutex::new(None);
+static READ: crate::stale::Stamp = crate::stale::Stamp::new();
+
+/// The entries read again, on the stale thread: the callers keep the old ones until the new
+/// ones are in (they read all of them again in whichever caller noticed first, which could be
+/// the bar's view).
+fn reread() {
+    let fresh = by_class(load());
+    *ENTRIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh);
+}
+
 /// (name, icon) of the desktop entry a window class belongs to: matched against each entry's
 /// StartupWMClass, then its desktop file name (also its last dotted part).
 fn entry_for_class(class: &str) -> Option<(String, String)> {
-    use std::sync::OnceLock;
-    static ENTRIES: OnceLock<HashMap<String, (String, String)>> = OnceLock::new();
-    let entries = ENTRIES.get_or_init(|| {
-        let mut m = HashMap::new();
-        for a in load() {
-            let v = (a.name.clone(), a.icon.clone());
-            let id = a.id.trim_end_matches(".desktop").to_lowercase();
-            // org.kde.dolphin -> dolphin, too.
-            if let Some(last) = id.rsplit('.').next() {
-                m.entry(last.to_string()).or_insert_with(|| v.clone());
-            }
-            m.insert(id, v.clone());
-            if !a.wm_class.is_empty() {
-                m.insert(a.wm_class.to_lowercase(), v.clone());
-            }
-            // By its shown name last (an app that reports "Camera": Snapshot), never over an id.
-            m.entry(a.name.to_lowercase()).or_insert(v);
+    READ.check(watched, reread);
+    let mut entries = ENTRIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Only the first time, with nothing read yet (the shell asks first off the UI thread, as
+    // it prepares the bar's icons).
+    if entries.is_none() {
+        *entries = Some(by_class(load()));
+    }
+    entries.as_ref()?.get(&class.to_lowercase()).cloned()
+}
+
+/// The applications folders and every folder under them, as `load` walks them.
+fn watched() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = dirs();
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            stack.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+            out.push(d);
         }
-        m
-    });
-    entries.get(&class.to_lowercase()).cloned()
+    }
+    out
 }
 
 /// Icon name for a window class (the class itself when no entry matches).
@@ -174,8 +267,17 @@ pub fn name_for_class(class: &str) -> String {
 
 /// The Exec line without field codes.
 pub fn command_line(app: &App) -> String {
+    exec_line(&app.exec, app.terminal)
+}
+
+/// One of the app's own actions' Exec line, the same way (in a terminal when the app is).
+pub fn action_line(app: &App, action: &AppAction) -> String {
+    exec_line(&action.exec, app.terminal)
+}
+
+fn exec_line(exec: &str, terminal: bool) -> String {
     let mut out = String::new();
-    let mut chars = app.exec.chars().peekable();
+    let mut chars = exec.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '%' {
             if let Some('%') = chars.next() {
@@ -186,7 +288,7 @@ pub fn command_line(app: &App) -> String {
         }
     }
     let cmd = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    if app.terminal {
+    if terminal {
         format!("kitty -e {cmd}")
     } else {
         cmd
@@ -274,6 +376,29 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_apps_own_actions_are_read_in_the_order_it_lists_them() {
+        let text = "[Desktop Entry]\nType=Application\nName=Firefox\nExec=firefox %u\n\
+                    Actions=new-private-window;new-window;\n\
+                    [Desktop Action new-window]\nName=New Window\nName[de]=Neues Fenster\n\
+                    Exec=firefox --new-window %u\n\
+                    [Desktop Action new-private-window]\nName=New Private Window\n\
+                    Exec=firefox --private-window %u\nIcon=private\n\
+                    [Desktop Action unlisted]\nName=Hidden\nExec=x\n";
+        let app = parse_text(text, "firefox.desktop".into()).unwrap();
+        assert_eq!(
+            app.exec, "firefox %u",
+            "an action's keys never reach the entry's"
+        );
+        let names: Vec<&str> = app.actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["New Private Window", "New Window"]);
+        assert_eq!(app.actions[0].icon, "private");
+        assert_eq!(
+            action_line(&app, &app.actions[0]),
+            "firefox --private-window"
+        );
+    }
 
     #[test]
     fn keyword_lists_need_the_text_as_typed() {

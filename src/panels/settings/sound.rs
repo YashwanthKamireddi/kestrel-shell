@@ -4,82 +4,67 @@ use super::*;
 use crate::app::Change;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
-/// A level: a slider of a fixed width, its percentage, and a mute button.
-pub(super) fn level<'a>(
+// --- On kestrel's own core ------------------------------------------------------------------
+
+/// A level on the core (`level`): mute button, a 220 px slider, its percentage.
+fn level_core(
     s: Scheme,
     value: f32,
     muted: bool,
-    on_change: impl Fn(f32) -> Message + 'a,
+    on_change: impl Fn(f32) -> Message + 'static,
     on_mute: Message,
     mute_icon: (Icon, Icon),
-) -> Element<'a, Message> {
+) -> crate::ui::core::View {
+    use super::kit::{app, send};
+    use crate::ui::core::{icon, kind};
+    use kestrel_ui::{el, row};
     let v = if muted { 0.0 } else { value.clamp(0.0, 1.0) };
-    let bar = crate::ui::slider::slider(
-        iced::widget::Space::new().width(Length::Fill),
-        v,
-        22.0,
-        (s.ink.scale_alpha(tok::FILL * s.opacity), s.accent),
-        on_change,
-    );
-    row![
-        control(icon(
-            if muted { mute_icon.1 } else { mute_icon.0 },
-            tok::ICON,
-            if muted { s.bad } else { s.ink_dim }
+    row()
+        .gap(tok::M)
+        .center_cross()
+        .child(
+            kind(
+                el().padding(tok::S, tok::S).radius(tok::FULL).child(icon(
+                    if muted { mute_icon.1 } else { mute_icon.0 },
+                    tok::ICON,
+                    if muted { s.bad } else { s.ink_dim },
+                )),
+                s,
+                crate::ui::control::Kind::Ghost,
+            )
+            .on_press(send(on_mute)),
+        )
+        .child(crate::ui::core::slider(
+            v,
+            220.0,
+            22.0,
+            (s.ink.scale_alpha(tok::FILL * s.opacity), s.accent),
+            move |o, t| o.messages.push(app(on_change(t))),
         ))
-        .padding(tok::S)
-        .radius(tok::FULL)
-        .kind(s, crate::ui::control::Kind::Ghost)
-        .on_press(on_mute),
-        container(bar).width(220),
-        container(label(
+        .child(el().w(44.0).end().child(crate::ui::core::figures(
             format!("{:.0}%", value * 100.0),
             text::SMALL,
-            s.ink_dim
+            s.ink,
+            crate::theme::MEDIUM,
+        )))
+}
+
+/// A thin live level under the slider (`level_meter`).
+fn meter_core(s: Scheme, value: f32) -> crate::ui::core::View {
+    kestrel_ui::el()
+        .w(220.0 + tok::M + 44.0)
+        .pad(0.0, 0.0, tok::M + 44.0, 0.0)
+        .child(super::kit::share_bar(
+            value,
+            4.0,
+            s.accent,
+            s.ink.scale_alpha(tok::FILL * s.opacity),
         ))
-        .width(44)
-        .align_right(44),
-    ]
-    .spacing(tok::M)
-    .align_y(Alignment::Center)
-    .into()
 }
 
-/// A thin live level, the slider's width.
-pub(super) fn level_meter<'a>(s: Scheme, value: f32) -> Element<'a, Message> {
-    let v = value.clamp(0.0, 1.0);
-    container(row![
-        container(iced::widget::Space::new())
-            .width(Length::FillPortion(((v * 1000.0) as u16).max(1)))
-            .height(4)
-            .style(move |_| container::Style {
-                background: Some(s.accent.into()),
-                border: iced::Border::default().rounded(tok::FULL),
-                ..container::Style::default()
-            }),
-        container(iced::widget::Space::new())
-            .width(Length::FillPortion((((1.0 - v) * 1000.0) as u16).max(1)))
-            .height(4)
-            .style(move |_| container::Style {
-                background: Some(s.ink.scale_alpha(tok::FILL * s.opacity).into()),
-                border: iced::Border::default().rounded(tok::FULL),
-                ..container::Style::default()
-            }),
-    ])
-    // Exactly under the slider: its width, then the percentage's room (8 + 44) to its right.
-    .width(220.0 + 8.0 + 44.0)
-    .padding(iced::Padding {
-        right: tok::M + 44.0,
-        ..iced::Padding::ZERO
-    })
-    .into()
-}
-
-/// A chooser (`dropdown`) whose list is the Sound page's `key`.
-pub(super) fn chooser<'a>(s: Scheme, now: String, key: &str, open: bool) -> Element<'a, Message> {
-    dropdown_text(
+fn chooser_core(s: Scheme, now: String, key: &str, open: bool) -> crate::ui::core::View {
+    super::kit::dropdown_text(
         s,
         now,
         open,
@@ -87,31 +72,29 @@ pub(super) fn chooser<'a>(s: Scheme, now: String, key: &str, open: bool) -> Elem
     )
 }
 
-/// One choice in an open chooser; choosing closes the list.
-pub(super) fn choice_row<'a>(
-    s: Scheme,
-    name: String,
-    on: bool,
-    m: Message,
-) -> Option<Element<'a, Message>> {
-    Some(choice_text(
-        s,
-        name,
-        on,
-        Message::Batch(vec![m, Message::SoundPick(None)]),
-    ))
+fn choice_core(s: Scheme, name: String, on: bool, m: Message) -> Option<crate::ui::core::View> {
+    Some(
+        super::kit::choice_text(
+            s,
+            name.clone(),
+            on,
+            Message::Batch(vec![m, Message::SoundPick(None)]),
+        )
+        .key(format!("choice-{name}")),
+    )
 }
 
-/// Settings > Sound, laid out like the other pages (and like Windows' Sound settings): Output,
-/// Input, each app's volume, and apps recording; every row a name and its control.
-pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
-    let s = cx.scheme;
+/// The page on kestrel's own core.
+#[allow(clippy::too_many_lines)]
+pub(super) fn sound_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{app, button_ink, group, row_of, segments, switch};
     use crate::panels::control::{device_name, mic_name, mode_name, short_names};
+    use crate::ui::core::{icon, label};
+    use kestrel_ui::{col, el, row};
+    let s = cx.scheme;
     let au = &cx.audio;
     let pick = st.sound_pick.as_deref();
-    let mut out: Vec<Element<'_, Message>> = Vec::new();
-
-    // Output.
+    let mut out = Vec::new();
     let sinks: Vec<&crate::services::audio::Device> = au
         .sinks
         .iter()
@@ -133,11 +116,11 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
             s,
             "Output device",
             None,
-            chooser(s, now, "out", open),
+            chooser_core(s, now, "out", open),
         ));
         if open {
             for (x, n) in sinks.iter().zip(&sink_names) {
-                rows.push(choice_row(
+                rows.push(choice_core(
                     s,
                     n.clone(),
                     x.name == d.name,
@@ -149,7 +132,7 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
             s,
             "Volume",
             None,
-            level(
+            level_core(
                 s,
                 d.volume,
                 d.muted,
@@ -162,9 +145,8 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
             s,
             "Level",
             None,
-            level_meter(s, if d.muted { 0.0 } else { cx.meters.output }),
+            meter_core(s, if d.muted { 0.0 } else { cx.meters.output }),
         ));
-        // Bluetooth: the codec and mode (music quality or calls with the microphone).
         if let Some(card) = Some(d)
             .filter(|d| d.bluetooth)
             .and_then(|d| d.card)
@@ -177,10 +159,15 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                 .find(|(n, _)| *n == card.active)
                 .map_or_else(String::new, |(_, desc)| mode_name(desc));
             let open = pick == Some("mode");
-            rows.push(row_of(s, "Quality", None, chooser(s, now, "mode", open)));
+            rows.push(row_of(
+                s,
+                "Quality",
+                None,
+                chooser_core(s, now, "mode", open),
+            ));
             if open {
                 for (name, desc) in &card.profiles {
-                    rows.push(choice_row(
+                    rows.push(choice_core(
                         s,
                         mode_name(desc),
                         *name == card.active,
@@ -189,7 +176,6 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                 }
             }
         }
-        // The volume keys: how much a press changes, and whether they may go past 100 %.
         let cfg = cx.config.sound;
         let steps: Vec<(&str, bool, Message)> = [("2%", 2u32), ("5%", 5), ("10%", 10)]
             .into_iter()
@@ -200,74 +186,75 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
             s,
             "Allow above 100%",
             None,
-            ui::switch(
+            switch(
                 s,
                 cfg.max > 100,
+                "boost",
                 Message::SoundMax(if cfg.max > 100 { 100 } else { 150 }),
             ),
         ));
         if d.channels == 2 {
             let v = ((d.balance + 1.0) / 2.0).clamp(0.0, 1.0);
-            let bar = crate::ui::slider::slider(
-                row![
-                    container(label("L", text::CAPTION, s.ink_dim)).padding([tok::NONE, tok::M]),
-                    iced::widget::Space::new().width(Length::Fill),
-                    container(label("R", text::CAPTION, s.ink_dim)).padding([tok::NONE, tok::M]),
-                ]
-                .align_y(Alignment::Center),
+            let bar = crate::ui::core::slider(
                 v,
+                220.0,
                 22.0,
                 (
                     s.ink.scale_alpha(tok::FILL * s.opacity),
                     s.accent.scale_alpha(0.35 * s.opacity),
                 ),
-                |v| chg(Change::Balance(((v * 2.0 - 1.0) * 20.0).round() / 20.0)),
+                |o, t| {
+                    o.messages.push(app(chg(Change::Balance(
+                        ((t * 2.0 - 1.0) * 20.0).round() / 20.0,
+                    ))));
+                },
+            )
+            .child(
+                row()
+                    .layer()
+                    .padding(tok::M, tok::NONE)
+                    .center_cross()
+                    .child(label("L", text::CAPTION, s.ink_dim))
+                    .child(el().grow())
+                    .child(label("R", text::CAPTION, s.ink_dim)),
             );
             let even = d.balance.abs() < 0.03;
             rows.push(row_of(
                 s,
                 "Balance",
                 None,
-                row![
-                    container(bar).width(220),
-                    container(label(
+                row()
+                    .gap(tok::M)
+                    .center_cross()
+                    .child(bar)
+                    .child(el().w(44.0).end().child(label(
                         if even {
                             "Even".to_string()
                         } else {
                             format!("{:+.0}", d.balance * 100.0)
                         },
                         text::SMALL,
-                        s.ink_dim
-                    ))
-                    .width(44)
-                    .align_right(44)
-                ]
-                .spacing(tok::M)
-                .align_y(Alignment::Center)
-                .into(),
+                        s.ink_dim,
+                    ))),
             ));
         }
     }
-    // Both speakers, one after the other.
     let busy = st.speaker_test;
-    let mut test = control(label(
-        if busy { "Playing…" } else { "Play" },
-        text::SMALL,
-        s.ink,
-    ))
-    .pill(s, crate::ui::control::Pill::Plain);
-    if !busy {
-        test = test.on_press(Message::SpeakerTest);
-    }
     rows.push(row_of(
         s,
         "Test speakers, left then right",
         None,
-        test.into(),
+        if busy {
+            crate::ui::core::pill(
+                s,
+                label("Playing…", text::SMALL, s.ink),
+                crate::ui::control::Kind::Tonal,
+            )
+        } else {
+            button_ink(s, "Play", s.ink, Message::SpeakerTest)
+        },
     ));
     out.extend(group(s, Some("Output"), rows));
-
-    // Input.
     let mut rows = Vec::new();
     if let Some(d) = au.source() {
         let sources: Vec<&crate::services::audio::Device> = au
@@ -289,10 +276,15 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                 |(_, n)| n.clone(),
             );
         let open = pick == Some("in");
-        rows.push(row_of(s, "Input device", None, chooser(s, now, "in", open)));
+        rows.push(row_of(
+            s,
+            "Input device",
+            None,
+            chooser_core(s, now, "in", open),
+        ));
         if open {
             for (x, n) in sources.iter().zip(&names) {
-                rows.push(choice_row(
+                rows.push(choice_core(
                     s,
                     n.clone(),
                     x.name == d.name,
@@ -304,7 +296,7 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
             s,
             "Volume",
             None,
-            level(
+            level_core(
                 s,
                 d.volume,
                 d.muted,
@@ -317,35 +309,44 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
             s,
             "Level",
             None,
-            level_meter(s, if d.muted { 0.0 } else { cx.meters.input }),
+            meter_core(s, if d.muted { 0.0 } else { cx.meters.input }),
         ));
-        // Hear yourself: three seconds recorded, then played back.
         let step = st.mic_test;
-        let mut test = control(label(
-            match step {
-                1 => "Recording… speak now",
-                2 => "Playing back…",
-                _ => "Record 3 s",
+        let words = match step {
+            1 => "Recording… speak now",
+            2 => "Playing back…",
+            _ => "Record 3 s",
+        };
+        rows.push(row_of(
+            s,
+            "Test your microphone",
+            None,
+            if step == 0 {
+                button_ink(s, words, s.ink, Message::MicTest)
+            } else {
+                crate::ui::core::pill(
+                    s,
+                    label(words, text::SMALL, if step == 1 { s.bad } else { s.ink }),
+                    crate::ui::control::Kind::Tonal,
+                )
             },
-            text::SMALL,
-            if step == 1 { s.bad } else { s.ink },
-        ))
-        .pill(s, crate::ui::control::Pill::Plain);
-        if step == 0 {
-            test = test.on_press(Message::MicTest);
-        }
-        rows.push(row_of(s, "Test your microphone", None, test.into()));
+        ));
     }
     out.extend(group(s, Some("Input"), rows));
-
-    // Each app: its icon and name; its volume, mute and output.
-    let app_rows = |list: &'_ [crate::services::audio::App], recording: bool| {
+    let app_rows = |list: &[crate::services::audio::App], recording: bool| {
         let mut rows = Vec::new();
         for a in list {
-            let ic: Element<'_, Message> = match a.icon_path() {
-                Some(p) => ui::image_file_faded(&p, 20.0, s.opacity),
-                None => icon(Icon::AppWindow, tok::ICON_M, s.ink_dim).into(),
-            };
+            let ic = a
+                .icon_path()
+                .and_then(|p| crate::ui::sharp_file(&p, super::AUDIO_APP_ICON))
+                .map_or_else(
+                    || icon(Icon::AppWindow, tok::ICON_M, s.ink_dim),
+                    |p| {
+                        kestrel_ui::image(p)
+                            .size(super::AUDIO_APP_ICON, super::AUDIO_APP_ICON)
+                            .opacity(s.opacity)
+                    },
+                );
             let key = format!("{}{}", if recording { "rec:" } else { "app:" }, a.name);
             let open = pick == Some(key.as_str());
             let devices: Vec<&crate::services::audio::Device> = if recording {
@@ -377,7 +378,7 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
             let ids = a.streams.clone();
             let ids2 = a.streams.clone();
             let lvl = if recording {
-                level(
+                level_core(
                     s,
                     a.volume,
                     a.muted,
@@ -386,7 +387,7 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                     (Icon::Mic, Icon::MicOff),
                 )
             } else {
-                level(
+                level_core(
                     s,
                     a.volume,
                     a.muted,
@@ -396,27 +397,26 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                 )
             };
             rows.push(Some(
-                container(
-                    column![
-                        row![
-                            ic,
-                            label(a.name.clone(), text::BODY, s.ink).width(Length::Fill),
-                            chooser(s, now, &key, open),
-                        ]
-                        .spacing(tok::L)
-                        .align_y(Alignment::Center),
-                        row![iced::widget::Space::new().width(Length::Fill), lvl]
-                            .align_y(Alignment::Center),
-                    ]
-                    .spacing(tok::S),
-                )
-                .padding([tok::L, tok::XL])
-                .into(),
+                col()
+                    .key(key.clone())
+                    .w_full()
+                    .padding(tok::XL, tok::L)
+                    .gap(tok::S)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(tok::L)
+                            .center_cross()
+                            .child(ic)
+                            .child(el().grow().child(label(a.name.clone(), text::BODY, s.ink)))
+                            .child(chooser_core(s, now, &key, open)),
+                    )
+                    .child(row().w_full().end().center_cross().child(lvl)),
             ));
             if open {
                 for (d, n) in devices.iter().zip(&names) {
                     let ids = a.streams.clone();
-                    rows.push(choice_row(
+                    rows.push(choice_core(
                         s,
                         n.clone(),
                         d.name == current,
@@ -437,8 +437,6 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
         Some("Using the microphone"),
         app_rows(&au.recorders, true),
     ));
-    // Sounds the system makes: notifications (switched in Notifications), the volume keys'
-    // click, the screenshot shutter; one volume for all of them.
     let cfg = cx.config.sound;
     let loud: Vec<(&str, bool, Message)> = [("Quiet", 40i64), ("Normal", 70), ("Loud", 100)]
         .into_iter()
@@ -458,23 +456,20 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                 s,
                 "Alert volume",
                 None,
-                row![
-                    segments(s, &loud),
-                    control(label("Play", text::SMALL, s.ink))
-                        .pill(s, crate::ui::control::Pill::Plain)
-                        .on_press(Message::AlertPlay),
-                ]
-                .spacing(tok::M)
-                .align_y(Alignment::Center)
-                .into(),
+                row()
+                    .gap(tok::M)
+                    .center_cross()
+                    .child(segments(s, &loud))
+                    .child(button_ink(s, "Play", s.ink, Message::AlertPlay)),
             ),
             row_of(
                 s,
                 "Click on volume change",
                 None,
-                ui::switch(
+                switch(
                     s,
                     cfg.feedback,
+                    "feedback",
                     Message::SoundOpt("feedback", (!cfg.feedback).into()),
                 ),
             ),
@@ -482,9 +477,10 @@ pub(super) fn sound_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                 s,
                 "Screenshot sound",
                 None,
-                ui::switch(
+                switch(
                     s,
                     cfg.screenshot,
+                    "shutter",
                     Message::SoundOpt("screenshot", (!cfg.screenshot).into()),
                 ),
             ),

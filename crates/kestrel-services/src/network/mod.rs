@@ -120,6 +120,42 @@ pub struct State {
     pub wired: Option<Wired>,
     /// The Wi-Fi is sharing a connection (hotspot mode).
     pub hotspot: bool,
+    /// How far the connection in use reaches, as NetworkManager's own check found (it checks
+    /// after every connect and on its own interval; each answer is a property change, so
+    /// nothing here polls).
+    pub connectivity: Connectivity,
+    /// The connection in use (its active connection's object path, a new one each time it
+    /// connects; empty when there is none).
+    pub primary: String,
+    /// The address NetworkManager checks with (`ConnectivityCheckUri`: plain http, so a
+    /// network that wants its sign-in page first can redirect it there).
+    pub check_uri: Option<String>,
+}
+
+/// NetworkManager's connectivity states (NMConnectivityState).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Connectivity {
+    /// Not checked (the check is off, or has not run yet).
+    #[default]
+    Unknown,
+    None,
+    /// Held at a sign-in page (a hotel's, an airport's): NM_CONNECTIVITY_PORTAL.
+    Portal,
+    /// Connected, but the internet is out of reach.
+    Limited,
+    Full,
+}
+
+impl Connectivity {
+    fn from_nm(v: u32) -> Connectivity {
+        match v {
+            1 => Connectivity::None,
+            2 => Connectivity::Portal,
+            3 => Connectivity::Limited,
+            4 => Connectivity::Full,
+            _ => Connectivity::Unknown,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -163,7 +199,7 @@ async fn wifi_device(c: &Connection) -> zbus::Result<Option<OwnedObjectPath>> {
 }
 
 /// Saved Wi-Fi connections: (ssid, connection path, auto-join).
-async fn saved_all(c: &Connection) -> zbus::Result<Vec<(String, OwnedObjectPath, bool)>> {
+async fn saved_all(c: &Connection) -> zbus::Result<SavedAll> {
     let list: Vec<OwnedObjectPath> = dbus::proxy(
         c,
         NM,
@@ -211,6 +247,14 @@ async fn devices(
         .await?
         .call("GetDevices", &())
         .await?;
+    kinds(c, all).await
+}
+
+/// The first Wi-Fi and the first Ethernet device of `all`.
+async fn kinds(
+    c: &Connection,
+    all: Vec<OwnedObjectPath>,
+) -> zbus::Result<(Option<OwnedObjectPath>, Option<OwnedObjectPath>)> {
     let (mut wifi, mut wired) = (None, None);
     for d in all {
         match dbus::get::<u32>(c, NM, d.as_str(), DEV, "DeviceType").await? {
@@ -226,7 +270,59 @@ fn prop<T: TryFrom<OwnedValue>>(m: &HashMap<String, OwnedValue>, k: &str) -> Opt
     m.get(k).and_then(|v| T::try_from(v.clone()).ok())
 }
 
-async fn read(c: &Connection) -> zbus::Result<State> {
+/// The saved Wi-Fi connections: (ssid, connection path, auto-join).
+type SavedAll = Vec<(String, OwnedObjectPath, bool)>;
+
+/// The Wi-Fi and the Ethernet device.
+type Devices = (Option<OwnedObjectPath>, Option<OwnedObjectPath>);
+
+/// What a read keeps from the one before, read again only when it changes: which devices are
+/// the Wi-Fi and the Ethernet port (kept with NetworkManager's device list), and the saved
+/// connections (until NetworkManager's settings signal). Every read asked each device for its
+/// type and each saved connection for its settings: ~35 calls, and ~75 wakeups of the shell,
+/// each time the link's speed or signal changed (every few seconds at idle, 2026-11-25).
+#[derive(Default)]
+struct Kept {
+    devices: Option<(Vec<OwnedObjectPath>, Devices)>,
+    saved: Option<SavedAll>,
+    /// Access points not in use, as last read, by path: one is read again only when it says
+    /// it changed (`Stale`). Every signal read all of them again (a dozen calls at each
+    /// strength change in a scan, every few seconds); libnm keeps its objects the same way.
+    aps: HashMap<String, Ap>,
+}
+
+/// What a network row needs from an access point.
+#[derive(Clone)]
+struct Ap {
+    ssid: String,
+    secure: bool,
+    strength: u8,
+}
+
+/// Access points that said they changed since the last read, or all of them (`all`: the
+/// machine woke, NetworkManager restarted).
+#[derive(Default)]
+struct Stale {
+    paths: std::collections::HashSet<String>,
+    all: bool,
+}
+
+const AP_PATH: &str = "/org/freedesktop/NetworkManager/AccessPoint/";
+
+async fn read(
+    c: &Connection,
+    kept: &mut Kept,
+    stale: &std::sync::Mutex<Stale>,
+) -> zbus::Result<State> {
+    // Access points that changed are read again; the rest as kept.
+    if let Ok(mut st) = stale.lock() {
+        if std::mem::take(&mut st.all) {
+            kept.aps.clear();
+        }
+        for p in st.paths.drain() {
+            kept.aps.remove(&p);
+        }
+    }
     let nm = dbus::get_all(c, NM, NM_PATH, NM).await?;
     let wifi_enabled: bool = prop(&nm, "WirelessEnabled").unwrap_or(false);
     let kind: String = prop(&nm, "PrimaryConnectionType").unwrap_or_default();
@@ -241,9 +337,25 @@ async fn read(c: &Connection) -> zbus::Result<State> {
         },
         // NM_STATE_CONNECTING
         connecting: nm_state == 40,
+        connectivity: Connectivity::from_nm(prop(&nm, "Connectivity").unwrap_or(0)),
+        primary: prop::<OwnedObjectPath>(&nm, "PrimaryConnection")
+            .map(|p| p.to_string())
+            .filter(|p| p != "/")
+            .unwrap_or_default(),
+        check_uri: prop::<String>(&nm, "ConnectivityCheckUri").filter(|u| !u.is_empty()),
         ..State::default()
     };
-    let (wifi, wired) = devices(c).await?;
+    // NetworkManager's device list (its `Devices`, what GetDevices answers): the kinds are
+    // asked again only when it changes.
+    let list: Vec<OwnedObjectPath> = prop(&nm, "Devices").unwrap_or_default();
+    let (wifi, wired) = match kept.devices.as_ref() {
+        Some((was, found)) if *was == list => found.clone(),
+        _ => {
+            let found = kinds(c, list.clone()).await?;
+            kept.devices = Some((list, found.clone()));
+            found
+        }
+    };
     if let Some(dev) = wired {
         s.wired = Some(read_wired(c, &dev).await);
     }
@@ -256,25 +368,57 @@ async fn read(c: &Connection) -> zbus::Result<State> {
     s.hotspot = prop::<u32>(&w, "Mode") == Some(3);
     let active: OwnedObjectPath = prop(&w, "ActiveAccessPoint").unwrap_or_default();
     let aps: Vec<OwnedObjectPath> = prop(&w, "AccessPoints").unwrap_or_default();
-    let saved = saved_all(c).await.unwrap_or_default();
+    let saved = match kept.saved.as_ref() {
+        Some(saved) => saved.clone(),
+        None => match saved_all(c).await {
+            Ok(saved) => kept.saved.insert(saved).clone(),
+            // Not kept: asked again by the next read.
+            Err(_) => Vec::new(),
+        },
+    };
     let mut best: HashMap<String, Network> = HashMap::new();
+    // What the access point in use says (its band and security, for the details).
+    let mut in_use = None;
+    kept.aps
+        .retain(|p, _| aps.iter().any(|a| a.as_str() == p.as_str()));
     for ap in aps {
-        // One call per access point for everything it says.
-        let Ok(a) = dbus::get_all(c, NM, ap.as_str(), AP).await else {
-            continue;
+        let row = match kept.aps.get(ap.as_str()) {
+            // The one in use is always read (its strength is the bar's icon).
+            Some(row) if ap != active => row.clone(),
+            _ => {
+                // One call per access point for everything it says.
+                let Ok(a) = dbus::get_all(c, NM, ap.as_str(), AP).await else {
+                    continue;
+                };
+                let wpa: u32 = prop(&a, "WpaFlags").unwrap_or(0);
+                let rsn: u32 = prop(&a, "RsnFlags").unwrap_or(0);
+                let row = Ap {
+                    ssid: String::from_utf8_lossy(&prop::<Vec<u8>>(&a, "Ssid").unwrap_or_default())
+                        .into_owned(),
+                    secure: wpa != 0 || rsn != 0,
+                    strength: prop(&a, "Strength").unwrap_or(0),
+                };
+                if ap == active {
+                    in_use = Some(a);
+                } else {
+                    kept.aps.insert(ap.to_string(), row.clone());
+                }
+                row
+            }
         };
-        let ssid =
-            String::from_utf8_lossy(&prop::<Vec<u8>>(&a, "Ssid").unwrap_or_default()).into_owned();
+        let Ap {
+            ssid,
+            secure,
+            strength,
+        } = row;
         if ssid.is_empty() {
             continue;
         }
-        let wpa: u32 = prop(&a, "WpaFlags").unwrap_or(0);
-        let rsn: u32 = prop(&a, "RsnFlags").unwrap_or(0);
         let n = Network {
             known: saved.iter().any(|(k, _, _)| *k == ssid),
             ssid: ssid.clone(),
-            strength: prop(&a, "Strength").unwrap_or(0),
-            secure: wpa != 0 || rsn != 0,
+            strength,
+            secure,
             active: ap == active,
             ap: ap.to_string(),
         };
@@ -322,7 +466,14 @@ async fn read(c: &Connection) -> zbus::Result<State> {
     all.dedup_by(|a, b| a.ssid == b.ssid);
     s.saved = all;
     if active.as_str() != "/" && !s.hotspot {
-        s.details = details(c, &dev, &active).await.ok();
+        let ap = match in_use {
+            Some(a) => Ok(a),
+            None => dbus::get_all(c, NM, active.as_str(), AP).await,
+        };
+        s.details = match ap {
+            Ok(ap) => details(c, &dev, &w, &ap).await.ok(),
+            Err(_) => None,
+        };
     }
     Ok(s)
 }
@@ -331,9 +482,10 @@ async fn read_wired(c: &Connection, dev: &OwnedObjectPath) -> Wired {
     let w = dbus::get_all(c, NM, dev.as_str(), WIRED)
         .await
         .unwrap_or_default();
-    let state: u32 = dbus::get(c, NM, dev.as_str(), DEV, "State")
+    let device = dbus::get_all(c, NM, dev.as_str(), DEV)
         .await
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let state: u32 = prop(&device, "State").unwrap_or(0);
     let plugged = prop(&w, "Carrier").unwrap_or(false);
     // NM_DEVICE_STATE_ACTIVATED
     let connected = state == 100;
@@ -349,37 +501,29 @@ async fn read_wired(c: &Connection, dev: &OwnedObjectPath) -> Wired {
             .or_else(|| prop(&w, "PermHwAddress"))
             .unwrap_or_default(),
         details: if connected {
-            ip_details(c, dev).await.ok()
+            ip_details(c, &device).await.ok()
         } else {
             None
         },
     }
 }
 
-/// The active connection's details, from the device, its IP configs and the access point.
+/// The active connection's details: from the Wi-Fi device (`wifi`: its Wireless properties),
+/// its IP configs, and the access point in use (`ap`: its properties).
 async fn details(
     c: &Connection,
     dev: &OwnedObjectPath,
-    ap: &OwnedObjectPath,
+    wifi: &HashMap<String, OwnedValue>,
+    ap: &HashMap<String, OwnedValue>,
 ) -> zbus::Result<Details> {
-    let mut d = ip_details(c, dev).await?;
-    d.frequency = dbus::get(c, NM, ap.as_str(), AP, "Frequency")
-        .await
-        .unwrap_or(0);
+    let device = dbus::get_all(c, NM, dev.as_str(), DEV).await?;
+    let mut d = ip_details(c, &device).await?;
+    d.frequency = prop(ap, "Frequency").unwrap_or(0);
     // Kbit/s.
-    d.speed = dbus::get::<u32>(c, NM, dev.as_str(), WIFI, "Bitrate")
-        .await
-        .unwrap_or(0)
-        / 1000;
-    d.mac = dbus::get(c, NM, dev.as_str(), WIFI, "HwAddress")
-        .await
-        .unwrap_or_default();
-    let rsn: u32 = dbus::get(c, NM, ap.as_str(), AP, "RsnFlags")
-        .await
-        .unwrap_or(0);
-    let wpa: u32 = dbus::get(c, NM, ap.as_str(), AP, "WpaFlags")
-        .await
-        .unwrap_or(0);
+    d.speed = prop::<u32>(wifi, "Bitrate").unwrap_or(0) / 1000;
+    d.mac = prop(wifi, "HwAddress").unwrap_or_default();
+    let rsn: u32 = prop(ap, "RsnFlags").unwrap_or(0);
+    let wpa: u32 = prop(ap, "WpaFlags").unwrap_or(0);
     // NM_802_11_AP_SEC_KEY_MGMT_SAE (WPA3 personal) is 0x400, _PSK 0x100, _802_1X 0x200.
     d.security = if rsn & 0x400 != 0 {
         "WPA3".into()
@@ -395,10 +539,12 @@ async fn details(
     Ok(d)
 }
 
-/// A device's addresses, router and DNS, and the saved connection it runs.
-async fn ip_details(c: &Connection, dev: &OwnedObjectPath) -> zbus::Result<Details> {
+/// A device's addresses, router and DNS, and the saved connection it runs, from its Device
+/// properties (`device`): one call per IP config, not one per property.
+async fn ip_details(c: &Connection, device: &HashMap<String, OwnedValue>) -> zbus::Result<Details> {
     let mut d = Details::default();
-    let ac: OwnedObjectPath = dbus::get(c, NM, dev.as_str(), DEV, "ActiveConnection").await?;
+    let ac: OwnedObjectPath = prop(device, "ActiveConnection")
+        .ok_or_else(|| zbus::Error::Failure("the device has no ActiveConnection".into()))?;
     if ac.as_str() != "/" {
         d.connection = dbus::get::<OwnedObjectPath>(c, NM, ac.as_str(), ACTIVE, "Connection")
             .await
@@ -413,31 +559,32 @@ async fn ip_details(c: &Connection, dev: &OwnedObjectPath) -> zbus::Result<Detai
             Some(format!("{addr}/{prefix}"))
         })
     };
-    let ip4: OwnedObjectPath = dbus::get(c, NM, dev.as_str(), DEV, "Ip4Config").await?;
+    let config = |name: &str| {
+        prop::<OwnedObjectPath>(device, name)
+            .ok_or_else(|| zbus::Error::Failure(format!("the device has no {name}")))
+    };
+    let ip4 = config("Ip4Config")?;
     if ip4.as_str() != "/" {
         const IP4: &str = "org.freedesktop.NetworkManager.IP4Config";
-        let data: AddressData = dbus::get(c, NM, ip4.as_str(), IP4, "AddressData")
+        let p = dbus::get_all(c, NM, ip4.as_str(), IP4)
             .await
             .unwrap_or_default();
+        let data: AddressData = prop(&p, "AddressData").unwrap_or_default();
         d.ipv4 = address(&data);
-        d.gateway = dbus::get::<String>(c, NM, ip4.as_str(), IP4, "Gateway")
-            .await
-            .ok()
-            .filter(|g| !g.is_empty());
-        let dns: AddressData = dbus::get(c, NM, ip4.as_str(), IP4, "NameserverData")
-            .await
-            .unwrap_or_default();
+        d.gateway = prop::<String>(&p, "Gateway").filter(|g| !g.is_empty());
+        let dns: AddressData = prop(&p, "NameserverData").unwrap_or_default();
         d.dns = dns
             .iter()
             .filter_map(|a| String::try_from(a.get("address")?.clone()).ok())
             .collect();
     }
-    let ip6: OwnedObjectPath = dbus::get(c, NM, dev.as_str(), DEV, "Ip6Config").await?;
+    let ip6 = config("Ip6Config")?;
     if ip6.as_str() != "/" {
         const IP6: &str = "org.freedesktop.NetworkManager.IP6Config";
-        let data: AddressData = dbus::get(c, NM, ip6.as_str(), IP6, "AddressData")
+        let p = dbus::get_all(c, NM, ip6.as_str(), IP6)
             .await
             .unwrap_or_default();
+        let data: AddressData = prop(&p, "AddressData").unwrap_or_default();
         // The global address, not the link-local one.
         d.ipv6 = data
             .iter()
@@ -451,31 +598,97 @@ async fn ip_details(c: &Connection, dev: &OwnedObjectPath) -> zbus::Result<Detai
     Ok(d)
 }
 
-/// The service's state stream: a snapshot on start and after every change.
+/// NetworkManager's settings: saved connections are added, changed and removed under it.
+const SETTINGS: &str = "/org/freedesktop/NetworkManager/Settings";
+
+/// One item for each signal after which what a read keeps (`Kept`) is read again:
+/// NetworkManager's settings changed, or NetworkManager started again (its objects are new).
+async fn settings_changes(c: &Connection) -> zbus::Result<impl Stream<Item = ()> + Unpin> {
+    use zbus::{MatchRule, MessageStream};
+    let settings = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(NM)?
+        .path_namespace(SETTINGS)?
+        .build();
+    let owner = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.DBus")?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .arg(0, NM)?
+        .build();
+    let settings = MessageStream::for_match_rule(settings, c, Some(16)).await?;
+    let owner = MessageStream::for_match_rule(owner, c, Some(4)).await?;
+    Ok(futures::stream::select(settings, owner).map(|_| ()))
+}
+
+/// The service's state stream: a snapshot on start and after every change (`dbus::follow`:
+/// "not available" when NetworkManager is not on the bus, the last state kept through a
+/// passing failure). Before, any failed read kept the last state for good: with
+/// NetworkManager stopped, the bar went on showing the Wi-Fi it had been connected to.
 pub fn stream() -> impl Stream<Item = State> {
     crate::stream::channel(4, async |mut out| {
-        let Ok(c) = Connection::system().await else {
+        use futures::FutureExt;
+        let Ok(c) = dbus::connect(dbus::Bus::System).await else {
             log::warn!("network: no system bus");
             return;
         };
-        let Ok(mut changes) = dbus::changes(&c, NM).await else {
+        // Listening before the change signals: a settings signal is always in by the time the
+        // (debounced) change it belongs to asks for a read.
+        let Ok(stale) = settings_changes(&c).await else {
             log::warn!("network: NetworkManager not available");
             return;
         };
-        let mut last = None;
-        loop {
-            match read(&c).await {
-                Ok(s) if last.as_ref() != Some(&s) => {
-                    last = Some(s.clone());
-                    let _ = out.send(s).await;
-                }
-                Ok(_) => {}
-                Err(e) => log::warn!("network: {e}"),
-            }
-            if changes.next().await.is_none() {
+        let changed = std::sync::Arc::new(std::sync::Mutex::new(Stale::default()));
+        let mark = changed.clone();
+        let Ok(mut changes) = dbus::changes_seen(&c, NM, move |seen| {
+            let Ok(mut st) = mark.lock() else {
                 return;
+            };
+            match seen {
+                dbus::Seen::Signal(m) => {
+                    if let Some(p) = m.header().path().filter(|p| p.starts_with(AP_PATH)) {
+                        st.paths.insert(p.to_string());
+                    }
+                }
+                dbus::Seen::Anew => st.all = true,
             }
-        }
+        })
+        .await
+        else {
+            log::warn!("network: NetworkManager not available");
+            return;
+        };
+        let changed = &changed;
+        // What a read keeps (`Kept`) and the settings signals that make it stale, shared by
+        // the reads `dbus::follow` makes.
+        let kept = tokio::sync::Mutex::new((Kept::default(), stale));
+        let c = &c;
+        let kept = &kept;
+        dbus::follow(
+            "network",
+            &mut changes,
+            || async move {
+                let mut held = kept.lock().await;
+                let (kept, stale) = &mut *held;
+                // Settings changed since the last read: everything kept is read again.
+                let mut settings = false;
+                while let Some(Some(())) = stale.next().now_or_never() {
+                    settings = true;
+                }
+                if settings {
+                    *kept = Kept::default();
+                }
+                let r = read(c, kept, changed).await;
+                if r.is_err() {
+                    // Nothing kept from a read that failed half way.
+                    *kept = Kept::default();
+                }
+                r
+            },
+            &mut out,
+        )
+        .await;
     })
 }
 

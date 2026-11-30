@@ -4,51 +4,62 @@ use super::*;
 use crate::app::Change;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
-/// A name that becomes a field when clicked (Enter keeps it, the field leaving drops it).
-pub(super) fn renamable<'a>(
+/// A name that becomes a field when clicked, on the core (`renamable`).
+pub(super) fn renamable_core(
     s: Scheme,
-    st: &'a State,
+    st: &State,
     target: Option<String>,
     now: String,
-) -> Element<'a, Message> {
+) -> crate::ui::core::View {
+    use super::kit::{field_focus, send};
+    use crate::ui::core::{kind, label};
     match &st.bt_rename {
-        Some((t, text)) if *t == target => field(
+        Some((t, text)) if *t == target => field_focus(
             s,
-            "bt-rename",
             "Name",
             text,
             Message::BtRenameText,
             Some(Message::BtRenameDone),
             false,
         ),
-        _ => control(label(now.clone(), text::BODY, s.ink_dim))
-            .padding([tok::XS, tok::L])
-            .radius(tok::FULL)
-            .kind(s, crate::ui::control::Kind::Ghost)
-            .no_press_scale()
-            .on_press(Message::BtRename(target, now))
-            .into(),
+        _ => kind(
+            kestrel_ui::el()
+                .padding(tok::L, tok::XS)
+                .radius(tok::FULL)
+                .child(label(now.clone(), text::BODY, s.ink_dim)),
+            s,
+            crate::ui::control::Kind::Ghost,
+        )
+        .on_press(send(Message::BtRename(target, now))),
     }
 }
 
-pub(super) fn bluetooth_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// The page on kestrel's own core.
+pub(super) fn bluetooth_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{button_ink, copy_row, group, plain_row, row_of, send, switch, waiting};
+    use crate::ui::control::Kind;
+    use crate::ui::core::{icon, kind, label};
+    use kestrel_ui::{col, el, row};
     let s = cx.scheme;
     let b = &cx.bt;
-    let mut out: Vec<Element<'_, Message>> = Vec::new();
+    let mut out = Vec::new();
     if !b.available {
-        out.push(crate::ui::empty(s, Icon::Bluetooth));
+        out.push(
+            el().w_full()
+                .padding(tok::NONE, tok::XXL)
+                .center()
+                .child(icon(Icon::Bluetooth, tok::ICON_XL, s.ink_faint)),
+        );
         return out;
     }
     let mut top = vec![row_of(
         s,
         "Bluetooth",
         None,
-        ui::switch(s, b.powered, chg(Change::Bluetooth(!b.powered))),
+        switch(s, b.powered, "bt", chg(Change::Bluetooth(!b.powered))),
     )];
     if b.powered {
-        // While this page is open, other devices can find this computer by this name.
         top.push(row_of(
             s,
             "Name",
@@ -57,7 +68,7 @@ pub(super) fn bluetooth_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, 
             } else {
                 "Other devices see this name"
             }),
-            renamable(s, st, None, b.name.clone()),
+            renamable_core(s, st, None, b.name.clone()),
         ));
         if !b.address.is_empty() {
             top.push(copy_row(s, "Address", b.address.clone()));
@@ -67,8 +78,6 @@ pub(super) fn bluetooth_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, 
     if !b.powered {
         return out;
     }
-
-    // Your devices: connect or disconnect, its battery, rename, forget (asked once).
     let mut mine = Vec::new();
     for d in &b.devices {
         if !matches(&d.name) && !matches("bluetooth") {
@@ -89,64 +98,64 @@ pub(super) fn bluetooth_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, 
             (None, false, _) => "Not connected".to_string(),
         };
         let armed = st.forget.as_deref() == Some(d.path.as_str());
-        let name: Element<'_, Message> = match &st.bt_rename {
+        let name = match &st.bt_rename {
             Some((Some(p), _)) if *p == d.path => {
-                renamable(s, st, Some(d.path.clone()), d.name.clone())
+                renamable_core(s, st, Some(d.path.clone()), d.name.clone())
             }
-            // A click on the name renames it.
-            _ => column![
-                control(label(d.name.clone(), text::BODY, s.ink))
-                    .padding([tok::XXS, tok::S])
-                    .radius(tok::R_ROW())
-                    .kind(s, crate::ui::control::Kind::Ghost)
-                    .no_press_scale()
-                    .on_press(Message::BtRename(Some(d.path.clone()), d.name.clone())),
-                container(label(state, text::CAPTION, s.ink_dim)).padding([tok::NONE, tok::S]),
-            ]
-            .spacing(tok::NONE)
-            .into(),
+            _ => col()
+                .child(
+                    kind(
+                        el().padding(tok::S, tok::XXS)
+                            .radius(tok::R_ROW())
+                            .child(label(d.name.clone(), text::BODY, s.ink)),
+                        s,
+                        Kind::Ghost,
+                    )
+                    .on_press(send(Message::BtRename(
+                        Some(d.path.clone()),
+                        d.name.clone(),
+                    ))),
+                )
+                .child(el().padding(tok::S, tok::NONE).child(label(
+                    state,
+                    text::CAPTION,
+                    s.ink_dim,
+                ))),
         };
         mine.push(Some(
-            container(
-                row![
-                    icon(
+            plain_row(
+                row()
+                    .w_full()
+                    .gap(tok::L)
+                    .center_cross()
+                    .child(icon(
                         crate::panels::control::device_icon(&d.icon),
                         18.0,
-                        if d.connected { s.accent } else { s.ink_dim }
-                    ),
-                    container(name).width(Length::Fill),
-                    control(label(
+                        if d.connected { s.accent } else { s.ink_dim },
+                    ))
+                    .child(el().grow().child(name))
+                    .child(button_ink(
+                        s,
                         if d.connected { "Disconnect" } else { "Connect" },
-                        text::SMALL,
-                        s.ink
+                        s.ink,
+                        chg(Change::Device {
+                            path: d.path.clone(),
+                            connect: !d.connected,
+                        }),
                     ))
-                    .pill(s, crate::ui::control::Pill::Plain)
-                    .on_press(chg(Change::Device {
-                        path: d.path.clone(),
-                        connect: !d.connected,
-                    })),
-                    control(label(
+                    .child(button_ink(
+                        s,
                         if armed { "Forget?" } else { "Forget" },
-                        text::SMALL,
-                        if armed { s.bad } else { s.ink }
-                    ))
-                    .pill(s, crate::ui::control::Pill::Plain)
-                    .on_press(Message::Forget(d.path.clone())),
-                ]
-                .spacing(tok::L)
-                .align_y(Alignment::Center),
+                        if armed { s.bad } else { s.ink },
+                        Message::Forget(d.path.clone()),
+                    )),
+                56.0,
             )
-            .padding([tok::NONE, tok::XL])
-            .height(56)
-            .align_y(Alignment::Center)
-            .into(),
+            .key(d.path.clone()),
         ));
     }
     out.extend(group(s, Some("My devices"), mine));
-
-    // Devices nearby, found while this page is open: Pair pairs, trusts and connects.
     let mut near = Vec::new();
-    // Found devices join at the end (the order kept since the page opened).
     for d in crate::panels::control::in_order(&b.nearby, &st.nearby_order, |d| &d.path) {
         if !matches(&d.name) && !matches("bluetooth") {
             continue;
@@ -157,43 +166,44 @@ pub(super) fn bluetooth_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, 
             .as_ref()
             .filter(|(p, _)| *p == d.path)
             .map(|(_, w)| w.clone());
-        let mut words = column![label(d.name.clone(), text::BODY, s.ink)].spacing(tok::XXS);
+        let mut words = col()
+            .grow()
+            .gap(tok::XXS)
+            .child(label(d.name.clone(), text::BODY, s.ink));
         if pairing {
-            words = words.push(label("Pairing…", text::CAPTION, s.ink_dim));
+            words = words.child(label("Pairing…", text::CAPTION, s.ink_dim));
         } else if let Some(e) = err {
-            words = words.push(label(e, text::CAPTION, s.bad));
+            words = words.child(label(e, text::CAPTION, s.bad));
         }
-        let mut pair =
-            control(label("Pair", text::SMALL, s.ink)).pill(s, crate::ui::control::Pill::Plain);
-        if cx.pairing.is_none() {
-            pair = pair.on_press(chg(Change::Pair(d.path.clone())));
-        }
+        let pair = if cx.pairing.is_none() {
+            button_ink(s, "Pair", s.ink, chg(Change::Pair(d.path.clone())))
+        } else {
+            crate::ui::core::pill(s, label("Pair", text::SMALL, s.ink_faint), Kind::Tonal)
+        };
         near.push(Some(
-            container(
-                row![
-                    icon(
+            plain_row(
+                row()
+                    .w_full()
+                    .gap(tok::L)
+                    .center_cross()
+                    .child(icon(
                         crate::panels::control::device_icon(&d.icon),
                         18.0,
-                        s.ink_dim
-                    ),
-                    words.width(Length::Fill),
-                    pair,
-                ]
-                .spacing(tok::L)
-                .align_y(Alignment::Center),
+                        s.ink_dim,
+                    ))
+                    .child(words)
+                    .child(pair),
+                52.0,
             )
-            .padding([tok::NONE, tok::XL])
-            .height(52)
-            .align_y(Alignment::Center)
-            .into(),
+            .key(d.path.clone()),
         ));
     }
     if near.is_empty() {
-        near.push(Some(ui::waiting(s, Icon::Search, "Looking for devices…")));
+        near.push(Some(waiting(s, Icon::Search, "Looking for devices…")));
     }
     out.extend(group(s, Some("Devices nearby"), near));
     if let Some(e) = &st.error {
-        out.push(label(e.clone(), text::SMALL, s.bad).into());
+        out.push(label(e.clone(), text::SMALL, s.bad));
     }
     out
 }

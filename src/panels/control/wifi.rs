@@ -3,34 +3,89 @@
 use super::*;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
-pub(super) fn wifi_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
+// --- On kestrel's own core ---------------------------------------------------------------------
+
+fn to_app(m: Message) -> crate::app::Message {
+    crate::app::Message::Panel(crate::panels::Message::Control(m))
+}
+
+/// `section` on the core: a small heading over a part of a list.
+fn section_core(s: Scheme, t: &str) -> crate::ui::core::View {
+    kestrel_ui::el()
+        .w_full()
+        .pad(tok::L, tok::L, tok::L, tok::XS)
+        .child(crate::ui::core::label_w(
+            t.to_string(),
+            text::SMALL,
+            s.ink_dim,
+            theme::SEMIBOLD,
+        ))
+}
+
+/// `info_button` on the core.
+fn info_core(s: Scheme, m: Message) -> crate::ui::core::View {
+    use crate::ui::core as k;
+    k::kind(
+        kestrel_ui::el()
+            .padding(tok::S, tok::S)
+            .radius(tok::FULL)
+            .child(k::icon(Icon::Info, tok::ICON_M, s.ink_dim)),
+        s,
+        crate::ui::control::Kind::Ghost,
+    )
+    .on_press(k::send(to_app(m)))
+}
+
+/// `wifi_page` on the core.
+pub(super) fn wifi_core(st: &State, cx: &Cx<'_>) -> Vec<(String, crate::ui::core::View)> {
+    use crate::ui::core::{self as k, send};
+    use kestrel_ui::{col, el};
     let s = cx.scheme;
     let n = &cx.net;
-    let header = subpage_header(
+    let header = k::subpage_header(
         s,
         "Wi-Fi",
-        Message::Page(Page::Main),
-        switch(s, n.wifi_enabled, Message::Wifi(!n.wifi_enabled)),
+        to_app(Message::Page(Page::Main)),
+        k::switch(
+            s,
+            n.wifi_enabled,
+            "wifi",
+            send(to_app(Message::Wifi(!n.wifi_enabled))),
+        ),
     );
-    let mut list = column![].spacing(tok::XXS);
+    let mut list = col().w_full().gap(tok::XXS);
     if !n.wifi_enabled {
-        list = list.push(empty(s, Icon::WifiOff));
+        list = list.child(
+            el().w_full()
+                .padding(tok::NONE, tok::XXL)
+                .center()
+                .child(k::icon(Icon::WifiOff, tok::ICON_XL, s.ink_faint)),
+        );
     } else if n.networks.is_empty() {
-        list = list.push(ui::waiting(s, Icon::Search, "Looking for networks…"));
+        list = list.child(
+            col()
+                .w_full()
+                .padding(tok::NONE, tok::XXL)
+                .gap(tok::M)
+                .center_cross()
+                .child(k::icon(Icon::Search, tok::ICON_XL, s.ink_faint))
+                .child(k::label("Looking for networks…", text::SMALL, s.ink_dim)),
+        );
     }
-    let pw = &st.password;
-    // In the order they had when the page opened (`keep_order`).
-    let order = &st.wifi_order;
-    let mut shown: Vec<&network::Network> = n.networks.iter().collect();
-    shown.sort_by_key(|net| {
-        order
-            .iter()
-            .position(|s| *s == net.ssid)
-            .unwrap_or(usize::MAX)
-    });
-    for net in shown.into_iter().filter(|_| n.wifi_enabled).take(12) {
+    // Every network the page has shown, in its order (`State::wifi_seen`); one the last scan
+    // missed keeps its row, never shown as in use.
+    let seen: Vec<network::Network> = super::in_order(&st.wifi_seen, &st.wifi_order, |w| &w.ssid)
+        .into_iter()
+        .map(|w| {
+            let mut w = w.clone();
+            if !n.networks.iter().any(|f| f.ssid == w.ssid) {
+                w.active = false;
+            }
+            w
+        })
+        .collect();
+    for net in seen.iter().filter(|_| n.wifi_enabled).take(12) {
         let busy = cx.in_progress(&net.ssid);
         let sub = if let Some(want) = busy {
             Some(
@@ -50,155 +105,130 @@ pub(super) fn wifi_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> 
         } else {
             None
         };
-        let trailing: Element<'_, Message> = if net.active || net.known {
-            info_button(s, Message::NetworkInfo(net.ssid.clone()))
+        let trailing = if net.active || net.known {
+            info_core(s, Message::NetworkInfo(net.ssid.clone()))
         } else if net.secure {
-            icon(Icon::Lock, tok::ICON_S, s.ink_faint).into()
+            k::icon(Icon::Lock, tok::ICON_S, s.ink_faint)
         } else {
-            Space::new().into()
+            el()
         };
-        list = list.push(list_row(
-            s,
-            ui::breathe::icon_or(
-                strength_icon(net.strength),
-                tok::ICON,
-                if busy.is_some() || net.active {
-                    s.accent
-                } else {
-                    s.ink
-                },
-                busy.is_some(),
-            ),
-            net.ssid.clone(),
-            sub,
-            trailing,
-            net.active,
-            Some(Message::Join(net.clone())),
-        ));
-        if let Some((ssid, _, text_value)) = pw
+        list = list.child(
+            k::list_row(
+                s,
+                k::icon(
+                    strength_icon(net.strength),
+                    tok::ICON,
+                    if busy.is_some() || net.active {
+                        s.accent
+                    } else {
+                        s.ink
+                    },
+                ),
+                net.ssid.clone(),
+                sub,
+                trailing,
+                net.active,
+                Some(to_app(Message::Join(net.clone()))),
+            )
+            .key(format!("net-{}", net.ssid)),
+        );
+        // Its password, asked for under it (the keyboard goes there at once).
+        if let Some((ssid, _, value)) = &st.password
             && *ssid == net.ssid
         {
-            list = list.push(
-                container(
-                    container(
-                        text_input("Password", text_value)
-                            .id(PASSWORD_ID.clone())
-                            .secure(true)
-                            .on_input(Message::Password)
-                            .on_submit(Message::SubmitPassword)
-                            .padding([tok::M, tok::L])
-                            .size(text::BODY)
-                            .font(theme::FONT)
-                            .style(crate::ui::input_style(s)),
-                    )
-                    // The same quiet capsule as every other field (no accent outline on focus).
-                    .style(move |_| ui::field_style(s)),
-                )
-                .padding([tok::XS, tok::NONE]),
+            list = list.child(
+                el().key(format!("pw-{}", net.ssid))
+                    .w_full()
+                    .padding(tok::NONE, tok::XS)
+                    .child(k::input(
+                        s,
+                        "Password",
+                        value,
+                        true,
+                        |o, v| o.messages.push(to_app(Message::Password(v))),
+                        Some(to_app(Message::SubmitPassword)),
+                        true,
+                    )),
             );
         }
     }
     if n.wifi_enabled {
-        // Saved networks out of range, so they can be looked at and forgotten too.
         let away: Vec<&network::Saved> = n
             .saved
             .iter()
-            .filter(|k| !n.networks.iter().any(|w| w.ssid == k.ssid))
+            .filter(|kn| !st.wifi_seen.iter().any(|w| w.ssid == kn.ssid))
             .collect();
         if !away.is_empty() {
-            list = list.push(section(s, "Saved"));
-            for k in away {
-                list = list.push(list_row(
-                    s,
-                    icon(Icon::Wifi, tok::ICON, s.ink_faint).into(),
-                    k.ssid.clone(),
-                    None,
-                    info_button(s, Message::NetworkInfo(k.ssid.clone())),
-                    false,
-                    Some(Message::NetworkInfo(k.ssid.clone())),
-                ));
+            list = list.child(section_core(s, "Saved"));
+            for kn in away {
+                list = list.child(
+                    k::list_row(
+                        s,
+                        k::icon(Icon::Wifi, tok::ICON, s.ink_faint),
+                        kn.ssid.clone(),
+                        None,
+                        info_core(s, Message::NetworkInfo(kn.ssid.clone())),
+                        false,
+                        Some(to_app(Message::NetworkInfo(kn.ssid.clone()))),
+                    )
+                    .key(format!("saved-{}", kn.ssid)),
+                );
             }
         }
-        list = list.push(list_row(
+        list = list.child(k::list_row(
             s,
-            icon(Icon::Plus, tok::ICON, s.ink_dim).into(),
+            k::icon(Icon::Plus, tok::ICON, s.ink_dim),
             "Other network…",
             None,
-            Space::new().into(),
+            el(),
             false,
-            Some(Message::Page(Page::Hidden)),
+            Some(to_app(Message::Page(Page::Hidden))),
         ));
     }
-    column![header, list].spacing(tok::M).into()
+    vec![("header".into(), header), ("list".into(), list)]
 }
 
-/// A small heading over a part of a list.
-pub(super) fn section<'a>(s: Scheme, t: &'a str) -> Element<'a, Message> {
-    // Room above it, a little below: it belongs to the rows under it.
-    container(ui::section(s, t, tok::L))
-        .padding(iced::Padding {
-            top: tok::L,
-            bottom: tok::XS,
-            ..iced::Padding::ZERO
-        })
-        .into()
-}
-
-/// The round "i" at the end of a row: opens its details.
-pub(super) fn info_button<'a>(s: Scheme, m: Message) -> Element<'a, Message> {
-    crate::ui::control(icon(Icon::Info, tok::ICON_M, s.ink_dim))
-        .padding(tok::S)
-        .radius(tok::FULL)
-        .kind(s, crate::ui::control::Kind::Ghost)
-        .on_press(m)
-        .into()
-}
-
-/// One line of details: what it is, and its value (selectable by copying: a click copies it).
-pub(super) fn detail_row<'a>(s: Scheme, what: &'a str, value: String) -> Element<'a, Message> {
-    crate::ui::control(
-        row![
-            label(what, text::SMALL, s.ink_dim).width(Length::Fill),
-            label(value.clone(), text::SMALL, s.ink),
-        ]
-        .align_y(Alignment::Center),
-    )
-    .padding([tok::NONE, tok::L])
-    .height(32)
-    .width(Length::Fill)
-    .radius(tok::R_ROW())
-    .kind(s, crate::ui::control::Kind::Ghost)
-    .no_press_scale()
-    .on_press(Message::CopyIp(value))
-    .into()
-}
-
-/// A Wi-Fi network's page: its connection in detail (when it is the one in use; a click on a
-/// value copies it), joining by itself, disconnect, and forget (asked once).
-pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
+/// `network_page` on the core.
+pub(super) fn network_core(st: &State, cx: &Cx<'_>) -> Vec<(String, crate::ui::core::View)> {
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, send};
+    use kestrel_ui::{col, el, row};
     let s = cx.scheme;
     let n = &cx.net;
     let ssid = st.network.clone().unwrap_or_default();
-    let header = subpage_header(
-        s,
-        ssid.clone(),
-        Message::Page(Page::Wifi),
-        Space::new().into(),
-    );
-    let mut body = column![].spacing(tok::XXS);
+    let header = k::subpage_header(s, ssid.clone(), to_app(Message::Page(Page::Wifi)), el());
+    let detail = |what: &str, value: String| {
+        k::kind(
+            row()
+                .w_full()
+                .h(32.0)
+                .padding(tok::L, tok::NONE)
+                .center_cross()
+                .radius(tok::R_ROW())
+                .child(
+                    el().grow()
+                        .child(k::label(what.to_string(), text::SMALL, s.ink_dim)),
+                )
+                .child(k::label(value.clone(), text::SMALL, s.ink)),
+            s,
+            Kind::Ghost,
+        )
+        .on_press(send(to_app(Message::CopyIp(value))))
+    };
+    let mut body = col().w_full().gap(tok::XXS);
     let active = n.ssid.as_deref() == Some(ssid.as_str());
     if active && let Some(d) = &n.details {
         if let Some(ip) = &d.ipv4 {
-            body = body.push(detail_row(s, "IP address", ip.clone()));
+            body = body.child(detail("IP address", ip.clone()));
         }
         if let Some(ip) = &d.ipv6 {
-            body = body.push(detail_row(s, "IPv6 address", ip.clone()));
+            body = body.child(detail("IPv6 address", ip.clone()));
         }
         if let Some(g) = &d.gateway {
-            body = body.push(detail_row(s, "Router", g.clone()));
+            body = body.child(detail("Router", g.clone()));
         }
         if !d.dns.is_empty() {
-            body = body.push(detail_row(s, "DNS", d.dns.join(", ")));
+            body = body.child(detail("DNS", d.dns.join(", ")));
         }
         if d.frequency > 0 {
             let band = if d.frequency >= 5900 {
@@ -208,107 +238,131 @@ pub(super) fn network_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Messag
             } else {
                 "2.4 GHz"
             };
-            body = body.push(detail_row(s, "Band", band.to_string()));
+            body = body.child(detail("Band", band.to_string()));
         }
         if d.speed > 0 {
-            body = body.push(detail_row(s, "Speed", format!("{} Mbit/s", d.speed)));
+            body = body.child(detail("Speed", format!("{} Mbit/s", d.speed)));
         }
-        body = body.push(detail_row(s, "Security", d.security.clone()));
+        body = body.child(detail("Security", d.security.clone()));
         if !d.mac.is_empty() {
-            body = body.push(detail_row(s, "Hardware address", d.mac.clone()));
+            body = body.child(detail("Hardware address", d.mac.clone()));
         }
     }
-    let saved = n.saved.iter().find(|k| k.ssid == ssid);
-    if let Some(k) = saved {
-        body = body.push(
-            container(
-                row![
-                    label("Join automatically", text::BODY, s.ink).width(Length::Fill),
-                    switch(s, k.auto, Message::AutoJoin(!k.auto)),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding([tok::L, tok::L]),
+    let saved = n.saved.iter().find(|kn| kn.ssid == ssid);
+    if let Some(kn) = saved {
+        body = body.child(
+            row()
+                .w_full()
+                .padding(tok::L, tok::L)
+                .center_cross()
+                .child(
+                    el().grow()
+                        .child(k::label("Join automatically", text::BODY, s.ink)),
+                )
+                .child(k::switch(
+                    s,
+                    kn.auto,
+                    "auto",
+                    send(to_app(Message::AutoJoin(!kn.auto))),
+                )),
         );
     }
-    let mut buttons = row![Space::new().width(Length::Fill)].spacing(tok::M);
+    let pill = |words: &str, m: Message| {
+        k::pill(
+            s,
+            k::label_w(words.to_string(), text::SMALL, s.ink, theme::MEDIUM),
+            Kind::Tonal,
+        )
+        .on_press(send(to_app(m)))
+    };
+    let mut buttons = row()
+        .w_full()
+        .padding(tok::XS, tok::M)
+        .gap(tok::M)
+        .child(el().grow());
     if active {
-        buttons = buttons.push(
-            crate::ui::control(label_w("Disconnect", text::SMALL, s.ink, theme::MEDIUM))
-                .pill(s, crate::ui::control::Pill::Plain)
-                .on_press(Message::Disconnect),
-        );
+        buttons = buttons.child(pill("Disconnect", Message::Disconnect));
     }
     if saved.is_some() {
-        buttons = buttons.push(if st.forget_net {
-            crate::ui::control(label_w("Forget?", text::SMALL, s.base, theme::MEDIUM))
-                .padding([tok::S, tok::L])
-                .radius(tok::FULL)
-                .kind(s, crate::ui::control::Kind::Danger)
-                .on_press(Message::ForgetNetwork)
+        buttons = buttons.child(if st.forget_net {
+            k::kind(
+                el().padding(tok::L, tok::S)
+                    .radius(tok::FULL)
+                    .child(k::label_w("Forget?", text::SMALL, s.base, theme::MEDIUM)),
+                s,
+                Kind::Danger,
+            )
+            .on_press(send(to_app(Message::ForgetNetwork)))
         } else {
-            crate::ui::control(label_w("Forget", text::SMALL, s.ink, theme::MEDIUM))
-                .pill(s, crate::ui::control::Pill::Plain)
-                .on_press(Message::ForgetNetwork)
+            pill("Forget", Message::ForgetNetwork)
         });
     }
-    column![header, body, container(buttons).padding([tok::M, tok::XS])]
-        .spacing(tok::M)
-        .into()
+    vec![
+        ("header".into(), header),
+        ("details".into(), body),
+        ("buttons".into(), buttons),
+    ]
 }
 
-/// Joining a network that does not announce its name: its name, its password (if any), Join.
-pub(super) fn hidden_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
+/// `hidden_page` on the core: the name (the keyboard starts there), the password, Join.
+pub(super) fn hidden_core(st: &State, cx: &Cx<'_>) -> Vec<(String, crate::ui::core::View)> {
+    use crate::ui::core::{self as k, rgba, send};
+    use kestrel_ui::{el, row};
     let s = cx.scheme;
     let (name, pw) = &st.hidden;
-    let header = subpage_header(
-        s,
-        "Other network",
-        Message::Page(Page::Wifi),
-        Space::new().into(),
-    );
-    let field = |id: &'static str,
-                 placeholder: &'static str,
-                 value: &str,
-                 secure: bool,
-                 on: fn(String) -> Message| {
-        container(
-            text_input(placeholder, value)
-                .id(iced::widget::Id::new(id))
-                .secure(secure)
-                .on_input(on)
-                .on_submit(Message::JoinHidden)
-                .padding([tok::M, tok::L])
-                .size(text::BODY)
-                .font(theme::FONT)
-                .style(crate::ui::input_style(s)),
-        )
-        .style(move |_| ui::field_style(s))
-    };
-    let join = crate::ui::button(
-        s,
+    let header = k::subpage_header(s, "Other network", to_app(Message::Page(Page::Wifi)), el());
+    let can = !name.trim().is_empty();
+    let join_words = k::label_w(
         "Join",
-        crate::ui::control::Pill::Primary,
-        (!name.trim().is_empty()).then_some(Message::JoinHidden),
+        text::SMALL,
+        if can {
+            s.on_accent
+        } else {
+            s.ink.scale_alpha(tok::DISABLED * s.opacity)
+        },
+        theme::SEMIBOLD,
     );
-    column![
-        header,
-        field(
-            "hidden-name",
-            "Network name",
-            name,
-            false,
-            Message::HiddenName
+    let join = if can {
+        k::pill(s, join_words, crate::ui::control::Kind::Primary)
+            .on_press(send(to_app(Message::JoinHidden)))
+    } else {
+        k::pill(s, join_words, crate::ui::control::Kind::Still).fill(rgba(
+            s.ink.scale_alpha(crate::ui::DISABLED_FILL * s.opacity),
+        ))
+    };
+    vec![
+        ("header".into(), header),
+        (
+            "name".into(),
+            k::input(
+                s,
+                "Network name",
+                name,
+                false,
+                |o, v| o.messages.push(to_app(Message::HiddenName(v))),
+                Some(to_app(Message::JoinHidden)),
+                true,
+            ),
         ),
-        field(
-            "hidden-password",
-            "Password",
-            pw,
-            true,
-            Message::HiddenPassword
+        (
+            "password".into(),
+            k::input(
+                s,
+                "Password",
+                pw,
+                true,
+                |o, v| o.messages.push(to_app(Message::HiddenPassword(v))),
+                Some(to_app(Message::JoinHidden)),
+                false,
+            ),
         ),
-        container(row![Space::new().width(Length::Fill), join]).padding([tok::M, tok::XS]),
+        (
+            "join".into(),
+            row()
+                .w_full()
+                .padding(tok::XS, tok::M)
+                .child(el().grow())
+                .child(join),
+        ),
     ]
-    .spacing(tok::M)
-    .into()
 }

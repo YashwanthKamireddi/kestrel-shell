@@ -4,7 +4,7 @@ use super::*;
 
 /// The running hotspot's name and password (the password from NetworkManager's secrets).
 pub async fn hotspot() -> Option<Hotspot> {
-    let c = Connection::system().await.ok()?;
+    let c = dbus::connect(dbus::Bus::System).await.ok()?;
     let p = connections_with_id(&c, HOTSPOT_ID)
         .await
         .ok()?
@@ -31,7 +31,7 @@ pub async fn hotspot() -> Option<Hotspot> {
 /// The connection the machine is online through: its settings path, its name, its IPv4
 /// settings. None when offline (or only the hotspot runs).
 pub async fn primary() -> Option<(String, String, IpSettings)> {
-    let c = Connection::system().await.ok()?;
+    let c = dbus::connect(dbus::Bus::System).await.ok()?;
     let ac: OwnedObjectPath = dbus::get(&c, NM, NM_PATH, NM, "PrimaryConnection")
         .await
         .ok()?;
@@ -50,7 +50,7 @@ pub async fn primary() -> Option<(String, String, IpSettings)> {
 
 /// A saved connection's IPv4 settings.
 pub async fn ip_settings(path: String) -> Option<IpSettings> {
-    let c = Connection::system().await.ok()?;
+    let c = dbus::connect(dbus::Bus::System).await.ok()?;
     ip_settings_on(&c, &path).await
 }
 

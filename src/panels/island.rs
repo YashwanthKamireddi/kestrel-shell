@@ -1,51 +1,54 @@
 //! The dashboard the island and the clock open (one panel, not two: design call 2026-11-16): the
 //! day, the weather and music when they have no pill of their own, and the month. Each section appears only when it has something to say.
 
-use super::cx::Cx;
 use super::{calendar, media};
 use crate::theme::tok;
 use crate::theme::{self, Scheme, text};
-use crate::ui::{self, Icon, card, control, icon, label, label_w};
-use iced::widget::{column, container, row};
-use iced::{Alignment, Element, Length};
+use crate::ui::{self, Icon};
 
-/// The dashboard: weather, the music playing and the month, composed from their panels.
-pub fn view<'a>(
-    cal: &'a super::calendar::State,
-    media_st: &'a super::media::State,
-    cx: &Cx<'a>,
-) -> Element<'a, super::Message> {
-    let s = cx.scheme;
-    // No clock and no date heading: the bar shows both (repeated here they said nothing new;
-    // design call 2026-11-16). What has no pill of its own (the weather as the weather panel draws
-    // it, what's playing), then the month, today marked.
-    let mut col = column![].spacing(tok::L);
-    if !cx.config.bar.contains("weather")
-        && let Some(w) = &cx.weather
+/// The dashboard on kestrel's own core: the same sections, each arriving in turn as the panel
+/// opens (weather, what's playing, the month).
+pub fn core_view(app: &crate::app::App) -> crate::ui::core::View {
+    use crate::ui::core::section;
+    use kestrel_ui::col;
+    let s = app.scheme;
+    let mut parts = Vec::new();
+    if !app.config.bar.stands_alone("weather")
+        && let Some(w) = &app.weather
     {
-        col = col.push(super::weather::now(cx, w, s));
+        parts.push(("weather", super::weather::now_core(app, w, s)));
     }
-    if !cx.config.bar.contains("media")
-        && let Some(p) = media::current(media_st, cx.media)
+    if !app.config.bar.stands_alone("media")
+        && let Some(p) = media::current(&app.panels.media, &app.media)
     {
-        col = col.push(playing(s, p, media::playing(media_st, p)));
+        parts.push((
+            "playing",
+            playing_core(s, p, media::playing(&app.panels.media, p)),
+        ));
     }
-    col = col.push(card(
-        s,
-        calendar::month(cal, cx).map(super::Message::Calendar),
+    parts.push((
+        "month",
+        kestrel_ui::el()
+            .w_full()
+            .padding(tok::PANEL_PAD, tok::PANEL_PAD)
+            .child(calendar::month_core(&app.panels.calendar, app)),
     ));
-    container(col).padding(tok::L).into()
+    col()
+        .w_full()
+        .padding(tok::L, tok::L)
+        .gap(tok::L)
+        .children(parts.into_iter().map(|(key, e)| section(e, key)))
 }
 
-/// What's playing, with the essential controls.
-fn playing<'a>(
-    s: Scheme,
-    p: &'a crate::services::mpris::Player,
-    on: bool,
-) -> Element<'a, super::Message> {
+/// `playing` on the core.
+fn playing_core(s: Scheme, p: &crate::services::mpris::Player, on: bool) -> crate::ui::core::View {
+    use crate::app::Message as App;
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, send};
+    use kestrel_ui::{col, el, row};
+    let media = |m: media::Message| App::Panel(super::Message::Media(m));
     let bus = p.bus.clone();
-    let msg = super::Message::Media;
-    let button = |i: Icon, m: Option<super::Message>, primary: bool| {
+    let button = |i: Icon, m: Option<App>, primary: bool| {
         let fg = if primary {
             s.on_accent
         } else if m.is_some() {
@@ -53,60 +56,84 @@ fn playing<'a>(
         } else {
             s.ink_faint
         };
-        control(container(icon(i, tok::ICON, fg)).center(32))
-            .radius(tok::FULL)
-            .kind(
-                s,
-                if primary {
-                    crate::ui::control::Kind::Primary
-                } else {
-                    crate::ui::control::Kind::Ghost
-                },
-            )
-            .on_press_maybe(m)
+        let b = k::kind(
+            el().size(BUTTON, BUTTON)
+                .center()
+                .radius(tok::FULL)
+                .child(k::icon(i, tok::ICON, fg)),
+            s,
+            if primary { Kind::Primary } else { Kind::Ghost },
+        );
+        match m {
+            Some(m) => b.on_press(send(m)),
+            None => b,
+        }
     };
-    let mut meta = column![label_w(
-        ui::two_lines(&p.title, text::BODY, 210.0),
-        text::BODY,
-        s.ink,
-        theme::MEDIUM
-    )]
-    .spacing(tok::XXS)
-    .width(Length::Fill);
+    // The cover, 48 px with 10 px corners; a quiet square if none.
+    const ART: f32 = 48.0;
+    const ART_ROUND: f32 = 10.0;
+    const BUTTON: f32 = 32.0;
+    // The words' room, as laid out below: the dashboard less its padding and this row's, the
+    // cover, the three buttons and the gaps between them. It was 210, 30 px more than the
+    // room, so a long title or artist ran under the previous button.
+    let meta_w = super::PanelKind::Island.width()
+        - 2.0 * tok::L
+        - 2.0 * tok::PANEL_PAD
+        - ART
+        - 2.0 * tok::L
+        - (3.0 * BUTTON + 2.0 * tok::XXS);
+    // The title on up to two lines (the core draws one line per run).
+    let title = ui::two_lines(&p.title, text::BODY, meta_w);
+    let mut meta = col().grow().gap(tok::XXS).children(
+        title
+            .lines()
+            .map(|l| k::label_w(l.to_string(), text::BODY, s.ink, theme::MEDIUM)),
+    );
     if !p.artist.is_empty() {
-        meta = meta.push(label(
-            ui::fit(&p.artist, text::SMALL, 210.0),
+        meta = meta.child(k::label(
+            ui::fit(&p.artist, text::SMALL, meta_w),
             text::SMALL,
             s.ink_dim,
         ));
     }
-    card(
-        s,
-        row![
-            media::art(s, p, 48.0, 10.0),
-            meta,
-            row![
-                button(
-                    Icon::SkipBack,
-                    p.can_prev
-                        .then(|| msg(media::Message::Previous(bus.clone()))),
-                    false
-                ),
-                button(
-                    if on { Icon::Pause } else { Icon::Play },
-                    Some(msg(media::Message::PlayPause(bus.clone()))),
-                    true
-                ),
-                button(
-                    Icon::SkipForward,
-                    p.can_next.then(|| msg(media::Message::Next(bus.clone()))),
-                    false
-                ),
-            ]
-            .spacing(tok::XXS)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(tok::L)
-        .align_y(Alignment::Center),
+    let art = media::art_pixmap(p, ART, ART_ROUND).map_or_else(
+        || {
+            // No cover: the music glyph on a quiet square, as the media panel.
+            el().size(ART, ART)
+                .radius(ART_ROUND)
+                .fill(k::rgba(s.ink.scale_alpha(tok::FILL)))
+                .center()
+                .child(k::icon(Icon::Music, tok::ICON_M, s.ink_faint))
+        },
+        kestrel_ui::image,
+    );
+    el().w_full().padding(tok::PANEL_PAD, tok::PANEL_PAD).child(
+        row()
+            .w_full()
+            .gap(tok::L)
+            .center_cross()
+            .child(art)
+            .child(meta)
+            .child(
+                row()
+                    .gap(tok::XXS)
+                    .center_cross()
+                    .child(button(
+                        Icon::SkipBack,
+                        p.can_prev
+                            .then(|| media(media::Message::Previous(bus.clone()))),
+                        false,
+                    ))
+                    .child(button(
+                        if on { Icon::Pause } else { Icon::Play },
+                        Some(media(media::Message::PlayPause(bus.clone()))),
+                        true,
+                    ))
+                    .child(button(
+                        Icon::SkipForward,
+                        p.can_next.then(|| media(media::Message::Next(bus.clone()))),
+                        false,
+                    )),
+            ),
     )
 }

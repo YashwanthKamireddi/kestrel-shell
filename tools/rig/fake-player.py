@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A stand-in music player for the test rig: publishes one song over MPRIS on the session bus
-it is started on (rig.sh bus python3 fake-player.py ART), with artwork, length and a running
+it is started on (rig.sh bus python3 fake-player.py ART [TITLE ARTIST]), with artwork, length and a running
 position, and answers play/pause, next, previous, seek and set-position. Makes no sound."""
 
 import sys
@@ -43,6 +43,9 @@ LENGTH = 240_000_000  # µs
 
 state = {"song": 0, "playing": True, "pos": 30_000_000, "since": time.monotonic()}
 art = sys.argv[1] if len(sys.argv) > 1 else ""
+# Optional title and artist after the artwork: the first song shown as that.
+if len(sys.argv) > 3:
+    SONGS[0] = (sys.argv[2], sys.argv[3])
 
 
 def position():
@@ -71,7 +74,7 @@ def metadata():
 def props(iface):
     if iface == "org.mpris.MediaPlayer2":
         return {
-            "Identity": GLib.Variant("s", "Rig Player"),
+            "Identity": GLib.Variant("s", "Music" if len(sys.argv) > 3 else "Rig Player"),
             "CanQuit": GLib.Variant("b", False),
             "CanRaise": GLib.Variant("b", False),
         }

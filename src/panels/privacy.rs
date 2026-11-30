@@ -2,51 +2,10 @@
 //! (as GNOME and macOS show it). Each in-use device with the apps using it, by their icon and
 //! name; the screen with its recording's stop. Opened by a click on any indicator.
 
-use super::cx::Cx;
-use crate::theme::{self, Scheme, text, tok};
-use crate::ui::{self, Icon, icon, label, label_w};
-use iced::widget::{column, container, row};
-use iced::{Alignment, Element, Length};
+use crate::theme::{self, text, tok};
+use crate::ui::Icon;
 
 pub const WIDTH: f32 = crate::theme::tok::PANEL_S;
-
-/// An app's row: its icon (from its desktop entry) and its name.
-fn app_row<'a>(s: Scheme, name: &str) -> Element<'a, super::Message> {
-    let glyph = ui::app_icon(s, name, 20.0, Icon::AppWindow);
-    row![
-        container(glyph).center(24),
-        label_w(name.to_string(), text::BODY, s.ink, theme::MEDIUM).width(Length::Fill),
-    ]
-    .spacing(tok::L)
-    .align_y(Alignment::Center)
-    .height(tok::H_ROW)
-    .padding([tok::NONE, tok::M])
-    .into()
-}
-
-/// One device in use: its name with its icon, then the apps.
-fn group<'a>(s: Scheme, i: Icon, what: &'a str, apps: &[String]) -> Element<'a, super::Message> {
-    let mut c = column![
-        row![
-            container(icon(i, tok::ICON_S, s.on_accent))
-                .center(20)
-                .style(move |_| container::Style {
-                    background: Some(s.accent.into()),
-                    border: iced::Border::default().rounded(tok::FULL),
-                    ..container::Style::default()
-                }),
-            label_w(what, text::SMALL, s.ink_dim, theme::SEMIBOLD),
-        ]
-        .spacing(tok::M)
-        .align_y(Alignment::Center)
-        .padding([tok::NONE, tok::M]),
-    ]
-    .spacing(tok::XXS);
-    for a in apps {
-        c = c.push(app_row(s, a));
-    }
-    c.into()
-}
 
 /// "now", "2 min ago".
 pub fn ago(t: std::time::Instant) -> String {
@@ -56,61 +15,137 @@ pub fn ago(t: std::time::Instant) -> String {
     }
 }
 
-/// Camera and microphone use that ended in the last 10 minutes, newest first.
-pub fn recent<'a>(s: Scheme, cx: &Cx<'a>) -> Option<Element<'a, super::Message>> {
-    if cx.privacy_recent.is_empty() {
-        return None;
-    }
-    let mut c =
-        column![label_w("Recently", text::SMALL, s.ink_dim, theme::SEMIBOLD),].spacing(tok::XXS);
-    for (device, name, at) in cx.privacy_recent {
-        let what = if *device == Icon::Video {
-            "Camera"
-        } else {
-            "Microphone"
-        };
-        let glyph = ui::app_icon(s, name, 20.0, Icon::AppWindow);
-        c = c.push(
-            row![
-                container(glyph).center(24),
-                column![
-                    label_w(name.clone(), text::BODY, s.ink, theme::MEDIUM),
-                    label(format!("{what} · {}", ago(*at)), text::CAPTION, s.ink_dim),
-                ]
-                .width(Length::Fill),
-            ]
-            .spacing(tok::L)
-            .align_y(Alignment::Center),
-        );
-    }
-    Some(c.into())
-}
-
-pub fn view<'a>(cx: &Cx<'a>) -> Element<'a, super::Message> {
+/// The privacy menu on kestrel's own core: the same groups and recent use, arriving in turn.
+pub fn core_view(app: &crate::app::App) -> crate::ui::core::View {
+    use crate::ui::core::{self as k, rgba, section};
+    use kestrel_ui::{col, el, row};
+    let (_, cx) = super::cx::of(app);
     let s = cx.scheme;
-    let mut body = column![].spacing(tok::L);
+    let app_row = |name: &str| {
+        row()
+            .w_full()
+            .h(tok::H_ROW)
+            .padding(tok::M, tok::NONE)
+            .gap(tok::L)
+            .center_cross()
+            .child(el().size(24.0, 24.0).center().child(k::app_icon(
+                s,
+                name,
+                20.0,
+                Icon::AppWindow,
+            )))
+            .child(k::label_w(
+                name.to_string(),
+                text::BODY,
+                s.ink,
+                theme::MEDIUM,
+            ))
+    };
+    let group = |i: Icon, what: &str, apps: &[String]| {
+        col()
+            .w_full()
+            .gap(tok::XXS)
+            .child(
+                row()
+                    .padding(tok::M, tok::NONE)
+                    .gap(tok::M)
+                    .center_cross()
+                    .child(
+                        el().size(20.0, 20.0)
+                            .center()
+                            .radius(tok::FULL)
+                            .fill(rgba(s.accent))
+                            .child(k::icon(i, tok::ICON_S, s.on_accent)),
+                    )
+                    .child(k::label_w(
+                        what.to_string(),
+                        text::SMALL,
+                        s.ink_dim,
+                        theme::SEMIBOLD,
+                    )),
+            )
+            .children(apps.iter().map(|a| app_row(a)))
+    };
+    let mut parts = Vec::new();
     if !cx.camera_apps.is_empty() {
-        body = body.push(group(s, Icon::Video, "Camera", cx.camera_apps));
+        parts.push(("camera", group(Icon::Video, "Camera", cx.camera_apps)));
     }
     if !cx.audio.recording.is_empty() {
-        body = body.push(group(s, Icon::Mic, "Microphone", &cx.audio.recording));
+        parts.push(("mic", group(Icon::Mic, "Microphone", &cx.audio.recording)));
     }
-    if cx.hypr.screencast {
-        let what = if cx.hypr.recording.is_some() {
-            "Screen recording"
-        } else {
-            "Screen shared"
-        };
-        body = body.push(group(s, Icon::ScreenShare, what, &[]));
+    if !cx.screen_apps.is_empty() {
+        parts.push((
+            "screen",
+            group(Icon::ScreenShare, "Screen shared", cx.screen_apps),
+        ));
     }
-    if cx.camera_apps.is_empty() && cx.audio.recording.is_empty() && !cx.hypr.screencast {
-        body = body.push(
-            container(label("Nothing is using them now", text::BODY, s.ink_dim))
-                .padding([tok::S, tok::M]),
-        );
+    if cx.hypr.recording.is_some() {
+        parts.push((
+            "recording",
+            group(Icon::ScreenShare, "Screen recording", &[]),
+        ));
     }
-    if let Some(r) = recent(s, cx) {
-        body = body.push(container(r).padding([tok::NONE, tok::M]));
+    if parts.is_empty() {
+        parts.push((
+            "none",
+            // Not a list that is empty but a state, said in words as the panel's answer (a lone
+            // faint shield in a wide panel read as broken, a screenshot 2026-11-28).
+            row()
+                .w_full()
+                .padding(tok::L, tok::L)
+                .gap(tok::L)
+                .center_cross()
+                .child(k::icon(Icon::Shield, tok::ICON_M, s.good))
+                .child(k::label(
+                    "Camera, mic and screen not in use",
+                    text::BODY,
+                    s.ink_dim,
+                )),
+        ));
     }
-    container(body).padding(tok::M).width(Length::Fill).into()
+    if !cx.privacy_recent.is_empty() {
+        let recent = col()
+            .w_full()
+            .padding(tok::M, tok::NONE)
+            .gap(tok::XXS)
+            .child(k::label_w(
+                "Recently",
+                text::SMALL,
+                s.ink_dim,
+                theme::SEMIBOLD,
+            ))
+            .children(cx.privacy_recent.iter().map(|(device, name, at)| {
+                let what = if *device == Icon::Video {
+                    "Camera"
+                } else {
+                    "Microphone"
+                };
+                row()
+                    .w_full()
+                    .gap(tok::L)
+                    .center_cross()
+                    .child(el().size(24.0, 24.0).center().child(k::app_icon(
+                        s,
+                        name,
+                        20.0,
+                        Icon::AppWindow,
+                    )))
+                    .child(
+                        col()
+                            .grow()
+                            .child(k::label_w(name.clone(), text::BODY, s.ink, theme::MEDIUM))
+                            .child(k::label(
+                                format!("{what} · {}", ago(*at)),
+                                text::CAPTION,
+                                s.ink_dim,
+                            )),
+                    )
+            }));
+        parts.push(("recent", recent));
+    }
+    col()
+        .w_full()
+        .padding(tok::PANEL_PAD, tok::PANEL_PAD)
+        .gap(tok::L)
+        .children(parts.into_iter().map(|(key, e)| section(e, key)))
 }

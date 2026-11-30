@@ -1,56 +1,39 @@
-//! Battery: its charge (red when nearly empty, breathing while charging), with the
+//! Battery: its charge (red when nearly empty), with the
 //! percentage if chosen; opens the control centre's Power page.
 
-use crate::app::{App, Message, Output};
-use crate::panels::{PanelKind, control};
-use crate::theme::tok;
-use crate::theme::{Scheme, text};
-use crate::ui::{icon, label};
-use iced::widget::row;
-use iced::{Alignment, Element};
+use super::kit::*;
 
-pub fn view<'a>(
-    app: &'a App,
-    o: &'a Output,
-    s: Scheme,
-    open: Option<PanelKind>,
-) -> Vec<Element<'a, Message>> {
+pub fn view(app: &App, o: &Output, s: Scheme, open: Option<PanelKind>) -> Vec<View> {
+    let active = super::control_on(app, open, control::Page::Main);
+    battery(app, o, s, active).into_iter().collect()
+}
+
+/// Battery (`modules::battery`): its charge, red when nearly empty,
+/// with the percentage if chosen; opens the control centre.
+fn battery(app: &App, o: &Output, s: Scheme, active: bool) -> Option<View> {
     let p = &app.power;
     if !p.has_battery {
-        return Vec::new();
+        return None;
     }
-    let id = o.id;
     let low = p.percent < 15.0 && !p.charging && !p.held;
-    let charging = p.charging && p.percent < 99.5;
     let color = if low { s.bad } else { s.ink };
-    // Charging: the icon breathes by itself (redrawing only the bar, ~20×/s).
-    let glyph = |px: f32| -> Element<'a, Message> {
-        if charging {
-            crate::ui::breathe::breathe(control::battery_icon(p), px, color).into()
-        } else {
-            icon(control::battery_icon(p), px, color).into()
-        }
+    let state = if p.charging {
+        "charging"
+    } else if low {
+        "low"
+    } else {
+        "battery"
     };
-    let active = super::control_on(app, open, control::Page::Main);
-    let press = move |r| Message::ControlAt(control::Page::Main, id, r);
+    let glyph = symbol(app, state, control::battery_icon(p), color);
+    let press = control_at(control::Page::Main, o.id);
     if !app.config.bar.battery_percent {
-        return vec![
-            crate::ui::control(iced::widget::container(glyph(tok::ICON)).center(tok::BAR_ITEM))
-                .radius(tok::BAR_ITEM / 2.0)
-                .bar(s, active)
-                .on_press_at(press)
-                .into(),
-        ];
+        return Some(round(s, glyph, active).on_press(press));
     }
-    let content = row![
-        glyph(tok::ICON),
-        label(
-            format!("{:.0}%", p.percent),
-            text::SMALL,
-            if low { s.bad } else { s.ink }
-        ),
-    ]
-    .spacing(tok::S)
-    .align_y(Alignment::Center);
-    vec![super::chip(s, content, active).on_press_at(press).into()]
+    let content = row().gap(tok::S).center_cross().child(glyph).child(figures(
+        format!("{:.0}%", p.percent),
+        text::SMALL,
+        color,
+        theme::MEDIUM,
+    ));
+    Some(chip(s, content, active).on_press(press))
 }

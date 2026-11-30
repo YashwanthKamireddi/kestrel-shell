@@ -24,8 +24,17 @@ pub(super) fn sample_name(pcm: &crate::sounds::Pcm) -> String {
 }
 
 /// Plays a cached sample as an event sound (the role the session's policy knows).
-pub(super) fn play_sample(ctx: &mut Context, name: &str, volume: f32, tx: &mpsc::Sender<Command>) {
+/// A failed play from the cache is played again (`again`: the sound, uploaded afresh) or, for
+/// a play right after its upload, only logged: a lost sound is never silent in the journal.
+pub(super) fn play_sample(
+    ctx: &mut Context,
+    name: &str,
+    volume: f32,
+    tx: &mpsc::Sender<Command>,
+    again: Option<Arc<crate::sounds::Pcm>>,
+) {
     use pulse::proplist::{Proplist, properties};
+    let level = volume.clamp(0.0, 1.0);
     let Some(mut props) = Proplist::new() else {
         return;
     };
@@ -42,7 +51,12 @@ pub(super) fn play_sample(ctx: &mut Context, name: &str, volume: f32, tx: &mpsc:
         &props,
         Some(Box::new(move |r| {
             if r.is_err() {
-                let _ = tx.send(Command::Forget(gone.clone()));
+                match &again {
+                    Some(pcm) => {
+                        let _ = tx.send(Command::Again(pcm.clone(), level));
+                    }
+                    None => log::warn!("sound {gone}: the server did not play it"),
+                }
             }
         })),
     );
@@ -111,13 +125,13 @@ impl Samples {
     pub(super) fn play(
         &mut self,
         ctx: &mut Context,
-        pcm: &crate::sounds::Pcm,
+        pcm: &Arc<crate::sounds::Pcm>,
         volume: f32,
         tx: &mpsc::Sender<Command>,
     ) {
         let name = sample_name(pcm);
         if pcm.keep && self.cached.contains(&name) {
-            play_sample(ctx, &name, volume, tx);
+            play_sample(ctx, &name, volume, tx, Some(pcm.clone()));
         } else if let Some(u) = self.uploading.get_mut(&name) {
             u.waiting.push(volume);
         } else if let Some(stream) = upload(ctx, pcm, tx) {
@@ -146,7 +160,7 @@ impl Samples {
             drop(s);
             if ok {
                 for v in u.waiting {
-                    play_sample(ctx, &name, v, tx);
+                    play_sample(ctx, &name, v, tx, None);
                 }
                 // A recording is uploaded afresh each time (same name, replaced).
                 if u.keep {

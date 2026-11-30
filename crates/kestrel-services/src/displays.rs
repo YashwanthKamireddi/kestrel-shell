@@ -187,7 +187,8 @@ pub async fn apply(all: &[Display]) {
     }
 }
 
-/// Keeps the layout in hyprmon.lua (HyprMon's file and format).
+/// Keeps the layout in hyprmon.lua (HyprMon's file and format), whole (Hyprland reads it).
+/// Blocking: the shell runs it on its disk writer.
 pub fn save(all: &[Display]) -> Result<(), String> {
     let home = std::env::var_os("HOME").ok_or("no home folder")?;
     let path = std::path::Path::new(&home).join(".config/hypr/hyprmon.lua");
@@ -198,7 +199,7 @@ pub fn save(all: &[Display]) -> Result<(), String> {
         text += &line(d);
         text.push('\n');
     }
-    std::fs::write(&path, text).map_err(|e| e.to_string())
+    crate::files::write_atomic(&path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

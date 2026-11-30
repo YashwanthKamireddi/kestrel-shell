@@ -3,8 +3,8 @@
 pub mod color;
 mod seed;
 
+pub use color::Color;
 use color::Oklch;
-use iced::{Color, Font, font};
 
 pub use seed::seed_from_image;
 
@@ -123,10 +123,10 @@ impl Scheme {
             base: Color::BLACK,
             raised: n(0.215, 0.013),
             raised_hi: n(0.25, 0.015),
-            // Pressed: the hover overlay made a little stronger (libadwaita / Material state
-            // layers), never an opaque grey block.
+            // Pressed: the state layer's press ink (libadwaita / Material state layers), never
+            // an opaque grey block.
             raised_press: Color {
-                a: 0.16,
+                a: tok::PRESS,
                 ..n(0.97, 0.006)
             },
             line: n(0.30, 0.012),
@@ -144,15 +144,15 @@ impl Scheme {
         }
     }
 
-    /// A bar control under the pointer: a faint neutral lift.
+    /// A control under the pointer: the state layer's hover ink (`tok::HOVER`).
     pub fn hover(&self) -> Color {
-        self.ink.scale_alpha(0.07 * self.opacity)
+        self.ink.scale_alpha(tok::HOVER * self.opacity)
     }
 
     /// A bar control whose panel is open: a clear neutral fill. Colour is kept for
     /// indicators (the current workspace, a level), never for "this is selected".
     pub fn selected(&self) -> Color {
-        self.ink.scale_alpha(0.14 * self.opacity)
+        self.ink.scale_alpha(tok::SELECTED * self.opacity)
     }
 
     /// Any other colour (artwork tints, a weather sky) faded in step with the scheme.
@@ -241,9 +241,9 @@ pub fn apply(c: &crate::config::Config) {
 
 /// A pill-shaped thing's own fill: the black in the Black look, none when frosted (the frost
 /// under the pill shows through).
-pub fn surface(s: Scheme) -> iced::Color {
+pub fn surface(s: Scheme) -> crate::theme::Color {
     if glass() {
-        iced::Color::TRANSPARENT
+        crate::theme::Color::TRANSPARENT
     } else {
         s.base
     }
@@ -256,33 +256,100 @@ impl Default for Scheme {
 }
 
 /// Type scale.
+/// What is in use, in the colours every platform gives them (Apple's system colours, which
+/// Android's and Windows' privacy dots follow): never the accent, so the colour says what it
+/// is whatever the wallpaper.
+pub mod in_use {
+    use super::Color;
+    /// The camera: green.
+    pub const CAMERA: Color = Color::from_rgb8(0x30, 0xD1, 0x58);
+    /// A microphone: orange.
+    pub const MIC: Color = Color::from_rgb8(0xFF, 0x9F, 0x0A);
+    /// The screen shared: purple (Apple's dark-mode system purple; indigo was too dark to
+    /// read on a dark bubble, a report 2026-11-27).
+    pub const SCREEN: Color = Color::from_rgb8(0xBF, 0x5A, 0xF2);
+    /// A recording: red.
+    pub const RECORDING: Color = Color::from_rgb8(0xFF, 0x45, 0x3A);
+}
+
 pub mod text {
     pub const CAPTION: f32 = 11.0;
     pub const SMALL: f32 = 12.0;
     pub const BODY: f32 = 13.0;
-    pub const TITLE: f32 = 14.0;
-    pub const HEADING: f32 = 16.0;
-    /// The lock screen's clock.
-    pub const HERO: f32 = 88.0;
+    /// A heading: a clear step above the body (macOS's Title 2 is 17); a title inside a row is
+    /// BODY at SEMIBOLD (a 14 beside 13 read as a mistake, not a step).
+    pub const HEADING: f32 = 17.0;
+    /// A time read at a glance (a timer's card, a pairing code).
+    pub const DISPLAY: f32 = 32.0;
+    /// A reading that is the panel's subject (the weather's temperature).
+    pub const LARGE: f32 = 48.0;
+    /// The lock screen's clock (`CLOCK_FONT`, Rubik Light).
+    pub const HERO: f32 = 168.0;
+
+    /// Each step's line height in px: Apple's text styles (HIG Typography, macOS built-in
+    /// styles: Subheadline 11/14, Callout 12/15, Body 13/16, Title 2 17/22; iOS Large Title
+    /// 32-34/39-41 and the accessibility sizes' 48/57). Big type gets relatively tighter
+    /// lines; the clock is one line of figures with no descenders, set solid (its 1.3 line
+    /// left the date floating 50 px over the digits).
+    const LINES: [(f32, f32); 7] = [
+        (CAPTION, 14.0),
+        (SMALL, 15.0),
+        (BODY, 16.0),
+        (HEADING, 22.0),
+        (DISPLAY, 38.0),
+        (LARGE, 56.0),
+        (HERO, HERO),
+    ];
+
+    /// The line height for text `px` tall: the ramp's (`LINES`), between its steps in
+    /// proportion, beyond its ends at the end's ratio.
+    pub fn line(px: f32) -> f32 {
+        let (first, last) = (LINES[0], LINES[LINES.len() - 1]);
+        if px <= first.0 {
+            return (px * first.1 / first.0).round();
+        }
+        if px >= last.0 {
+            return (px * last.1 / last.0).round();
+        }
+        LINES.windows(2).find(|w| px <= w[1].0).map_or(px, |w| {
+            let ((a, la), (b, lb)) = (w[0], w[1]);
+            (la + (lb - la) * (px - a) / (b - a)).round()
+        })
+    }
+
+    /// Optical tracking for text `px` tall, in ems: open at caption sizes, none at 12, tighter
+    /// as type grows, levelling at -0.022 em. Inter's dynamic metrics, tracking = a + b·e^(c·z)
+    /// with a -0.0223, b 0.185, c -0.1745 (rsms.me/inter, "Dynamic Metrics"): the same curve
+    /// Apple's macOS tracking table follows for SF Pro (+11/1000 em at 11 pt, 0 at 15, -13 at
+    /// 32, -16 at 88), crossing zero 3 px sooner because Rubik, like Inter, is set wider than
+    /// SF. One face, one curve: every size gets the spacing its size needs.
+    pub fn tracking(px: f32) -> f32 {
+        -0.0223 + 0.185 * (-0.1745 * px).exp()
+    }
+
+    /// A run of the shell's text, `px` tall at `weight`, set as the ramp sets that size: its
+    /// optical tracking and line height. Every line of the shell's own text is made here (the
+    /// icon font and emoji are glyphs, not text: they keep the face's own spacing).
+    pub fn run(s: impl Into<String>, px: f32, weight: super::Weight) -> kestrel_ui::TextRun {
+        let mut r = kestrel_ui::TextRun::new(s, px, weight).tracked(tracking(px));
+        r.leading = Some(line(px) / px);
+        r
+    }
 }
 
 /// Rubik at fixed weights, cut from the variable font (OFL, assets/fonts/LICENSE-rubik).
 pub const RUBIK_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/Rubik-Medium.ttf");
 pub const RUBIK_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Rubik-SemiBold.ttf");
 pub const RUBIK_BOLD: &[u8] = include_bytes!("../../assets/fonts/Rubik-Bold.ttf");
+/// The lock screen's clock: Rubik's own digits at Light (300), cut to what a clock shows
+/// (digits, ":", AM/PM; 6 KB). The shell's typeface, light at a large size: SemiBold at 150 px
+/// read bulky and squeezed (a report 2026-11-28).
+pub const CLOCK_FONT: &[u8] = include_bytes!("../../assets/fonts/kestrel-clock.ttf");
+/// Its family name (renamed from Rubik: the system's variable Rubik never stands in).
+pub const CLOCK_FAMILY: &str = "kestrel Clock";
 
 /// The shell's typeface (also given to Qt apps and the lock screen).
 pub const FONT_NAME: &str = "Rubik";
-/// Medium by default, like the lock screen: the regular weight looked thin and grainy at bar
-/// sizes (design call, 2026-11-13). Headings go to Semibold.
-pub const FONT: Font = Font {
-    weight: font::Weight::Medium,
-    ..Font::with_name(FONT_NAME)
-};
-
-pub fn font(weight: font::Weight) -> Font {
-    Font { weight, ..FONT }
-}
 
 /// The design kit's tokens (docs/DESIGN.md). Panels use these names, never numbers.
 #[allow(dead_code)] // the whole scale, in use as panels move onto it
@@ -304,7 +371,7 @@ pub mod tok {
     /// A one-pixel frame around a picture.
     pub const HAIR: f32 = 1.0;
 
-    // Radii, concentric: a panel (24) padded 12 holds cards of 12; rows 10; small controls 8.
+    // Radii, concentric: a panel (24) padded 12 holds cards and rows of 12; small controls 8.
     // A pill is half its height (`pill`). Each follows `[look] radius` (`super::rounded`), so
     // they are read as functions; pills (`FULL`, `pill`) stay pills at any scale.
     pub fn R_PANEL() -> f32 {
@@ -317,8 +384,9 @@ pub mod tok {
     pub fn R_JOIN() -> f32 {
         super::rounded(4.0)
     }
+    /// A row on a panel's padding: concentric with the panel (R_PANEL − PANEL_PAD), as a card.
     pub fn R_ROW() -> f32 {
-        super::rounded(10.0)
+        super::rounded(12.0)
     }
     pub fn R_CONTROL() -> f32 {
         super::rounded(8.0)
@@ -352,45 +420,110 @@ pub mod tok {
     pub const FILL: f32 = 0.08;
     /// A fill that must read against a tonal one (an icon's circle on a card).
     pub const FILL_STRONG: f32 = 0.10;
-    /// A selection ring's ink (the overview's chosen window: neutral, never a colour).
+    /// Selected text's highlight: the accent, the words readable through it (as GNOME and
+    /// macOS; design pick 2026-11-23).
+    pub const SELECTION: f32 = 0.4;
+    /// A gauge ring's unfilled part: plainly there, so a part-filled ring reads as a level,
+    /// never as a spinner (as Apple's battery rings; at `TONAL` it all but vanished).
+    pub const TRACK: f32 = 0.24;
+    /// A selection ring's ink (a chosen window: neutral, never a colour).
     pub const RING: f32 = 0.55;
+    /// The shade over what is not chosen (the screen picker: black at this alpha).
+    pub const SHADE: f32 = 0.45;
+    /// A raised card's thin light edge (the switcher's chosen window).
+    pub const EDGE: f32 = 0.28;
+    /// Frosted glass's dark tint over the compositor's blur: white text stays readable on
+    /// anything behind it. The one glass of the whole desktop (the owner's call 2026-11-28): the bar,
+    /// its panels and every app's window (Zed, GTK, Discord, and kitty's background_opacity).
+    pub const GLASS: f32 = 0.42;
+    /// A bar in a chart that is not the one now (the accent, dimmer).
+    pub const CHART: f32 = 0.55;
 
     // Motion: one named set, like ii's presets (docs/DESIGN.md, Motion). Springs are (angular
-    // frequency in rad/s, damping ratio); times are seconds; glide rates are per second. They
-    // are read only through `crate::motion` (`Spring::to`, `motion::secs`, `motion::glide`),
-    // which applies `[motion] speed` and `reduce` in that one place.
-    /// Panel opening: settles in ~280 ms with 0.6 % overshoot (Material 3 expressive
-    /// stiffness, damped further). Visible growth, no bounce.
-    pub const SPRING_OPEN: (f32, f32) = (19.5, 0.85);
-    /// Closing and quick moves: ~160 ms, no visible overshoot. Exits run faster than entries.
+    // frequency in rad/s, damping ratio); times are seconds. They are read only through
+    // `crate::motion` (`Spring::to`, `motion::secs`), which applies `[motion] speed` and
+    // `reduce` in that one place.
+    /// Opening (a card growing out of the island): 90 % in ~190 ms, settled in ~300 ms, no
+    /// overshoot (Material 3 expressive stiffness, damped to 0.95). Opened by a click, which
+    /// has no momentum, so nothing past its edge and back (WWDC18 803; at 0.85 a 400 px card
+    /// went 2.4 px past its edge: a faint wobble at its bottom).
+    pub const SPRING_OPEN: (f32, f32) = (19.5, 0.95);
+    /// Closing and quick moves (the switch's knob): settled in ~200 ms, no overshoot. Exits run
+    /// faster than entries.
     pub const SPRING_CLOSE: (f32, f32) = (30.0, 0.95);
-    /// Something appearing: critically damped, there in ~70 ms, no overshoot (fast enough to
-    /// read as instant, soft enough not to pop).
+    /// Something appearing: critically damped, 90 % there in ~65 ms and settled in ~110 ms, no
+    /// overshoot (fast enough to read as instant, soft enough not to pop).
     pub const SPRING_SHOW: (f32, f32) = (60.0, 1.0);
-    /// Small UI elements (a press springing back, a swiped card returning): snappy, barely
-    /// any overshoot.
+    /// A gesture let go with momentum (a swiped card flying out or coming back): snappy, 0.5 %
+    /// overshoot. Never for a tap: taps have no momentum to reward.
     pub const SPRING_SNAP: (f32, f32) = (24.0, 0.86);
+    /// A wheel notch or a key scrolling a list: critically damped, so it stops where it is
+    /// going, never past it and back (a scroll that wobbles at its stop reads as jelly); ~0.2 s.
+    /// A touchpad and a dragged scrollbar move the list 1:1 instead (`El::glide`).
+    pub const SPRING_SCROLL: (f32, f32) = (30.0, 1.0);
     /// The workspace pill's edge facing the move (ii's stretch): settled in ~0.11 s.
     pub const SPRING_LEAD: (f32, f32) = (60.0, 1.0);
     /// The workspace pill's other edge, following: ~0.15 s.
     pub const SPRING_TRAIL: (f32, f32) = (45.0, 1.0);
+    /// The island changing shape (and what lies beside it moving with it): quick and done,
+    /// 90 % in ~85 ms and within half a pixel of a small change in ~120 ms, 0.45 % past its
+    /// size and back (under a pixel on the widest pop-up), so it ends crisply instead of
+    /// creeping. Critically damped (26, 1) its edge crept a pixel every few frames for a
+    /// quarter second after its content had settled, which read as lag; (15.7, 0.88) crept for
+    /// 20 frames (recordings 2026-11-26). Its content does not ride it: the old fades out
+    /// in `MORPH_OUT`, the new in over `MORPH_IN` after `MORPH_WAIT`.
+    /// A new wallpaper fading in over the old (macOS's desktop picture change).
+    pub const WALLPAPER_FADE: f32 = 0.6;
+    /// A status glyph arriving for a new state (SF Symbols' replace with its bounce, the pick
+    /// 2026-11-27): it grows in from half size just past its size and settles.
+    pub const SPRING_SYMBOL: (f32, f32) = (30.0, 0.62);
+    /// A glyph's wiggle (SF Symbols' wiggle: the bell on a new notification), turned
+    /// `WIGGLE_TURN` degrees and swinging back to rest.
+    pub const SPRING_WIGGLE: (f32, f32) = (34.0, 0.22);
+    pub const WIGGLE_TURN: f32 = 16.0;
+    /// Wi-Fi connecting: its bars light one after another, this long each (SF Symbols'
+    /// variable colour).
+    pub const WIFI_STEP: f32 = 0.09;
+    pub const SPRING_MORPH: (f32, f32) = (38.0, 0.86);
+    /// The island's old content fading out as its shape changes: gone before the moving edge
+    /// would cut it.
+    pub const MORPH_OUT: f32 = 0.07;
+    /// The island's new content fading in, once its shape is under way (`MORPH_WAIT`).
+    pub const MORPH_IN: f32 = 0.10;
+    /// How long the island's new content waits for its shape to start opening: less than
+    /// `MORPH_OUT`, so the two overlap and the pill is never empty (at 60 ms after an 80 ms
+    /// fade-out it was empty for a frame or two, a recording 2026-11-26).
+    pub const MORPH_WAIT: f32 = 0.045;
+    /// How long what the island covered waits to come back once a moment ends: until the island
+    /// has shrunk (~97 % of `SPRING_MORPH`) into its resting room, so the two never overlap
+    /// (back at once, the weather pill lay over the shrinking island for ten frames); then it
+    /// grows and fades in over `MORPH_IN`, and it went away over `MORPH_OUT`.
+    pub const MORPH_BACK: f32 = 0.12;
     /// The state layer easing in and out.
     pub const HOVER_IN: f32 = 0.07;
+    /// A timer's ring stepping each second: most of the second, so it reads as running down.
+    pub const COUNTDOWN: f32 = 0.9;
     pub const HOVER_OUT: f32 = 0.12;
-    /// A wheel notch's smooth scroll: most of it within ~120 ms.
-    pub const GLIDE_SCROLL: f32 = 26.0;
-    /// A slider's fill following a new value: ~90 % of the way in 120 ms.
-    pub const GLIDE_SLIDER: f32 = 19.0;
-    /// One breath of a pulsing icon (charging, connecting).
-    pub const BREATH: f32 = 1.6;
-    /// Where in an opening panel's progress its content fades in: once the shape has clearly
-    /// started growing.
-    pub const FADE_IN: (f32, f32) = (0.05, 0.55);
-    /// A closing panel's content, and a sheet's both ways: out early, so an empty card never
-    /// shrinks with stale content in it.
-    pub const FADE_LATE: (f32, f32) = (0.4, 0.9);
-    /// A closing panel's box: goes with its content instead of lingering faintly after it.
-    pub const FADE_BOX: (f32, f32) = (0.4, 1.0);
+    /// What the island's card adds under its pill's row coming in as the card grows (seconds):
+    /// at once it was cut by the card's growing edge, square through its round corners (a
+    /// screenshot 2026-11-24); slower, the card was empty glass first.
+    pub const CARD_BODY_IN: f32 = 0.12;
+    /// How long what the island's card adds waits for the card to start opening (over half
+    /// its way on `SPRING_OPEN`; a third, the picture was still cut for two frames): shown from the first frame, the screenshot was sliced square
+    /// by the card's small growing edge (filmed 2026-11-26).
+    pub const CARD_BODY_WAIT: f32 = 0.08;
+    /// What the island's card adds, gone as the card heads back: before its shrinking edge
+    /// would cut it (over `CARD_BODY_IN` the picture was still there, sliced, halfway back).
+    pub const CARD_BODY_OUT: f32 = 0.07;
+    /// How long a closed panel's surface stays for its card to shrink back into the button
+    /// The longest a panel's surface stays when another panel takes its place: it goes as soon
+    /// as the new one shows (`App::handing`); this only covers a new one that never comes.
+    pub const PANEL_HANDOVER: Duration = Duration::from_millis(300);
+    /// (SPRING_CLOSE has settled by then); it takes no input meanwhile.
+    pub const PANEL_GONE: Duration = Duration::from_millis(260);
+    /// A panel grows from a small pill where its top meets the bar (w, h): as wide as the
+    /// button that opened it, or this wide when opened by a key.
+    pub const PANEL_SEED: (f32, f32) = (48.0, 8.0);
 
     // Times that are not motion, so `[motion]` leaves them alone: how long something stays
     // to be read, how a gesture is recognised, how a level meter follows sound.
@@ -398,6 +531,9 @@ pub mod tok {
     pub const HOLD_FLASH: Duration = Duration::from_millis(2200);
     /// A flash with a file name to read (a recording saved).
     pub const HOLD_FLASH_LONG: Duration = Duration::from_millis(4000);
+    /// The pointer leaving an expanded pop-up's island and card: it closes after this, so
+    /// crossing from the island to its card does not close it on the way.
+    pub const EXPAND_GRACE: Duration = Duration::from_millis(250);
     /// A level change's OSD.
     pub const HOLD_OSD: Duration = Duration::from_millis(1400);
     /// An event's OSD (a title and a line to read): twice a level's.
@@ -440,10 +576,21 @@ pub mod tok {
     pub const ICON_HERO: f32 = 40.0;
     /// The weather panel's condition, beside the temperature it goes with.
     pub const ICON_DISPLAY: f32 = 52.0;
+    /// The weather's illustrated icons (Meteocons draw inside a margin of their square, so
+    /// they take a larger square than a glyph for the same weight): in a list row, and the
+    /// weather card's own.
+    pub const WEATHER_ICON: f32 = 30.0;
+    pub const WEATHER_HERO: f32 = 84.0;
+    /// In the bar, beside the temperature.
+    pub const WEATHER_BAR: f32 = 24.0;
 }
 
-pub const MEDIUM: font::Weight = font::Weight::Medium;
-pub const SEMIBOLD: font::Weight = font::Weight::Semibold;
+/// A font weight (CSS / OpenType numbers: 400 regular, 500 medium, 600 semibold, 700 bold).
+pub type Weight = u16;
+/// Text's own weight, like the lock screen's: the regular weight looked thin and grainy at
+/// bar sizes (design call, 2026-11-13). Headings go to Semibold.
+pub const MEDIUM: Weight = 500;
+pub const SEMIBOLD: Weight = 600;
 
 #[cfg(test)]
 mod tests {
@@ -462,7 +609,7 @@ mod tests {
                 tok::R_ROW(),
                 tok::R_CONTROL()
             ],
-            [24.0, 12.0, 4.0, 10.0, 8.0]
+            [24.0, 12.0, 4.0, 12.0, 8.0]
         );
         assert_eq!(
             usable_scale(crate::config::Config::default().look.radius.unwrap_or(1.0)),
@@ -481,18 +628,44 @@ mod tests {
     }
 
     #[test]
+    fn the_type_ramp_sets_each_size() {
+        // Apple's line heights on the ramp's own steps.
+        for (px, lh) in [
+            (text::CAPTION, 14.0),
+            (text::SMALL, 15.0),
+            (text::BODY, 16.0),
+            (text::HEADING, 22.0),
+            (text::HERO, 168.0),
+        ] {
+            assert_eq!(text::line(px), lh, "{px}");
+            assert_eq!(text::run("12:30", px, MEDIUM).line_height(), lh, "{px}");
+        }
+        // Between and beyond the steps, never a looser line than 1.3 nor tighter than solid.
+        for px in [8.0, 14.0, 20.0, 40.0, 100.0, 200.0] {
+            let lh = text::line(px);
+            assert!(lh >= px && lh <= (px * 1.3).ceil(), "{px}: {lh}");
+        }
+        // Tracking: open small, none at 12, tighter as type grows, levelling off.
+        assert!(text::tracking(text::CAPTION) > 0.0);
+        assert!(text::tracking(text::SMALL).abs() < 0.001);
+        let mut last = f32::MAX;
+        for px in [11.0, 12.0, 13.0, 17.0, 32.0, 48.0, 168.0] {
+            let t = text::tracking(px);
+            assert!(t < last && t > -0.023, "{px}: {t}");
+            last = t;
+        }
+    }
+
+    #[test]
     fn motion_tokens_keep_their_values() {
-        assert_eq!(tok::SPRING_OPEN, (19.5, 0.85));
+        assert_eq!(tok::SPRING_OPEN, (19.5, 0.95));
         assert_eq!(tok::SPRING_CLOSE, (30.0, 0.95));
         assert_eq!(tok::SPRING_SHOW, (60.0, 1.0));
         assert_eq!(tok::SPRING_SNAP, (24.0, 0.86));
+        assert_eq!(tok::SPRING_SCROLL, (30.0, 1.0));
         assert_eq!(tok::SPRING_LEAD, (60.0, 1.0));
         assert_eq!(tok::SPRING_TRAIL, (45.0, 1.0));
         assert_eq!((tok::HOVER_IN, tok::HOVER_OUT), (0.07, 0.12));
-        assert_eq!(
-            (tok::GLIDE_SCROLL, tok::GLIDE_SLIDER, tok::BREATH),
-            (26.0, 19.0, 1.6)
-        );
         assert_eq!(tok::HOLD_FLASH.as_millis(), 2200);
         assert_eq!(tok::HOLD_FLASH_LONG.as_millis(), 2200 + 1800);
         assert_eq!(tok::HOLD_OSD.as_millis(), 1400);

@@ -1,8 +1,8 @@
 //! The bar from the keyboard (`kestrel focus bar`), as GNOME's Ctrl+Alt+Tab and KDE's
 //! "Activate panel" do it: the bar takes the keyboard with its first button lit, the arrows
 //! (and Tab) move along it, Enter or Space presses the one lit (a panel opens and takes the
-//! keyboard), Esc gives the keyboard back to the app in use. The bar's buttons are the kit's
-//! controls, so this is the same focus as in the panels: `ui::focus`, scoped to the bar.
+//! keyboard), Esc gives the keyboard back to the app in use. The bar is on kestrel's own core:
+//! its view state keeps the keyboard's place (`render::Bars::focus`).
 
 use super::*;
 
@@ -25,13 +25,9 @@ impl App {
         let Some(o) = self.output(id) else {
             return closed;
         };
-        let first = Task::Iced(iced_runtime::task::effect(iced_runtime::Action::widget(
-            iced::advanced::widget::operation::scope(
-                shell::bar::root(o),
-                crate::ui::focus::first(),
-            ),
-        )));
-        Task::batch([closed, first])
+        let bar = o.bar;
+        self.bar_host.focus(bar, Some(None));
+        closed
     }
 
     /// The bar gives the keyboard back; its lit button goes out.
@@ -39,12 +35,9 @@ impl App {
         let Some(o) = self.bar_keys.take().and_then(|id| self.output(id)) else {
             return Task::none();
         };
-        Task::Iced(iced_runtime::task::effect(iced_runtime::Action::widget(
-            iced::advanced::widget::operation::scope(
-                shell::bar::root(o),
-                iced::advanced::widget::operation::focusable::unfocus::<()>(),
-            ),
-        )))
+        let bar = o.bar;
+        self.bar_host.focus(bar, None);
+        Task::none()
     }
 
     /// A key while the bar has the keyboard (None: Esc, or a click). Along the bar only: Tab
@@ -63,7 +56,9 @@ impl App {
             Key::BackTab | Key::Left | Key::Up => Key::Left,
             _ => return Task::none(),
         };
-        panels::focus_step(shell::bar::root(o), k)
+        let bar = o.bar;
+        self.bar_host.focus(bar, Some(Some(k == Key::Right)));
+        Task::none()
     }
 
     /// The bar surface has the keyboard exactly while the bar is being used from it and no

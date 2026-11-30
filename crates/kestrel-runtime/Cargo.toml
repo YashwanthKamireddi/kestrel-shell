@@ -1,0 +1,17 @@
+[package]
+name = "kestrel-runtime"
+description = "kestrel's Wayland client loop: surfaces, input, outputs, the session lock, tasks and subscriptions (no toolkit)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+# The Wayland side, as the shell already used it (the versions in Cargo.lock).
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }
+wayland-client = "0.31"
+calloop = "0.14"
+calloop-wayland-source = "0.4"
+# Tasks and subscriptions run on tokio, the shell's one async runtime.
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+futures = "0.3"
+log = "0.4"

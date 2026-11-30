@@ -26,14 +26,28 @@ New code follows it; code that doesn't is a bug.
 ├─────────────────────────────────────────────────────────────────┤
 │ Shell             kestrel (bin)        src/shell/*              │  surfaces, bar, panels host
 ├─────────────────────────────────────────────────────────────────┤
-│ Component kit     src/ui, src/theme    widgets, tokens, motion  │  depends on iced
+│ Component kit     src/ui, src/theme    widgets, tokens, motion  │  on kestrel-ui
 ├─────────────────────────────────────────────────────────────────┤
-│ Services          crates/kestrel-services                       │  no UI, no iced
+│ Services          crates/kestrel-services                       │  no UI
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-Dependencies only point down. `kestrel-services` never imports iced or anything visual;
+Dependencies only point down. `kestrel-services` never imports anything visual;
 the kit (`src/ui`, `src/theme`) never imports a service.
+
+`crates/kestrel-scene`: the motion maths (springs, curves, the frame clock, `[motion]` and game
+mode), used by the shell through `src/motion.rs`, and the Phase 4 groundwork not yet used by the
+shell: a retained layer scene and a render thread that plays committed animations while the
+logic thread is busy. No iced, no services, no tokens (the shell passes its `tok::SPRING_*`).
+
+`crates/kestrel-video`: live wallpaper video (docs/LIVE-WALLPAPER.md): containers read in pure
+Rust, pictures decoded by the GPU through VA-API (cros-codecs) on a decode thread of their own,
+handed out as DMA-BUFs that `kestrel-scene::gpu::dmabuf` imports into EGL without a copy
+(animated GIFs: decoded by the CPU through the same player and clock, uploaded as textures). No
+UI, no Wayland. The shell plays a video, GIF or shader wallpaper through it:
+`kestrel-scene::live` (each screen's wallpaper surface on a thread of its own), `render::Lives` and `app::live` (players,
+pause policy, `kestrel wallpaper`); the picker lists Wallpaper Engine's and Lively's libraries
+through `services::wallpapers`.
 
 ### Services (`crates/kestrel-services`)
 
@@ -93,7 +107,15 @@ not enabled, and its subscription is never created.
   "read again", and the service re-reads the whole object from its source, so a dropped or
   reordered signal cannot leave a wrong value on screen.
 - Module `update` and `view` run inside a guard: a panic disables that module, logs it, and shows
-  a notification; the rest of the shell continues.
+  a notification; the rest of the shell continues. Every surface's view, measure and commit
+  (panels, banners, the pop-up, Settings, the bars, the stills, the prompt's window) runs under
+  `guard::surface`: a panic keeps what that surface showed and is reported once. A render
+  thread that panics ends alone, takes no more commits, and its host starts the surface again
+  (`render::revive`, at most 5 times a minute per kind); a thread that stops draining has its
+  queue bounded (`MAX_PENDING` in kestrel-scene's thread.rs) and is ended and restarted.
+- GPU resets: contexts are made robust where EGL offers it (`EGL_EXT_create_context_robustness`,
+  lose-context-on-reset, as KWin); each GPU frame checks `glGetGraphicsResetStatus`, and a reset
+  sends every surface to the CPU while a new root context is made, then back to the GPU.
 - No `unwrap()`/`expect()` on anything that can fail at runtime. Errors are values; services log
   and retry with backoff.
 - Every service stream runs under `stream::forever`, a small supervisor with a stable name per
@@ -105,11 +127,14 @@ not enabled, and its subscription is never created.
 - What must never die lives apart (Phase 3): the system prompts (polkit passwords, Wi-Fi
   secrets, Bluetooth pairing) are `kestrel prompt` (`src/prompt.rs`, kestrel-prompt.service),
   showing the same `panels::auth` component in a window of its own; the shell registers those
-  agents only when `KESTREL_SEPARATE_PROMPTS` is unset (the rig). The lock screen in use is
-  hyprlock, started by hypridle on session lock; kestrel's own, `kestrel lock` (`src/lock/`,
-  docs/LOCK.md), is built and unit-tested but not switched to yet: a process of its own on
-  ext-session-lock-v1 (the compositor keeps the session locked if it dies) with PAM. Night light (hyprsunset) runs as a transient user
-  service of its own (`services::systemd::run_service`), never as kestrel's child.
+  agents only when `KESTREL_SEPARATE_PROMPTS` is unset (the rig). The lock screen is
+  `kestrel lock` (`src/lock/`, docs/LOCK.md): a process of its own on ext-session-lock-v1 (the
+  compositor keeps the session locked if it dies) with PAM, started by the idle manager on
+  session lock. The idle manager is hypridle today; kestrel's own, `kestrel idle` (`src/idle/`,
+  kestrel-idle.service, docs/IDLE.md), is built and unit-tested but not switched to yet: it
+  starts the lock as a transient unit of its own, never as its child. Night light (hyprsunset)
+  runs as a transient user service of its own (`services::systemd::run_service`), never as
+  kestrel's child.
 - Talk, don't spawn (Phase 4): services are reached through their own APIs. Hyprland's
   sockets (and hyprsunset's), D-Bus (systemd, dconf, fwupd, logind, UDisks…), PipeWire
   (`services::pipewire`), the PulseAudio protocol (sounds through the sample cache, the
@@ -127,14 +152,32 @@ not enabled, and its subscription is never created.
 - A panel shows complete on its first frame: no loading sweeps, no fade-ins; data a panel needs
   is kept or read before it opens.
 - Hyprland requests that must land with a frame (blur region) ride that frame's commit.
+- Memory: every cache has a bound in bytes (or a small count), never "for the session";
+  what comes from outside is kept at the size it is drawn (a notification's pixels at
+  `IMAGE_MAX`). Under memory pressure (systemd's protocol, `services::pressure`) caches keep
+  only what is on screen and free memory goes back to the system (`malloc_trim`), as
+  systemd's own daemons do. glibc is held to two arenas and a fixed mmap threshold
+  (`main.rs`, `memory_policy`).
 
+- Views are built once per turn of the loop, not per message (Zed GPUI's invalidator): `update`
+  only changes state and marks what it touched (`App::dirty`, by kind of surface: `Touched`);
+  `sync` (`Application::on_sync`) then builds and commits only the views marked. A surface's
+  own view state (hover, press, focus, scroll) marks that surface alone, and only when it
+  really changed (`Ui::pointer_move` says so): a pointer moving over nothing builds nothing.
+  An unknown or new message touches everything, so no view goes stale by being forgotten;
+  frequent ones narrow it (`Second`, `System`, a window retitled in `Hypr`).
 - Animation ticks follow the compositor's frame callbacks; nothing animates while idle.
-- An animation that starts from nothing on screen gets its first step as a message
-  (`update`: `Task::done(Message::Frame)`) — a frame callback only follows a drawn change, so a
-  spring from 0 never moved. Anything moving per frame (springs, visualiser) goes through
-  `animating()` and `tick`, never a 16 ms timer (it drifts against vsync).
+- Motion runs on each surface's render thread, stepped by that surface's frame callbacks
+  (`kestrel-scene`'s `next_frame`) to the time the frame will be shown (`pace::Pacer`), never by
+  a timer on the UI thread (a timer drifts against vsync). The render thread takes what was
+  committed after the frame's go-ahead, right before drawing. The UI thread only sends targets;
+  a value that follows a live source (the visualiser's bars) is a `Driver` the render thread
+  steps itself. Known exception: the wallpaper's cross-fade sets the compositor's opacity from
+  an 8 ms timer for its one second (`App::wallpaper_fade_frame`); moving it onto the still
+  surface's frame callbacks is open.
 - No polling for something that announces itself: deadlines are one wake at the earliest
-  (`subs::at`), a process's end is its pidfd, devices are inotify, Hyprland is its event socket
+  (`subs::at`), a process's end is its pidfd, devices and the icon and application folders
+  are inotify (`services::stale`), Hyprland is its event socket
   (a burst read once, 8 ms after its first event).
 - Static surfaces (wallpaper, frame) skip redraws (`redraw_key`); surfaces are never resized per
   frame.
@@ -147,8 +190,9 @@ not enabled, and its subscription is never created.
 ignored. `~/.config/kestrel/init.lua` (`src/lua.rs`) sets the bar layout on top of it and defines
 widgets: named bar items whose `update` returns text and an icon, with an optional `click`;
 handlers for shell events (`kestrel.on`: workspace, window, notification, media, device,
-power, battery), sent only when the thing really changes; and moments in the island
-(`kestrel.island{}`).
+power, battery, wallpaper), sent only when the thing really changes; moments in the island
+(`kestrel.island{}`); and the live wallpaper's commands (`kestrel.wallpaper.pause/play/toggle`,
+and `status()`, read from the state the shell last published, never by asking the UI thread).
 
 In `config.toml`, `[bar] groups = [["privacy", "status", "power"]]` decides which neighbouring
 modules share a pill, and `[modules.<id>]` adds mouse actions to a module (`right`, `middle`,
@@ -198,6 +242,11 @@ Nothing is installed that fails it. GUI changes are tested in the rig (`tools/ri
   on screen 12 ms idle / 22 ms at 92 % CPU); no GPUI or bare-metal rewrite. A GPU renderer stays
   possible later as a backend change (panels are written against iced, not tiny-skia).
 - 2026-11-15: one design kit, enforced by a lint ratchet (docs/DESIGN.md).
+- 2026-11-22: no toolkit. iced and the vendored iced_layershell, iced_tiny_skia and softbuffer
+  are gone: `crates/kestrel-runtime` owns the Wayland connection (layer surfaces, windows,
+  session lock surfaces, keyboard, pointer, outputs) and runs the app's update loop with its
+  tasks and subscriptions on tokio; every surface is drawn by kestrel-scene from kestrel-ui
+  views or still pictures.
 
 ## The core after Phase 2 (2026-11-16)
 
@@ -209,10 +258,12 @@ Nothing is installed that fails it. GUI changes are tested in the rig (`tools/ri
 | `surfaces.rs` | each output's surfaces, input regions and keyboard, the panel's own surface |
 | `panel_flow.rs` | opening, switching and closing panels and Settings |
 | `alerts.rs` | notifications, kestrel's own entries, the island card, OSD, flashes, expiry |
+| `clocks.rs` | the timer, stopwatch and alarms: asked for, kept, rung (their arithmetic is `src/clocks.rs`) |
 | `wallpaper.rs` | reading, caching and handing back the wallpaper |
-| `frames.rs` | which springs move, stepping them, the visualiser |
+| `frames.rs` | whether the visualiser shows and dances (its bars move on the render thread: `render::vis`) |
 | `commands.rs` | IPC commands and game mode |
 | `system.rs` | readings turned into what is shown: colours, schedules, privacy, audio, DDC |
+| `power_source.rs` | power by source: each source's power mode and brightness, power saver at a charge |
 | `reload.rs` | applying a changed config.toml or init.lua |
 | `listen.rs` | the subscriptions (every service under `stream::forever`) |
 | `dispatch.rs` + `dispatch/` | every message routed to its domain: services, agents, outputs, panels, config (the router's match has no wildcard, so the compiler catches an unrouted message) |

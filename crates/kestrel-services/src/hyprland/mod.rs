@@ -27,7 +27,11 @@ pub struct Window {
     pub address: String,
     pub class: String,
     pub title: String,
+    /// Its workspace's id; 0 on a special workspace (`special`).
     pub workspace: i32,
+    /// The special workspace it is on ("special:special", the scratchpad), else empty.
+    /// Hyprland names special workspaces and gives them no id.
+    pub special: String,
     /// 0 = focused now; higher = longer ago.
     pub focus: i32,
     /// Position and size on its monitor, in logical pixels.
@@ -38,6 +42,8 @@ pub struct Window {
     /// Its monitor's logical size.
     pub screen: (f32, f32),
     pub floating: bool,
+    /// Pinned: shown on every workspace, over the others.
+    pub pinned: bool,
     /// 0 normal, 1 maximized, 2 fullscreen (it covers the others on its workspace).
     pub fullscreen: u8,
 }
@@ -58,6 +64,8 @@ pub struct State {
     /// The screen is being recorded or shared (a capture that has lasted over a second, so a
     /// screenshot does not count). From Hyprland's `screencast` events.
     pub screencast: bool,
+    /// A monitor shows a copy of another (a mirror: a projector, a shared screen).
+    pub mirrored: bool,
     /// The file a running wf-recorder is writing (shown when it stops).
     pub recording: Option<String>,
     /// When that recorder started (its process's start), for the bar's timer.
@@ -69,6 +77,17 @@ pub struct State {
     pub captured_at: Option<std::time::SystemTime>,
     /// The keyboard layout in use ("English (US)"); empty until known.
     pub layout: String,
+    /// The namespaces of the layer surfaces mapped now ("kestrel-panel"…): what the compositor
+    /// shows, so the shell can wait until one of its own is really gone.
+    pub layers: Vec<String>,
+    /// Each monitor's top-left corner in the compositor's layout (logical pixels), by name:
+    /// where a place on that monitor is for tools that take layout coordinates (wf-recorder).
+    pub origins: Vec<(String, (f32, f32))>,
+    /// Each monitor's scale (buffer pixels per logical pixel), by name.
+    pub scales: Vec<(String, f32)>,
+    /// The special workspace (the scratchpad: "special:special") shown over each monitor's
+    /// own, by monitor name; only monitors showing one.
+    pub special: Vec<(String, String)>,
 }
 
 impl State {
@@ -97,6 +116,8 @@ struct JWorkspace {
 struct JRef {
     #[serde(default)]
     id: i32,
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +128,9 @@ struct JMonitor {
     focused: bool,
     #[serde(rename = "activeWorkspace", default)]
     active: JRef,
+    /// The special workspace shown over it (the scratchpad), no name when none.
+    #[serde(rename = "specialWorkspace", default)]
+    special: JRef,
 }
 
 #[derive(Deserialize, Default)]
@@ -141,6 +165,22 @@ struct JMonitorId {
     scale: f32,
     #[serde(default)]
     transform: i32,
+    #[serde(default)]
+    disabled: bool,
+    /// The monitor it shows a copy of (Hyprland's id, or "none").
+    #[serde(rename = "mirrorOf", default)]
+    mirror_of: String,
+}
+
+impl JMonitorId {
+    fn mirrors(&self) -> bool {
+        !self.mirror_of.is_empty() && self.mirror_of != "none"
+    }
+}
+
+/// A special workspace's name ("special:special", the scratchpad).
+fn is_special(name: &str) -> bool {
+    name.starts_with("special")
 }
 
 fn one() -> f32 {
@@ -165,24 +205,70 @@ struct JClient {
     #[serde(default)]
     floating: bool,
     #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
     fullscreen: u8,
     #[serde(default)]
     monitor: i32,
 }
 
 /// A fresh snapshot (window positions change without an event, e.g. on resize).
+/// The namespaces in `j/layers` (monitor → levels → surfaces).
+fn layer_names(raw: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = v
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter_map(|mon| mon.get("levels")?.as_object())
+        .flat_map(|levels| levels.values())
+        .filter_map(|level| level.as_array())
+        .flatten()
+        .filter_map(|l| l.get("namespace")?.as_str().map(String::from))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Hyprland's state read now through its request socket. What only the event socket knows
+/// (a recorder, the screen being shared, the last capture, the keyboard layout) is not in it:
+/// a holder of a fuller state keeps those (`State::with_events_of`).
 pub async fn snapshot() -> Option<State> {
     read_state().await.ok()
 }
 
+impl State {
+    /// This state (read through the request socket: `snapshot`) with what only the event
+    /// socket knows taken from `known`, the last full state: applied as it was, a snapshot
+    /// said no recorder, and the shell announced a recording still running as saved (a
+    /// recording 2026-11-26: the overview opened during one).
+    #[must_use]
+    pub fn with_events_of(mut self, known: &State) -> State {
+        self.screencast = known.screencast;
+        self.recording.clone_from(&known.recording);
+        self.recording_pid = known.recording_pid;
+        self.recording_since = known.recording_since;
+        self.captured_at = known.captured_at;
+        self.layout.clone_from(&known.layout);
+        self
+    }
+}
+
 async fn read_state() -> anyhow::Result<State> {
-    // The four asked at once (each its own connection), not one after another.
-    let (ws_raw, clients_raw, mons_raw, win_raw) = tokio::join!(
+    // Asked at once (each its own connection), not one after another.
+    let (ws_raw, clients_raw, mons_raw, win_raw, layers_raw) = tokio::join!(
         request("j/workspaces"),
         request("j/clients"),
-        request("j/monitors"),
+        // Every monitor, so one showing a copy of another (a mirror) is seen; the off and
+        // mirroring ones are left out below, as `j/monitors` leaves them.
+        request("j/monitors all"),
         request("j/activewindow"),
+        request("j/layers"),
     );
+    let layers = layers_raw.ok().map(|r| layer_names(&r)).unwrap_or_default();
     let ws: Vec<JWorkspace> = serde_json::from_str(&ws_raw?)?;
     let clients: Vec<JClient> = serde_json::from_str(&clients_raw?).unwrap_or_default();
     // Per workspace: the class of the window focused most recently (lowest history id).
@@ -195,8 +281,17 @@ async fn read_state() -> anyhow::Result<State> {
             .unwrap_or_default()
     };
     let mons_raw = mons_raw?;
-    let mons: Vec<JMonitor> = serde_json::from_str(&mons_raw)?;
-    let mon_ids: Vec<JMonitorId> = serde_json::from_str(&mons_raw)?;
+    let all: Vec<JMonitorId> = serde_json::from_str(&mons_raw)?;
+    let mirrored = all.iter().any(|m| !m.disabled && m.mirrors());
+    // The monitors with a picture of their own (the same entries, in the same order).
+    let own = |m: &JMonitorId| !m.disabled && !m.mirrors();
+    let mons: Vec<JMonitor> = serde_json::from_str::<Vec<JMonitor>>(&mons_raw)?
+        .into_iter()
+        .zip(&all)
+        .filter(|(_, m)| own(m))
+        .map(|(j, _)| j)
+        .collect();
+    let mon_ids: Vec<JMonitorId> = all.into_iter().filter(own).collect();
     let win: JWindow = serde_json::from_str(&win_raw?).unwrap_or_default();
     let mut workspaces: Vec<Workspace> = ws
         .into_iter()
@@ -209,7 +304,10 @@ async fn read_state() -> anyhow::Result<State> {
         })
         .collect();
     workspaces.sort_by_key(|w| w.id);
-    let fullscreen = if win.fullscreen > 0 {
+    // Fullscreen only (2, or 3: fullscreen while also maximized): a maximized window (1)
+    // leaves the bar showing, and counted as fullscreen it hid the island's live timer and
+    // stopped its seconds (a report 2026-11-26: the timer froze, then jumped).
+    let fullscreen = if win.fullscreen >= 2 {
         mon_ids
             .iter()
             .filter(|m| m.id == win.monitor)
@@ -220,7 +318,8 @@ async fn read_state() -> anyhow::Result<State> {
     };
     let mut windows: Vec<Window> = clients
         .iter()
-        .filter(|c| c.workspace.id > 0)
+        // Special workspaces' windows too (the scratchpad: a name, no id).
+        .filter(|c| c.workspace.id > 0 || is_special(&c.workspace.name))
         .map(|c| {
             // Logical monitor box (rotated monitors swap width and height).
             let m = mon_ids.iter().find(|m| m.id == c.monitor);
@@ -237,7 +336,12 @@ async fn read_state() -> anyhow::Result<State> {
                 address: c.address.clone(),
                 class: c.class.clone(),
                 title: c.title.clone(),
-                workspace: c.workspace.id,
+                workspace: c.workspace.id.max(0),
+                special: if is_special(&c.workspace.name) {
+                    c.workspace.name.clone()
+                } else {
+                    String::new()
+                },
                 focus: c.focus,
                 x: c.at.0 - mx,
                 y: c.at.1 - my,
@@ -245,6 +349,7 @@ async fn read_state() -> anyhow::Result<State> {
                 h: c.size.1,
                 screen: (mw, mh),
                 floating: c.floating,
+                pinned: c.pinned,
                 fullscreen: c.fullscreen,
             }
         })
@@ -264,11 +369,26 @@ async fn read_state() -> anyhow::Result<State> {
         window_address: win.address,
         fullscreen,
         screencast: false,
+        mirrored,
         recording: None,
         recording_since: None,
         recording_pid: None,
         captured_at: None,
         layout: String::new(),
+        layers,
+        origins: mon_ids
+            .iter()
+            .map(|m| (m.name.clone(), (m.x, m.y)))
+            .collect(),
+        scales: mon_ids
+            .iter()
+            .map(|m| (m.name.clone(), if m.scale > 0.0 { m.scale } else { 1.0 }))
+            .collect(),
+        special: mons
+            .iter()
+            .filter(|m| is_special(&m.special.name))
+            .map(|m| (m.name.clone(), m.special.name.clone()))
+            .collect(),
     })
 }
 
@@ -297,6 +417,15 @@ fn recorder_running() -> Option<(u32, String, Option<std::time::SystemTime>)> {
     Some((pid, file, since))
 }
 
+/// `recorder_running` on the blocking pool: it reads every process's `comm` in /proc
+/// (hundreds of files), which held one of the runtime's two workers while it ran.
+async fn find_recorder() -> Option<Recorder> {
+    tokio::task::spawn_blocking(recorder_running)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// How long a capture lasts before the bar says the screen is being recorded.
 const CAST_AFTER: std::time::Duration = std::time::Duration::from_millis(600);
 /// How long a capture must stay off before the bar stops saying so.
@@ -312,14 +441,25 @@ fn relevant(event: &str) -> bool {
             | "moveworkspacev2"
             | "focusedmonv2"
             | "activewindowv2"
-            | "windowtitlev2"
             | "openwindow"
             | "closewindow"
             | "movewindowv2"
+            // A window floated, tiled or pinned: what its actions offer (Float or Tile, Pin or
+            // Unpin) follows it.
+            | "changefloatingmode"
+            | "pin"
             | "fullscreen"
             | "monitoraddedv2"
             | "monitorremovedv2"
+            // A monitor rule applied (a mirror set or ended from the config).
+            | "configreloaded"
             | "renameworkspace"
+            // The layer list (`State::layers`): what waits for a kestrel panel to be really
+            // gone (`App::after_close`: a capture, a window focused from a panel) was read once
+            // right after the close and, if that was too early, never again until some other
+            // event came.
+            | "openlayer"
+            | "closelayer"
     )
 }
 
@@ -329,11 +469,11 @@ fn relevant(event: &str) -> bool {
 /// every workspace switch blanked the layout and dropped the recording indicator for a frame,
 /// and the recorder's end and the capture timer forgot the last screenshot's time.
 #[derive(Default)]
-struct Extra {
-    casting: bool,
-    recorder: Option<(u32, String, Option<std::time::SystemTime>)>,
-    captured: Option<std::time::SystemTime>,
-    layout: String,
+pub(crate) struct Extra {
+    pub(crate) casting: bool,
+    pub(crate) recorder: Option<Recorder>,
+    pub(crate) captured: Option<std::time::SystemTime>,
+    pub(crate) layout: String,
 }
 
 impl Extra {
@@ -348,39 +488,303 @@ impl Extra {
     }
 }
 
-/// Reads the state, sends it with what only the events know, and keeps what was sent as
-/// `last` (the quick workspace update starts from it).
-async fn publish(
-    out: &mut futures::channel::mpsc::Sender<State>,
-    extra: &Extra,
-    last: &mut Option<State>,
-) {
-    match read_state().await {
-        Ok(s) => {
-            let s = extra.decorate(s);
-            *last = Some(s.clone());
-            let _ = out.send(s).await;
+/// A running recorder: its process, the file it writes, and when it started.
+pub(crate) type Recorder = (u32, String, Option<std::time::SystemTime>);
+
+/// What the tracker wants done (the driver does it; the simulation does it in its world).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Do {
+    /// Send this state now.
+    Send(Box<State>),
+    /// Read the state, then hand it to `Tracker::read`.
+    Read,
+    /// Look for a running recorder, then hand it to `Tracker::recorder_found`.
+    FindRecorder,
+}
+
+/// The event socket's logic, with no IO and no clock of its own (sans-IO, ROADMAP-v3 phase 2):
+/// event lines, state reads and time come in; states to send and things to read go out. The
+/// driver (`stream`) does the reading; the simulation (`sim::hyprland`) drives it in a world.
+///
+/// - A burst of events (a window moved: several at once) is read once, a moment after its
+///   first event (`BURST`).
+/// - A workspace switch is said at once from the event itself, on the last state sent (the
+///   read takes tens of milliseconds): the bar's highlight moves as the switch begins.
+/// - A recorder (wf-recorder) shows the moment it starts and goes the moment its process ends.
+///   Anything else that captures (a screen share) shows once it has lasted `CAST_AFTER` (a
+///   screenshot never does) and goes once it has been off for `CAST_OFF` (captures flip on
+///   and off as the screen changes).
+/// - The keyboard layout is the main keyboard's; virtual keyboards (wtype typing an emoji)
+///   come and go with a nameless keymap and are not news.
+#[derive(Default)]
+pub(crate) struct Tracker {
+    pub(crate) extra: Extra,
+    /// The last state sent (the quick workspace update starts from it).
+    pub(crate) last: Option<State>,
+    cast_since: Option<std::time::Instant>,
+    cast_off: Option<std::time::Instant>,
+    /// When the burst being gathered is read.
+    dirty: Option<std::time::Instant>,
+    /// A capture began while the recorder was being looked for: when, by both clocks.
+    pending: Option<(std::time::Instant, std::time::SystemTime)>,
+    /// That capture began while kestrel took its own window pictures.
+    pending_own: bool,
+}
+
+/// How long a burst of events is gathered before one read.
+pub(crate) const BURST: std::time::Duration = std::time::Duration::from_millis(8);
+
+impl Tracker {
+    pub(crate) fn new(recorder: Option<Recorder>, layout: String) -> Tracker {
+        Tracker {
+            extra: Extra {
+                casting: recorder.is_some(),
+                recorder,
+                captured: None,
+                layout,
+            },
+            ..Tracker::default()
         }
-        Err(e) => log::warn!("hyprland state: {e}"),
+    }
+
+    /// The recorder being watched for its end, if any.
+    pub(crate) fn recorder(&self) -> Option<u32> {
+        self.extra.recorder.as_ref().map(|r| r.0)
+    }
+
+    /// When the capture indicator changes by itself, if nothing else happens.
+    fn cast_due(&self) -> Option<std::time::Instant> {
+        if self.extra.recorder.is_some() {
+            None
+        } else if self.extra.casting {
+            self.cast_off.map(|t| t + CAST_OFF)
+        } else {
+            self.cast_since.map(|t| t + CAST_AFTER)
+        }
+    }
+
+    /// When `tick` has something to do (none: nothing until the next event).
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        match (self.dirty, self.cast_due()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Time has reached `now`: what is due is done.
+    pub(crate) fn tick(&mut self, now: std::time::Instant) -> Vec<Do> {
+        let mut read = false;
+        if self.dirty.is_some_and(|d| d <= now) {
+            self.dirty = None;
+            read = true;
+        }
+        if self.cast_due().is_some_and(|d| d <= now) {
+            self.extra.casting = !self.extra.casting;
+            self.cast_off = None;
+            if !self.extra.casting {
+                self.cast_since = None;
+            }
+            read = true;
+        }
+        if read { vec![Do::Read] } else { Vec::new() }
+    }
+
+    /// A state read: sent with what only the events know.
+    pub(crate) fn read(&mut self, s: State) -> Vec<Do> {
+        let s = self.extra.decorate(s);
+        self.last = Some(s.clone());
+        vec![Do::Send(Box::new(s))]
+    }
+
+    /// The recorder's process ended.
+    pub(crate) fn recorder_ended(&mut self) -> Vec<Do> {
+        self.extra.recorder = None;
+        self.extra.casting = false;
+        self.cast_since = None;
+        self.cast_off = None;
+        vec![Do::Read]
+    }
+
+    /// One line from the event socket ("NAME>>DATA"), at `now` (`wall`: the same moment by the
+    /// wall clock). `own` is true while kestrel itself captures the screen (the overview's
+    /// window pictures: not a share).
+    pub(crate) fn line(
+        &mut self,
+        line: &str,
+        now: std::time::Instant,
+        wall: std::time::SystemTime,
+        own: bool,
+    ) -> Vec<Do> {
+        // A line without ">>" is a name with no data.
+        let (name, data) = line.split_once(">>").unwrap_or((line, ""));
+        match name {
+            // "activelayout>>KEYBOARD,LAYOUT": every keyboard says it; only a new name is news.
+            "activelayout" => {
+                let (kb, layout) = data.split_once(',').unwrap_or_default();
+                let layout = layout.trim();
+                if kb.starts_with("hl-virtual-keyboard")
+                    || layout == "error"
+                    || layout.is_empty()
+                    || layout == self.extra.layout
+                {
+                    return Vec::new();
+                }
+                log::debug!("activelayout: {layout:?} (was {:?})", self.extra.layout);
+                self.extra.layout = layout.to_string();
+                vec![Do::Read]
+            }
+            "screencast" => {
+                let on = data.starts_with('1');
+                if on && self.extra.recorder.is_none() {
+                    // Maybe a recorder starting: looked for before anything else, even while
+                    // kestrel's own window pictures are being taken (that only decides whether
+                    // a capture with no recorder counts as a share, in `recorder_found`). A
+                    // recorder started then was never seen, so its pill never showed and a
+                    // second press started a second recording (a recording 2026-11-28).
+                    self.pending = Some((now, wall));
+                    self.pending_own = own;
+                    return vec![Do::FindRecorder];
+                }
+                if own {
+                    return Vec::new();
+                }
+                if self.extra.recorder.is_some() || on {
+                    return Vec::new();
+                }
+                if self.extra.casting {
+                    self.cast_off.get_or_insert(now);
+                } else {
+                    self.cast_since = None;
+                }
+                Vec::new()
+            }
+            _ => {
+                let mut out = Vec::new();
+                if name == "workspacev2"
+                    && let Some(st) = self.last.as_mut()
+                    && switched(st, data)
+                {
+                    out.push(Do::Send(Box::new(st.clone())));
+                }
+                // A new title says all there is to it ("ADDRESS,TITLE"): put in the last state,
+                // not read whole (terminals and browsers retitle at every command and tab:
+                // five requests and their JSON each time). A window not known yet is read.
+                if name == "windowtitlev2" {
+                    if let Some(st) = self.last.as_mut()
+                        && retitled(st, data)
+                    {
+                        out.push(Do::Send(Box::new(st.clone())));
+                    } else {
+                        self.dirty.get_or_insert(now + BURST);
+                    }
+                }
+                if relevant(name) {
+                    self.dirty.get_or_insert(now + BURST);
+                }
+                out
+            }
+        }
+    }
+
+    /// What looking for a recorder found (after `Do::FindRecorder`): a recorder shows at once;
+    /// otherwise the capture is timed as a share.
+    pub(crate) fn recorder_found(&mut self, r: Option<Recorder>) -> Vec<Do> {
+        let Some((now, wall)) = self.pending.take() else {
+            return Vec::new();
+        };
+        if let Some(r) = r {
+            self.pending_own = false;
+            self.extra.recorder = Some(r);
+            self.extra.casting = true;
+            self.cast_since = None;
+            self.cast_off = None;
+            return vec![Do::Read];
+        }
+        // No recorder, and the capture was kestrel's own pictures: not a share.
+        if std::mem::take(&mut self.pending_own) {
+            return Vec::new();
+        }
+        self.cast_since.get_or_insert(now);
+        self.cast_off = None;
+        if self.extra.casting {
+            Vec::new()
+        } else {
+            self.extra.captured = Some(wall);
+            vec![Do::Read]
+        }
     }
 }
 
-/// A workspace switch ("workspacev2>>ID,NAME") applied to the last state sent: the focused
-/// monitor shows workspace ID. False when the event says no workspace.
-fn switched(last: &mut State, data: &str) -> bool {
-    let Some(id) = data.split(',').next().and_then(|i| i.parse::<i32>().ok()) else {
+/// A workspace switch ("workspacev2>>ID,NAME") applied to the last state sent: the monitor
+/// that holds workspace ID shows it and has the focus (a workspace not known yet is new, made
+/// on the focused monitor, as Hyprland makes it). It was always put on the focused monitor, so
+/// switching to a workspace on the other screen showed it on both bars until the read (found by
+/// the simulation, `sim::hyprland`). False when the event says no workspace.
+/// `windowtitlev2`'s "ADDRESS,TITLE" (the address without its "0x") put in `last`; false when
+/// the window is not in it.
+fn retitled(last: &mut State, data: &str) -> bool {
+    let Some((addr, title)) = data.split_once(',') else {
         return false;
     };
-    let mon = last.focused_monitor.clone();
-    if let Some(a) = last.active.iter_mut().find(|(m, _)| *m == mon) {
-        a.1 = id;
+    let addr = format!("0x{addr}");
+    let Some(w) = last.windows.iter_mut().find(|w| w.address == addr) else {
+        return false;
+    };
+    w.title = title.to_string();
+    if last.window_address == addr {
+        last.window_title = title.to_string();
     }
     true
 }
 
-/// The service's state stream: a snapshot on start and after every change.
+fn switched(last: &mut State, data: &str) -> bool {
+    let Some(id) = data.split(',').next().and_then(|i| i.parse::<i32>().ok()) else {
+        return false;
+    };
+    let mon = last
+        .workspaces
+        .iter()
+        .find(|w| w.id == id)
+        .map_or_else(|| last.focused_monitor.clone(), |w| w.monitor.clone());
+    if let Some(a) = last.active.iter_mut().find(|(m, _)| *m == mon) {
+        a.1 = id;
+    }
+    last.focused_monitor = mon;
+    true
+}
+
+/// Does what the tracker asks, until there is nothing left to do now: reads the state (the
+/// socket), looks for a recorder (/proc), sends states.
+async fn perform(
+    t: &mut Tracker,
+    mut todo: Vec<Do>,
+    out: &mut futures::channel::mpsc::Sender<State>,
+) {
+    while !todo.is_empty() {
+        let mut next = Vec::new();
+        for d in todo {
+            match d {
+                Do::Send(s) => {
+                    let _ = out.send(*s).await;
+                }
+                Do::Read => match read_state().await {
+                    Ok(s) => next.extend(t.read(s)),
+                    Err(e) => log::warn!("hyprland state: {e}"),
+                },
+                Do::FindRecorder => next.extend(t.recorder_found(find_recorder().await)),
+            }
+        }
+        todo = next;
+    }
+}
+
+/// The service's state stream: a snapshot on start and after every change (`Tracker` decides;
+/// this reads the socket, the state and the time).
 pub fn stream() -> impl Stream<Item = State> {
     crate::stream::channel(16, async |mut out| {
+        // Between tries to reach the event socket: 1 s, doubling to 30 s while it cannot be
+        // reached (before, every second, with a warning each time), back to 1 s once it was.
+        let mut wait = std::time::Duration::from_secs(1);
         loop {
             let Some(dir) = socket_dir() else {
                 log::warn!("HYPRLAND_INSTANCE_SIGNATURE not set; workspaces disabled");
@@ -389,59 +793,39 @@ pub fn stream() -> impl Stream<Item = State> {
             };
             match UnixStream::connect(dir.join(".socket2.sock")).await {
                 Ok(stream) => {
-                    // A recorder (wf-recorder) shows the moment it starts and goes the moment its
-                    // process ends. Anything else that captures (a screen share) shows once it
-                    // has lasted CAST_AFTER, so a screenshot never does, and goes once it has
-                    // been off for CAST_OFF: captures flip on and off as the screen changes.
-                    let mut cast_since: Option<tokio::time::Instant> = None;
-                    let mut cast_off: Option<tokio::time::Instant> = None;
-                    let recorder = recorder_running();
-                    let mut ex = Extra {
-                        casting: recorder.is_some(),
-                        recorder,
-                        captured: None,
-                        // The main keyboard's layout now, then each `activelayout`.
-                        layout: main_layout().await.unwrap_or_default(),
-                    };
-                    // The last state sent, for the quick workspace update.
-                    let mut last: Option<State> = None;
-                    publish(&mut out, &ex, &mut last).await;
+                    wait = std::time::Duration::from_secs(1);
+                    // The main keyboard's layout now, then each `activelayout`.
+                    let layout = main_layout().await.unwrap_or_default();
+                    let mut t = Tracker::new(find_recorder().await, layout);
+                    perform(&mut t, vec![Do::Read], &mut out).await;
                     let mut lines = BufReader::new(stream).lines();
                     // The recorder's end, as the kernel reports it (its pidfd turns readable).
                     let mut exit_watch: Option<(u32, Exit)> = None;
-                    // A burst of events (a window moved: several at once) is read once, a moment
-                    // after its first event, while the rest of the burst keeps being read.
-                    let mut dirty: Option<tokio::time::Instant> = None;
                     loop {
-                        match &ex.recorder {
-                            Some((pid, _, _)) if exit_watch.as_ref().map(|w| w.0) != Some(*pid) => {
-                                exit_watch = Some((*pid, Box::pin(process_exit(*pid))));
+                        match t.recorder() {
+                            Some(pid) if exit_watch.as_ref().map(|w| w.0) != Some(pid) => {
+                                exit_watch = Some((pid, Box::pin(process_exit(pid))));
                             }
                             None => exit_watch = None,
                             _ => {}
                         }
-                        let deadline = if ex.recorder.is_some() {
-                            None
-                        } else if ex.casting {
-                            cast_off.map(|t| t + CAST_OFF)
-                        } else {
-                            cast_since.map(|t| t + CAST_AFTER)
-                        };
-                        let line = tokio::select! {
+                        let deadline = t.deadline();
+                        let todo = tokio::select! {
                             l = lines.next_line() => match l {
-                                Ok(Some(l)) => l,
+                                Ok(Some(l)) => t.line(
+                                    &l,
+                                    std::time::Instant::now(),
+                                    std::time::SystemTime::now(),
+                                    crate::previews::own_capture(),
+                                ),
                                 _ => break,
                             },
                             () = async {
-                                match dirty {
-                                    Some(d) => tokio::time::sleep_until(d).await,
+                                match deadline {
+                                    Some(d) => tokio::time::sleep_until(d.into()).await,
                                     None => std::future::pending().await,
                                 }
-                            } => {
-                                dirty = None;
-                                publish(&mut out, &ex, &mut last).await;
-                                continue;
-                            }
+                            } => t.tick(std::time::Instant::now()),
                             // The recorder ended.
                             () = async {
                                 match exit_watch.as_mut() {
@@ -449,104 +833,23 @@ pub fn stream() -> impl Stream<Item = State> {
                                     None => std::future::pending().await,
                                 }
                             } => {
-                                ex.recorder = None;
-                                ex.casting = false;
-                                cast_since = None;
-                                cast_off = None;
-                                publish(&mut out, &ex, &mut last).await;
-                                continue;
-                            }
-                            () = async {
-                                match deadline {
-                                    Some(d) => tokio::time::sleep_until(d).await,
-                                    None => std::future::pending().await,
-                                }
-                            } => {
-                                ex.casting = !ex.casting;
-                                cast_off = None;
-                                if !ex.casting {
-                                    cast_since = None;
-                                }
-                                publish(&mut out, &ex, &mut last).await;
-                                continue;
+                                exit_watch = None;
+                                t.recorder_ended()
                             }
                         };
-                        // "NAME>>DATA" (a line without ">>" is a name with no data).
-                        let (name, data) = line.split_once(">>").unwrap_or((line.as_str(), ""));
-                        // "activelayout>>KEYBOARD,LAYOUT": every keyboard says it; only a new
-                        // name is news.
-                        if name == "activelayout" {
-                            let (kb, now) = data.split_once(',').unwrap_or_default();
-                            // Virtual keyboards (wtype typing an emoji, remote input) come and
-                            // go with a keymap of no name, announced as "error" and then the
-                            // real one: two false layout changes on every emoji typed.
-                            let now =
-                                if kb.starts_with("hl-virtual-keyboard") || now.trim() == "error" {
-                                    ""
-                                } else {
-                                    now.trim()
-                                }
-                                .to_string();
-                            log::debug!("activelayout: {now:?} (was {:?})", ex.layout);
-                            if !now.is_empty() && now != ex.layout {
-                                ex.layout = now;
-                                publish(&mut out, &ex, &mut last).await;
-                            }
-                            continue;
-                        }
-                        if name == "screencast" {
-                            // kestrel's own window pictures (the overview) are not a share.
-                            if crate::previews::own_capture() {
-                                continue;
-                            }
-                            let on = data.starts_with('1');
-                            if on
-                                && ex.recorder.is_none()
-                                && let Some(r) = recorder_running()
-                            {
-                                ex.recorder = Some(r);
-                                ex.casting = true;
-                                cast_since = None;
-                                cast_off = None;
-                                publish(&mut out, &ex, &mut last).await;
-                                continue;
-                            }
-                            if ex.recorder.is_some() {
-                                continue;
-                            }
-                            if on {
-                                cast_since.get_or_insert_with(tokio::time::Instant::now);
-                                cast_off = None;
-                                if !ex.casting {
-                                    ex.captured = Some(std::time::SystemTime::now());
-                                    publish(&mut out, &ex, &mut last).await;
-                                }
-                            } else if ex.casting {
-                                cast_off.get_or_insert_with(tokio::time::Instant::now);
-                            } else {
-                                cast_since = None;
-                            }
-                            continue;
-                        }
-                        // A workspace switch, said at once from the event itself (the full
-                        // read below takes tens of milliseconds): the overview closes and the
-                        // bar's highlight moves while the switch begins, not after it.
-                        if name == "workspacev2"
-                            && let Some(st) = last.as_mut()
-                            && switched(st, data)
-                        {
-                            let _ = out.send(st.clone()).await;
-                        }
-                        if relevant(name) {
-                            dirty.get_or_insert(
-                                tokio::time::Instant::now() + std::time::Duration::from_millis(8),
-                            );
-                        }
+                        perform(&mut t, todo, &mut out).await;
                     }
                 }
-                Err(e) => log::warn!("hyprland events: {e}"),
+                Err(e) => {
+                    if wait == std::time::Duration::from_secs(1) {
+                        log::warn!("hyprland events: {e}; trying again");
+                    }
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(std::time::Duration::from_secs(30));
+                    continue;
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio::time::sleep(wait).await;
         }
     })
 }
@@ -554,6 +857,27 @@ pub fn stream() -> impl Stream<Item = State> {
 #[cfg(test)]
 mod quick_tests {
     use super::*;
+
+    #[test]
+    fn a_new_title_is_put_in_without_a_read() {
+        let mut st = State {
+            windows: vec![Window {
+                address: "0xabc".into(),
+                title: "old".into(),
+                ..Window::default()
+            }],
+            window_address: "0xabc".into(),
+            window_title: "old".into(),
+            ..State::default()
+        };
+        assert!(retitled(&mut st, "abc,new, with a comma"));
+        assert_eq!(st.windows[0].title, "new, with a comma");
+        assert_eq!(st.window_title, "new, with a comma");
+        assert!(
+            !retitled(&mut st, "def,other"),
+            "an unknown window is read instead"
+        );
+    }
 
     #[test]
     fn a_quick_workspace_switch_keeps_what_only_the_events_know() {

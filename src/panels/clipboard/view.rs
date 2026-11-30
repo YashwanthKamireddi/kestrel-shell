@@ -1,149 +1,200 @@
 //! How the clipboard panel looks: the list, its rows, the preview and the scrollbar.
 
 use super::*;
-use iced::widget::{column, row};
 
-pub fn view<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
-    let s = cx.scheme;
+/// The clipboard on kestrel's own core: the same header, search, rows (only those in view,
+/// moved by the panel's own scroll), scrollbar (pressed or dragged down its length) and
+/// preview with its actions; the keyboard starts in the search.
+pub fn core_view(app: &crate::app::App) -> crate::ui::core::View {
+    use crate::app::Message as App;
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, rgba, section, send};
+    use kestrel_ui::{col, el, row};
+    let st = &app.panels.clipboard;
+    let s = app.scheme;
+    let msg = |m: Message| App::Panel(crate::panels::Message::Clipboard(m));
     let list = filtered(st);
     let total = st.clips.as_ref().map_or(0, Vec::len);
-
-    let field = ui::search_field(
+    let field = k::search_field(
         s,
         "Search",
         &st.query,
-        INPUT_ID.clone(),
-        Message::Query,
+        move |o, q| o.messages.push(msg(Message::Query(q))),
         None,
     );
-
-    // The kit's button (its disabled look while there is nothing to clear); asked once: the
-    // confirm is the danger fill, as everywhere.
+    // Asked once: the confirm is the danger fill.
     let clear = if st.confirm_clear {
-        ui::button(
+        k::kind(
+            row()
+                .h(28.0)
+                .padding(tok::L, tok::NONE)
+                .center()
+                .radius(tok::FULL)
+                .child(k::label_w(
+                    format!("Delete all {total}?"),
+                    text::SMALL,
+                    s.on_accent,
+                    theme::SEMIBOLD,
+                )),
             s,
-            format!("Delete all {total}?"),
-            crate::ui::control::Pill::Primary,
-            Some(Message::Clear),
+            Kind::Danger,
         )
-        .kind(s, crate::ui::control::Kind::Danger)
+        .on_press(send(msg(Message::Clear)))
     } else {
-        ui::button(
+        let on = total > 0;
+        let b = k::kind(
+            row()
+                .h(28.0)
+                .padding(tok::L, tok::NONE)
+                .center()
+                .radius(tok::FULL)
+                .child(k::label(
+                    "Clear all",
+                    text::SMALL,
+                    if on {
+                        s.ink_dim
+                    } else {
+                        s.ink.scale_alpha(tok::DISABLED * s.opacity)
+                    },
+                )),
             s,
-            "Clear all",
-            crate::ui::control::Pill::Quiet,
-            (total > 0).then_some(Message::Clear),
-        )
-    }
-    .padding([tok::NONE, tok::L])
-    .height(28)
-    .radius(tok::FULL);
-    let header = row![
-        label_w("Clipboard", text::HEADING, s.ink, theme::SEMIBOLD),
-        Space::new().width(Length::Fill),
-        clear,
-    ]
-    .spacing(tok::L)
-    .align_y(Alignment::Center);
-
-    let body: Element<'_, Message> = match &st.clips {
-        // Nothing (yet, or nothing found): the list's space stays, empty, with no label.
-        None => placeholder(),
-        // A filter nothing matches says so (the list's space empty read as broken).
-        Some(_) if list.is_empty() && !st.query.trim().is_empty() => crate::ui::empty_reason(
-            s,
-            format!("No matches for “{}”", st.query.trim()),
-            ROWS as f32 * (ROW_H + 2.0),
-        ),
-        Some(_) if list.is_empty() => placeholder(),
-        Some(clips) => {
-            // Only the rows in view (and the one entering), moved up by the part of a row
-            // already scrolled past, inside a clip: smooth, and thousands of entries cost
-            // nothing.
-            let px = st.glide.value.clamp(0.0, max_scroll(list.len()));
+            Kind::Ghost,
+        );
+        if on {
+            b.on_press(send(msg(Message::Clear)))
+        } else {
+            b
+        }
+    };
+    let header = k::panel_header(s, "Clipboard", tok::NONE, [clear]);
+    let area_h = VIEW_H;
+    let body = match &st.clips {
+        Some(_) if list.is_empty() && !st.query.trim().is_empty() => col()
+            .w_full()
+            .h(area_h)
+            .center_cross()
+            .child(el().h(2.0 * tok::XXXL))
+            .child(k::label(
+                format!("No matches for “{}”", st.query.trim()),
+                text::BODY,
+                s.ink_dim,
+            )),
+        Some(clips) if !list.is_empty() => {
+            // Where the list is going (the scroll's target): each row placed by its own index
+            // from there and keyed by its entry, so a scroll moves every row on the render
+            // thread with its spring (the UI thread steps no frames: a glide stepped there
+            // stuck, then jumped). A screen of rows
+            // above and below is kept (clipped), so rows slide in rather than appear.
+            let px = st.glide.target.clamp(0.0, max_scroll(list.len()));
             let first = (px / STRIDE).floor() as usize;
-            let mut rows = column![].spacing(tok::XXS);
-            for (pos, &k) in list.iter().enumerate().skip(first).take(ROWS + 1) {
-                rows = rows.push(clip_row(s, &clips[k], pos, pos == st.selected));
-            }
+            let row_w = rows_w(list.len());
+            let from = first.saturating_sub(ROWS);
+            let rows = list
+                .iter()
+                .enumerate()
+                .skip(from)
+                .take(3 * ROWS + 1)
+                .map(|(pos, &i)| {
+                    // The place glides on the scroll's spring; inside, the row keeps the kit's
+                    // quick highlight (one motion for both made the old highlight linger).
+                    el().key(format!("at-{}", clips[i].id()))
+                        .layer()
+                        .w_full()
+                        .h(ROW_H)
+                        .at(0.0, pos as f32 * STRIDE - px)
+                        .glide(k::scroll_motion())
+                        .child(clip_row_core(s, &clips[i], pos, pos == st.selected, row_w))
+                });
             let shown = list.len().min(ROWS);
-            let rows = container(
-                iced::widget::stack![
-                    iced::widget::pin(rows)
-                        .y(-(px - first as f32 * STRIDE))
-                        .width(Length::Fill)
-                ]
-                .width(Length::Fill)
-                .height(shown as f32 * STRIDE),
-            )
-            .clip(true)
-            .height(shown as f32 * STRIDE);
+            let mut area = row()
+                .w(LIST_W)
+                .gap(tok::S)
+                .child(el().grow().h(shown as f32 * STRIDE).clip().children(rows));
             let n = list.len();
-            let mut r = row![rows].spacing(tok::S);
             if n > ROWS {
-                let h = ROWS as f32 * (ROW_H + 2.0);
-                r = r.push(
-                    // A wide grab area around the slim bar: press to jump, drag to scroll.
-                    mouse_area(
-                        container(scrollbar(
-                            s,
-                            st.glide.value / max_scroll(n).max(1.0),
-                            n,
-                            st.dragging,
-                        ))
-                        .width(14)
-                        .center_x(14),
-                    )
-                    .on_press(Message::BarPress)
-                    .on_move(move |p| Message::BarMove(p.y / h)),
+                // A slim bar on a faint track, in a wide grab area: press to jump, drag along.
+                let at = st.glide.target / max_scroll(n).max(1.0);
+                let thumb = (VIEW_H * ROWS as f32 / n as f32).clamp(40.0, VIEW_H);
+                let y = (VIEW_H - thumb) * at.clamp(0.0, 1.0);
+                let held = st.dragging;
+                area = area.child(
+                    el().w(BAR_W)
+                        .h(area_h)
+                        .center_cross()
+                        .child(
+                            el().w(6.0)
+                                .h(VIEW_H)
+                                .radius(tok::FULL)
+                                .fill(rgba(s.ink.scale_alpha(tok::TONAL * s.opacity)))
+                                .child(
+                                    el().key("thumb")
+                                        .w(6.0)
+                                        .h(thumb)
+                                        .at(0.0, y)
+                                        .glide(k::scroll_motion())
+                                        .radius(tok::FULL)
+                                        .fill(rgba(s.ink.scale_alpha(
+                                            if held { 0.5 } else { 0.24 } * s.opacity,
+                                        ))),
+                                ),
+                        )
+                        .drag_down()
+                        .on_drag(move |o: &mut k::Outbox, f| {
+                            if !held {
+                                o.messages.push(msg(Message::BarPress));
+                            }
+                            o.messages.push(msg(Message::BarMove(f)));
+                        })
+                        .on_drag_end(send(msg(Message::BarRelease))),
                 );
             }
-            let list_area = mouse_area(container(r).width(LIST_W))
-                .on_exit(Message::LeaveRows)
-                .on_scroll(|d| match d {
-                    iced::mouse::ScrollDelta::Lines { y, .. } => {
-                        Message::Scroll(y * STRIDE * 1.5, true)
-                    }
-                    iced::mouse::ScrollDelta::Pixels { y, .. } => Message::Scroll(y, false),
+            let area = area
+                .on_leave(send(msg(Message::LeaveRows)))
+                // A wheel notch glides 1.5 rows; a touchpad moves by its own pixels (as
+                // `view`: treating its many small steps as notches flew through the list).
+                .on_scroll(move |o, w| {
+                    o.messages.push(msg(match w {
+                        kestrel_ui::Wheel::Lines(y) => Message::Scroll(y * STRIDE * 1.5, true),
+                        kestrel_ui::Wheel::Pixels(y) => Message::Scroll(y, false),
+                    }));
                 });
-            row![list_area, preview_pane(s, st)]
-                .spacing(tok::L)
-                .height(ROWS as f32 * (ROW_H + 2.0))
-                .into()
+            row()
+                .w_full()
+                .h(area_h)
+                .gap(PAD)
+                .child(area)
+                .child(preview_core(s, st))
         }
+        // Nothing (yet): the list's space stays, empty.
+        _ => el().w_full().h(area_h),
     };
-    // While the scrollbar is held, the pointer is followed anywhere on screen and the drag
-    // ends wherever the button is let go (`panels::subscription`).
-    container(column![header, field, body].spacing(tok::L))
-        .padding(tok::L)
-        .into()
+    col().w_full().padding(PAD, PAD).gap(tok::L).children(
+        [("header", header), ("field", field), ("body", body)]
+            .into_iter()
+            .map(|(key, e)| section(e, key)),
+    )
 }
 
-/// The selected entry at full size: the picture, or the whole text, then what it is and what
-/// can be done with it.
-pub(super) fn preview_pane<'a>(s: Scheme, st: &'a State) -> Element<'a, Message> {
+/// `preview_pane` on the core.
+fn preview_core(s: Scheme, st: &State) -> crate::ui::core::View {
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, rgba, send};
+    use kestrel_ui::{col, el, row};
+    let msg = |m: Message| crate::app::Message::Panel(crate::panels::Message::Clipboard(m));
     let Some(c) = selected_clip(st) else {
-        return Space::new().width(Length::Fill).into();
+        return el().grow();
     };
     let (pw, ph) = preview_size();
-    let body: Element<'_, Message> = if c.is_image() {
-        match c
+    let body = if c.is_image() {
+        let pic = c
             .thumb
             .as_ref()
-            .and_then(|t| ui::fitted_file_ready(t, pw - 24.0, ph - 24.0).flatten())
-        {
-            Some((h, w, ht)) => container(crate::ui::snap::snap(
-                iced::widget::image(h)
-                    .width(w)
-                    .height(ht)
-                    .opacity(s.opacity),
-            ))
-            .center(Length::Fill)
-            .into(),
-            None => container(icon(Icon::Image, tok::ICON_XXL, s.ink_faint))
-                .center(Length::Fill)
-                .into(),
-        }
+            .and_then(|t| ui::fitted_file_ready(t, pw - 24.0, ph - 24.0).flatten());
+        let inner = match pic {
+            Some((p, w, ht)) => kestrel_ui::image(p).size(w, ht).opacity(s.opacity),
+            None => k::icon(Icon::Image, tok::ICON_XXL, s.ink_faint),
+        };
+        el().w_full().grow().center().child(inner)
     } else {
         let full = st
             .preview
@@ -151,25 +202,22 @@ pub(super) fn preview_pane<'a>(s: Scheme, st: &'a State) -> Element<'a, Message>
             .filter(|(id, _)| id == c.id())
             .map_or(c.preview.as_str(), |(_, t)| t.as_str());
         let shown: String = full.chars().take(3000).collect();
-        iced::widget::scrollable(
-            container(
-                iced::widget::text(shown)
-                    .size(text::BODY)
-                    .line_height(iced::widget::text::LineHeight::Relative(1.45))
-                    .color(s.ink)
-                    .font(theme::FONT)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-            )
-            .padding(tok::L),
+        el().w_full().grow().scroll(ph).child(
+            el().key("text")
+                .w_full()
+                .padding(tok::L, tok::L)
+                .glide(k::scroll_motion())
+                .child(k::paragraph(
+                    shown,
+                    text::BODY,
+                    s.ink,
+                    pw - 2.0 * tok::L,
+                    1.45,
+                )),
         )
-        .direction(iced::widget::scrollable::Direction::Vertical(
-            iced::widget::scrollable::Scrollbar::new()
-                .width(0)
-                .scroller_width(0),
-        ))
-        .height(Length::Fill)
-        .into()
-    };
+    }
+    .radius(tok::R_CARD())
+    .fill(rgba(s.ink.scale_alpha(tok::TONAL * s.opacity)));
     let info = if c.is_image() {
         c.image_info()
     } else {
@@ -177,175 +225,160 @@ pub(super) fn preview_pane<'a>(s: Scheme, st: &'a State) -> Element<'a, Message>
     };
     let pos = st.selected;
     let button = |name: &'static str, primary: bool, m: Message| {
-        control(label_w(
-            name,
-            text::SMALL,
-            if primary { s.on_accent } else { s.ink },
-            theme::MEDIUM,
-        ))
-        .pill(
+        k::pill(
             s,
-            if primary {
-                crate::ui::control::Pill::Primary
-            } else {
-                crate::ui::control::Pill::Plain
-            },
+            k::label_w(
+                name,
+                text::SMALL,
+                if primary { s.on_accent } else { s.ink },
+                theme::MEDIUM,
+            ),
+            if primary { Kind::Primary } else { Kind::Tonal },
         )
-        .on_press(m)
+        .on_press(send(msg(m)))
     };
-    let foot = row![
-        container(label(info, text::CAPTION, s.ink_dim)).width(Length::Fill),
-        button(
-            if pinned().iter().any(|p| p == c.id()) {
-                "Unpin"
-            } else {
-                "Pin"
-            },
+    // What it is offers what it can do: a link opens, a path opens or shows its folder.
+    let acts: Vec<(&'static str, Message)> = if c.is_image() {
+        Vec::new()
+    } else {
+        match kind_of(&c.preview) {
+            Copied::Link(url) => vec![("Open", Message::Open(url))],
+            Copied::Path(p) => {
+                let folder = std::path::Path::new(&p)
+                    .parent()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                vec![
+                    ("Open", Message::Open(p)),
+                    ("Show in folder", Message::Open(folder)),
+                ]
+            }
+            Copied::Other => Vec::new(),
+        }
+    };
+    let foot = row()
+        .w_full()
+        .gap(tok::S)
+        .center_cross()
+        .child(el().grow().child(k::label(info, text::CAPTION, s.ink_dim)))
+        .children(acts.into_iter().map(|(name, m)| button(name, false, m)))
+        .child(button(
+            if c.pin.is_some() { "Unpin" } else { "Pin" },
             false,
-            Message::Pin(pos)
-        ),
-        button("Delete", false, Message::Delete(pos)),
-        button("Copy", false, Message::CopyOnly(pos)),
-        button("Paste", true, Message::Copy(pos)),
-    ]
-    .spacing(tok::S)
-    .align_y(Alignment::Center);
-    column![
-        container(body)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(s.ink.scale_alpha(tok::TONAL * s.opacity).into()),
-                border: iced::Border::default().rounded(theme::tok::R_CARD()),
-                ..container::Style::default()
-            }),
-        foot
-    ]
-    .spacing(tok::L)
-    .width(Length::Fill)
-    .into()
+            Message::Pin(pos),
+        ))
+        .child(button("Delete", false, Message::Delete(pos)))
+        .child(button("Copy", false, Message::CopyOnly(pos)))
+        .child(button("Paste", true, Message::Copy(pos)));
+    col().grow().h_full().gap(tok::L).child(body).child(foot)
 }
 
-pub(super) fn placeholder<'a>() -> Element<'a, Message> {
-    iced::widget::Space::new()
-        .width(Length::Fill)
-        .height(ROWS as f32 * (ROW_H + 2.0))
-        .into()
-}
-
-pub(super) fn clip_row(s: Scheme, c: &Clip, pos: usize, selected: bool) -> Element<'_, Message> {
-    // Left: the picture itself (whole), or nothing for text. Then what it is: a picture's
-    // type, size and weight; text's own words and what kind of text it is.
-    let thumb: Option<Element<'_, Message>> = match (&c.thumb, c.is_image()) {
-        // Only a ready picture is drawn (made off the drawing thread, `row_pictures`).
-        (Some(t), _) => Some(match ui::fitted_file_ready(t, THUMB_W, THUMB_H).flatten() {
-            Some((h, w, ht)) => container(crate::ui::snap::snap(
-                iced::widget::image(h)
-                    .width(w)
-                    .height(ht)
-                    .opacity(s.opacity),
-            ))
-            .center_x(THUMB_W)
-            .center_y(THUMB_H)
-            .into(),
-            None => container(icon(Icon::Image, tok::ICON_M, s.ink_faint))
-                .center_x(THUMB_W)
-                .center_y(THUMB_H)
-                .into(),
-        }),
-        (None, true) => Some(
-            container(icon(Icon::Image, tok::ICON_M, s.ink_faint))
-                .center_x(THUMB_W)
-                .center_y(THUMB_H)
-                .into(),
+/// `clip_row` on the core, `row_w` wide.
+fn clip_row_core(
+    s: Scheme,
+    c: &Clip,
+    pos: usize,
+    selected: bool,
+    row_w: f32,
+) -> crate::ui::core::View {
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, send};
+    use kestrel_ui::{col, el, row};
+    let msg = |m: Message| crate::app::Message::Panel(crate::panels::Message::Clipboard(m));
+    let thumb = match (&c.thumb, c.is_image()) {
+        (Some(t), _) => Some(
+            ui::fitted_file_ready(t, THUMB_W, THUMB_H)
+                .flatten()
+                .map_or_else(
+                    || {
+                        el().size(THUMB_W, THUMB_H).center().child(k::icon(
+                            Icon::Image,
+                            tok::ICON_M,
+                            s.ink_faint,
+                        ))
+                    },
+                    |(p, w, ht)| {
+                        el().size(THUMB_W, THUMB_H)
+                            .center()
+                            .child(kestrel_ui::image(p).size(w, ht).opacity(s.opacity))
+                    },
+                ),
         ),
+        (None, true) => Some(el().size(THUMB_W, THUMB_H).center().child(k::icon(
+            Icon::Image,
+            tok::ICON_M,
+            s.ink_faint,
+        ))),
         (None, false) => None,
     };
-    let text_w = LIST_W - 24.0 - 44.0 - if thumb.is_some() { THUMB_W + 12.0 } else { 0.0 };
-    // What it is under it, quietly: a picture's size, a link's site, text's length.
-    let words: Element<'_, Message> = if c.is_image() {
-        column![
-            label_w("Image", text::BODY, s.ink, theme::MEDIUM),
-            label(c.image_info(), text::CAPTION, s.ink_dim),
-        ]
-        .spacing(tok::XXS)
-        .into()
+    // The words' room in the row as laid out below: its sides, the remove button and the gap
+    // before it, and the picture and the pin beside them (it was the list's width less older
+    // numbers, 24 px wider than the row, so a long line ran under the remove button).
+    let text_w = row_w
+        - 2.0 * tok::XL
+        - tok::L
+        - tok::H_SMALL
+        - if thumb.is_some() {
+            THUMB_W + tok::L
+        } else {
+            0.0
+        }
+        - if c.pin.is_some() {
+            tok::ICON_S + tok::L
+        } else {
+            0.0
+        };
+    let words = if c.is_image() {
+        col()
+            .gap(tok::XXS)
+            .child(k::label_w("Image", text::BODY, s.ink, theme::MEDIUM))
+            .child(k::label(c.image_info(), text::CAPTION, s.ink_dim))
     } else {
         let flat = c.preview.split_whitespace().collect::<Vec<_>>().join(" ");
-        column![
-            label(ui::fit(&flat, text::BODY, text_w), text::BODY, s.ink),
-            label(c.text_info(), text::CAPTION, s.ink_dim),
-        ]
-        .spacing(tok::XXS)
-        .into()
+        col()
+            .gap(tok::XXS)
+            .child(k::label(
+                ui::fit(&flat, text::BODY, text_w),
+                text::BODY,
+                s.ink,
+            ))
+            .child(k::label(c.text_info(), text::CAPTION, s.ink_dim))
     };
-    let mut content = row![].spacing(tok::L).align_y(Alignment::Center);
+    let mut content = row().grow().gap(tok::L).center_cross();
     if let Some(th) = thumb {
-        content = content.push(th);
+        content = content.child(th);
     }
-    let content = content.push(words);
-    // Pinned: a small pin at the end of the row.
-    let content = if pinned().iter().any(|p| p == c.id()) {
-        content.push(icon(Icon::Pin, tok::ICON_S, s.ink_dim))
-    } else {
-        content
-    };
+    content = content.child(words);
+    if c.pin.is_some() {
+        content = content.child(k::icon(Icon::Pin, tok::ICON_S, s.ink_dim));
+    }
     // Remove: only on the selected row, so the list stays calm.
-    let delete: Element<'_, Message> = if selected {
-        crate::ui::remove_button(s, Message::Delete(pos))
+    let delete = if selected {
+        k::kind(
+            el().padding(tok::S, tok::S)
+                .radius(tok::FULL)
+                .child(k::icon(Icon::X, tok::ICON, s.ink_dim)),
+            s,
+            Kind::Ghost,
+        )
+        .on_press(send(msg(Message::Delete(pos))))
     } else {
-        Space::new().width(tok::H_SMALL).into()
+        el().w(tok::H_SMALL)
     };
-    control(
-        row![container(content).width(Length::Fill), delete]
-            .spacing(tok::L)
-            .align_y(Alignment::Center),
-    )
-    .padding([tok::NONE, tok::XL])
-    .height(ROW_H)
-    .width(Length::Fill)
-    // A capsule, like the search field above it.
-    .radius(ROW_H / 2.0)
-    .kind(
+    k::kind(
+        row()
+            .key(c.id().to_string())
+            .w_full()
+            .h(ROW_H)
+            .padding(tok::XL, tok::NONE)
+            .gap(tok::L)
+            .center_cross()
+            .radius(ROW_H / 2.0)
+            .child(content)
+            .child(delete),
         s,
-        if selected {
-            crate::ui::control::Kind::Chosen
-        } else {
-            crate::ui::control::Kind::Ghost
-        },
+        if selected { Kind::Chosen } else { Kind::Ghost },
     )
-    .no_press_scale()
-    .on_enter(Message::Hover(pos))
-    .on_press(Message::Copy(pos))
-    .into()
-}
-
-/// Where the visible rows sit in the whole list.
-pub(super) fn scrollbar<'a>(s: Scheme, at: f32, n: usize, held: bool) -> Element<'a, Message> {
-    // An overlay scroller like macOS's: a rounded thumb on a faint track the list's height,
-    // soft at rest and brighter while held (a bare 4 px line read as a stray mark).
-    let h = VIEW_H;
-    let thumb = (h * ROWS as f32 / n as f32).clamp(40.0, h);
-    let y = (h - thumb) * at.clamp(0.0, 1.0);
-    let knob = container(Space::new())
-        .width(6)
-        .height(thumb)
-        .style(move |_| container::Style {
-            background: Some(
-                s.ink
-                    .scale_alpha(if held { 0.5 } else { 0.24 } * s.opacity)
-                    .into(),
-            ),
-            border: iced::Border::default().rounded(tok::FULL),
-            ..container::Style::default()
-        });
-    container(column![Space::new().height(y), knob].height(h))
-        .width(6)
-        .height(h)
-        .style(move |_| container::Style {
-            background: Some(s.ink.scale_alpha(tok::TONAL * s.opacity).into()),
-            border: iced::Border::default().rounded(tok::FULL),
-            ..container::Style::default()
-        })
-        .into()
+    .on_hover(send(msg(Message::Hover(pos))))
+    .on_press(send(msg(Message::Copy(pos))))
 }

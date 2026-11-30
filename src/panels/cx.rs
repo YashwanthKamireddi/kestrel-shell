@@ -66,7 +66,6 @@ impl Connecting {
 pub struct Cx<'a> {
     pub scheme: Scheme,
     pub config: &'a Config,
-    pub now: &'a chrono::DateTime<chrono::Local>,
     pub hypr: &'a hyprland::State,
     pub audio: &'a audio::State,
     pub bt: &'a bluetooth::State,
@@ -82,12 +81,16 @@ pub struct Cx<'a> {
     pub pods: Option<&'a airpods::Pods>,
     /// The apps using a camera now.
     pub camera_apps: &'a [String],
+    /// The apps the screen is shared with.
+    pub screen_apps: &'a [String],
+    /// How long each app was in front (Settings › Screen time).
+    pub screentime: &'a crate::screentime::Tracker,
     /// What used the camera, microphone or screen lately: (device, app, when).
     pub privacy_recent: &'a [(crate::ui::Icon, String, std::time::Instant)],
     /// The notifications, oldest first.
     pub notifications: &'a [crate::services::notifications::Notification],
     /// The size of the screen the open panel is on.
-    pub screen: Option<iced::Size>,
+    pub screen: Option<kestrel_runtime::Size>,
     pub power: &'a power::State,
     pub vpn: &'a vpn::State,
     /// Sound levels as heard now (output and input).
@@ -169,7 +172,6 @@ pub fn split(app: &mut App) -> (&mut super::State, Cx<'_>) {
         panels,
         scheme,
         config,
-        now,
         hypr,
         audio,
         bt,
@@ -182,6 +184,8 @@ pub fn split(app: &mut App) -> (&mut super::State, Cx<'_>) {
         tray,
         pods,
         camera_apps,
+        screen_apps,
+        screentime,
         privacy_recent,
         notifications,
         power,
@@ -198,7 +202,6 @@ pub fn split(app: &mut App) -> (&mut super::State, Cx<'_>) {
     let cx = Cx {
         scheme: *scheme,
         config,
-        now,
         hypr,
         audio,
         bt,
@@ -211,6 +214,8 @@ pub fn split(app: &mut App) -> (&mut super::State, Cx<'_>) {
         tray,
         pods: pods.as_ref(),
         camera_apps,
+        screen_apps,
+        screentime,
         privacy_recent,
         notifications,
         screen,
@@ -233,7 +238,6 @@ pub fn of(app: &App) -> (&super::State, Cx<'_>) {
     let cx = Cx {
         scheme: app.scheme,
         config: &app.config,
-        now: &app.now,
         hypr: &app.hypr,
         audio: &app.audio,
         bt: &app.bt,
@@ -246,6 +250,8 @@ pub fn of(app: &App) -> (&super::State, Cx<'_>) {
         tray: &app.tray,
         pods: app.pods.as_ref(),
         camera_apps: &app.camera_apps,
+        screen_apps: &app.screen_apps,
+        screentime: &app.screentime,
         privacy_recent: &app.privacy_recent,
         notifications: &app.notifications,
         screen: screen(app),
@@ -264,7 +270,7 @@ pub fn of(app: &App) -> (&super::State, Cx<'_>) {
 }
 
 /// The size of the screen the open panel is on.
-fn screen(app: &App) -> Option<iced::Size> {
+fn screen(app: &App) -> Option<kestrel_runtime::Size> {
     let p = app.panel.as_ref()?;
     app.output(p.output).map(|o| o.size)
 }

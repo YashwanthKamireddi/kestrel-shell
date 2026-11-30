@@ -2,71 +2,65 @@
 //! not disturb; opens the notifications at the island. Right click: Do not disturb on
 //! or off.
 
-use crate::app::{App, Message, Output};
-use crate::panels::PanelKind;
-use crate::theme::tok;
-use crate::theme::{self, Scheme, text};
-use crate::ui::{Icon, icon, label_w};
-use iced::widget::row;
-use iced::{Alignment, Element};
+use super::kit::*;
 
-pub fn view<'a>(
-    app: &'a App,
-    o: &'a Output,
-    s: Scheme,
-    open: Option<PanelKind>,
-) -> Vec<Element<'a, Message>> {
-    // With the island in the bar, notifications are part of it (inside its pill): no bell of
-    // its own beside it.
+pub fn view(app: &App, o: &Output, s: Scheme, open: Option<PanelKind>) -> Vec<View> {
+    bell(app, o, s, open).into_iter().collect()
+}
+
+/// The notifications bell (`modules::notifications`), without the island: a bell with the
+/// count of unseen ones in the accent, crossed out in Do not disturb.
+fn bell(app: &App, o: &Output, s: Scheme, open: Option<PanelKind>) -> Option<View> {
     if app.config.bar.contains("island") {
-        return Vec::new();
+        return None;
     }
-    let id = o.id;
+    let out = o.id;
+    let r = at_island(o);
     let active = open == Some(PanelKind::Notifications);
-    // Opens at the island, the centre of the bar, wherever the bell sits.
-    let w = o.size.width;
-    let press = move |_r: iced::Rectangle| {
-        Message::Toggle(
-            PanelKind::Notifications,
-            id,
-            iced::Rectangle::new(
-                iced::Point::new(w / 2.0, 0.0),
-                iced::Size::new(0.0, tok::BAR),
-            ),
-        )
+    // A new notification: the bell wiggles (SF Symbols' wiggle, the pick 2026-11-27).
+    let wiggle = |e: View| match spring(tok::SPRING_WIGGLE) {
+        Some(m) => e.kick(kestrel_ui::Kick {
+            round: app.rang,
+            turn: tok::WIGGLE_TURN,
+            scale: 1.0,
+            motion: m,
+        }),
+        None => e,
     };
-    let dnd = Message::Change(crate::app::Change::Dnd);
-    if app.dnd {
-        return vec![
-            super::icon_chip(s, Icon::BellOff, s.ink_dim, active)
-                .on_press_at(press)
-                .on_right_press(dnd)
-                .into(),
-        ];
-    }
-    if app.unseen == 0 {
-        return vec![
-            super::icon_chip(s, Icon::Bell, s.ink, active)
-                .on_press_at(press)
-                .on_right_press(dnd)
-                .into(),
-        ];
-    }
-    let count = if app.unseen > 9 {
-        "9+".to_string()
+    // One button in every state, so the bell is the same element throughout: it swaps glyph
+    // (`symbol`) and wiggles in place, and the button widens for the count on the bubble's
+    // spring. A circle alone, a capsule with the count.
+    let (state, glyph, color) = if app.dnd {
+        ("quiet", Icon::BellOff, s.ink_dim)
+    } else if app.unseen == 0 {
+        ("bell", Icon::Bell, s.ink)
     } else {
-        app.unseen.to_string()
+        ("bell", Icon::BellDot, s.accent)
     };
-    let content = row![
-        icon(Icon::BellDot, tok::ICON, s.accent),
-        label_w(count, text::SMALL, s.accent, theme::SEMIBOLD),
-    ]
-    .spacing(tok::XS)
-    .align_y(Alignment::Center);
-    vec![
-        super::chip(s, content, active)
-            .on_press_at(press)
-            .on_right_press(dnd)
-            .into(),
-    ]
+    let count = (!app.dnd && app.unseen > 0).then(|| {
+        if app.unseen > 9 {
+            "9+".to_string()
+        } else {
+            app.unseen.to_string()
+        }
+    });
+    let b = states(
+        s,
+        row()
+            .h(tok::BAR_ITEM)
+            .min_w(tok::BAR_ITEM)
+            .padding(if count.is_some() { tok::L } else { 0.0 }, 0.0)
+            .gap(tok::XS)
+            .center()
+            .radius(tok::BAR_ITEM / 2.0)
+            .child(wiggle(symbol(app, state, glyph, color)))
+            .children(
+                count.map(|c| label_w(c, text::SMALL, s.accent, theme::SEMIBOLD).key("count")),
+            ),
+        active,
+    );
+    Some(
+        b.on_press(send(Message::Toggle(PanelKind::Notifications, out, r)))
+            .on_right_press(send(Message::Change(crate::app::Change::Dnd))),
+    )
 }

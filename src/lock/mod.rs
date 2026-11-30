@@ -1,5 +1,6 @@
 //! The lock screen (`kestrel lock`): its own small process, as the prompt process is
-//! (docs/ARCHITECTURE.md, Stability), started by hypridle's `lock_cmd` (docs/LOCK.md).
+//! (docs/ARCHITECTURE.md, Stability), started by the idle manager on logind's `Lock`
+//! (hypridle's `lock_cmd`, or `kestrel idle`: docs/LOCK.md, docs/IDLE.md).
 //!
 //! It locks the session with the Wayland session lock protocol (ext-session-lock-v1), the way
 //! swaylock and hyprlock do: the compositor hides everything and gives input only to this
@@ -7,24 +8,37 @@
 //! stays locked (the compositor's guarantee, not ours). It unlocks only after PAM accepts the
 //! password (`pam::Accepted`, which only a successful check can produce), and exits.
 //!
+//! Its screens are drawn by kestrel's own core (`kestrel_ui`, one render thread per screen, the
+//! host `render::Bars`), as the shell's bar and panels are; kestrel's runtime runs the loop, the
+//! lock protocol and the keyboard. A screen's keys reach the app as input events (`key_input`). If a screen's drawing never starts, the keys
+//! still work: the password can be typed and unlocks as ever (the compositor keeps the session
+//! hidden either way).
+//!
 //! Nothing here blocks the UI thread: PAM runs on a blocking thread (pam_unix waits about two
-//! seconds after a wrong password), the wallpaper is read and blurred on another, and Esc gives
-//! up on a check that never answers. No network: no request, no D-Bus call, nothing but the
-//! compositor, PAM and two files (the colours in state.toml, the wallpaper).
+//! seconds after a wrong password), the wallpaper is read on another,
+//! and Esc gives up on a check that never answers.
+//!
+//! What it shows, in one centred column and nothing in the corners (as macOS's and iOS's lock
+//! screens; the pick B from a picture, 2026-11-28): one line with the date, the weather last
+//! read, Wi-Fi and the battery; a large light clock; the music under it; the password field
+//! near the bottom. No account picture, keyboard layout or power buttons (one user, one
+//! layout; the machine sleeps by its lid and keys). The readers behind it (UPower,
+//! NetworkManager, MPRIS) run in the background and may fail or go away: none of them is on
+//! the password's path, which is the compositor and PAM alone.
 
 mod pam;
 mod secret;
 mod state;
 
 use crate::theme::{self, Scheme, text, tok};
-use crate::ui::{icon::Icon, label, label_w};
-use iced::widget::{Space, column, container, row, stack};
-use iced::{
-    Alignment, Anchor, ContentFit, Element, KeyboardInteractivity, Layer, LayerShellSettings,
-    Length, LockEvent, OutputEvent, OutputId, Subscription, SurfaceId, Task, Theme,
-};
+use crate::ui::core::{View, icon, label, label_w, rgba};
+use crate::ui::icon::Icon;
+use kestrel_runtime::{LockEvent, OutputEvent, OutputId, Subscription, SurfaceId, Task};
+use kestrel_scene::tiny_skia::Pixmap;
+use kestrel_ui::{col, el, row};
 use state::{Effect, Input, Lock, Session, Status};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The picture behind is blurred at this width (then drawn stretched, which smooths it more):
@@ -32,10 +46,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const BLUR_WIDTH: u32 = 480;
 /// Gaussian blur strength at `BLUR_WIDTH`.
 const BLUR_SIGMA: f32 = 6.0;
-/// How much of `base` lies over the picture, so text stays easy to read.
-const SCRIM: f32 = 0.45;
+/// How much of `base` lies over the picture: enough for the clock to read, little enough that
+/// the wallpaper's colours show.
+const SCRIM: f32 = 0.2;
+/// How much more of it at the bottom, where the field and its words are.
+const SCRIM_FOOT: f32 = 0.45;
+/// Where the date begins and how far the field sits from the bottom, as parts of
+/// the height.
+const TOP: f32 = 0.12;
+const FOOT: f32 = 0.12;
+/// The pills' height and distance from the screen's edges: the bar's (`tok::BAR` less its
+/// inset, about where the bar's pills sit).
+const PILL_H: f32 = tok::BAR - 6.0;
+/// The password field's width, the typed dots' size.
+const FIELD_W: f32 = 260.0;
+const DOT: f32 = 7.0;
+/// The clock's weight (`theme::CLOCK_FONT` holds only this one).
+const CLOCK_WEIGHT: crate::theme::Weight = 300;
+/// The music pill: its width, cover and round buttons.
+const MUSIC_W: f32 = 360.0;
+const ART: f32 = 40.0;
+const SIDE: f32 = 32.0;
+/// The first frame waits for the wallpaper at most this long (a slow or broken file never
+/// holds the lock back).
+const HOLD: std::time::Duration = std::time::Duration::from_millis(300);
 /// At most this many dots for the typed characters (the field's width).
-const MAX_DOTS: usize = 24;
+const MAX_DOTS: usize = 18;
 
 /// Set when the compositor refused the lock (another lock screen holds the session).
 static REFUSED: AtomicBool = AtomicBool::new(false);
@@ -43,26 +79,65 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 pub struct App {
     lock: Lock,
     scheme: Scheme,
-    /// The login name PAM checks, and what is shown (the full name when there is one).
+    /// The login name PAM checks.
     user: String,
-    shown_name: String,
     surfaces: HashMap<OutputId, SurfaceId>,
-    wallpaper: Option<iced::widget::image::Handle>,
+    /// The screens, drawn on the core.
+    host: crate::render::Bars,
+    wallpaper: Option<Arc<Pixmap>>,
+    /// The screens may be drawn: the wallpaper is in, or there is none, or `HOLD` has passed.
+    /// Until then nothing is drawn, so the first frame is the whole lock screen (it drew plain
+    /// colour first and the wallpaper a moment later: a flash at every lock, a report
+    /// 2026-11-23; Noctalia's `holdFirstFrameUntil` waits for its wallpaper the same way).
+    ready: bool,
+    /// When the lock started (the log says how long the first frame waited).
+    started: std::time::Instant,
     now: chrono::DateTime<chrono::Local>,
     h12: bool,
     /// devtools: check against the stand-in password instead of PAM.
     preview: bool,
+    /// What the status line and the music show, as their readers last said.
+    power: Option<crate::services::power::State>,
+    net: Option<crate::services::network::State>,
+    media: crate::services::mpris::State,
+    /// Counts the music's updates (`Message::MediaReady` applies only the latest).
+    media_seen: u64,
+    /// How many characters were sent to be checked: their dots stay, dimmed, while the check
+    /// runs (the field went empty at Enter until the answer came).
+    sent: usize,
+    /// The weather the shell last read (its cache file).
+    weather: Option<crate::services::web::Weather>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Message {
     Session(LockEvent),
     Output(OutputEvent),
-    Key(Input),
-    Modifiers,
+    /// A key, and whether Caps Lock is on.
+    Key(Input, bool),
+    /// Whether Caps Lock is on, changed.
+    Modifiers(bool),
     Verdict(u64, pam::Verdict),
-    Wallpaper(Option<iced::widget::image::Handle>),
+    /// The wallpaper, blurred.
+    Wallpaper(Option<Arc<Pixmap>>),
+    /// `HOLD` has passed: draw, wallpaper or not.
+    Ready,
     Tick,
+    /// A screen may now be drawn: taken over in this update's sync.
+    Configured,
+    /// Something else on a screen: nothing to do.
+    Nothing,
+    /// The pointer on a screen (its buttons: the music's, the power ones).
+    Pointer(
+        SurfaceId,
+        kestrel_runtime::Event,
+        Option<kestrel_runtime::Point>,
+    ),
+    Power(crate::services::power::State),
+    Net(Box<crate::services::network::State>),
+    Media(crate::services::mpris::State),
+    /// The music, its covers decoded.
+    MediaReady(u64, crate::services::mpris::State),
 }
 
 #[cfg(feature = "devtools")]
@@ -75,22 +150,35 @@ fn preview_on() -> bool {
     false
 }
 
-fn boot(user: String, shown_name: String) -> (App, Task<Message>) {
+fn boot(user: String) -> (App, Task<Message>) {
     let (scheme, _) = crate::prompt::look();
     let config = crate::config::load();
     let app = App {
         lock: Lock::default(),
         scheme,
         user,
-        shown_name,
         surfaces: HashMap::new(),
+        host: crate::render::Bars::named("lock"),
         wallpaper: None,
+        ready: config.wallpaper.is_none(),
+        started: std::time::Instant::now(),
         now: chrono::Local::now(),
         h12: config.clock.format == crate::config::ClockFormat::H12,
         preview: preview_on(),
+        power: None,
+        net: None,
+        media: crate::services::mpris::State::default(),
+        media_seen: 0,
+        sent: 0,
+        weather: crate::services::web::cached_weather(),
     };
     // The lock first: nothing else is waited for before the screen is locked.
-    let task = Task::batch([iced::lock_session(), load_wallpaper(config.wallpaper)]);
+    let task = Task::batch([
+        kestrel_runtime::task::lock_session(),
+        load_wallpaper(config.wallpaper),
+        Task::perform(tokio::time::sleep(HOLD), |()| Message::Ready),
+        crate::render::priority(false),
+    ]);
     (app, task)
 }
 
@@ -114,11 +202,7 @@ fn load_wallpaper(path: Option<String>) -> Task<Message> {
                 let small = img.resize_exact(BLUR_WIDTH, h, image::imageops::FilterType::Triangle);
                 let blurred = image::imageops::fast_blur(&small.into_rgba8(), BLUR_SIGMA);
                 let (w, h) = blurred.dimensions();
-                Some(iced::widget::image::Handle::from_rgba(
-                    w,
-                    h,
-                    blurred.into_raw(),
-                ))
+                crate::render::pixmap(w, h, blurred.into_raw())
             })
             .await
             .ok()
@@ -126,6 +210,25 @@ fn load_wallpaper(path: Option<String>) -> Task<Message> {
         },
         Message::Wallpaper,
     )
+}
+
+/// A button on a screen was pressed (the kit's buttons send the shell's commands): the
+/// music's controls.
+fn act(app: &mut App, cmd: &str) -> Task<Message> {
+    use crate::services::mpris::Command;
+    let bus = app.media.main().map(|p| p.bus.clone());
+    let media = |c: Command| Task::future(crate::services::mpris::command(c)).discard();
+    match (cmd, bus) {
+        ("media previous", Some(b)) => media(Command::Previous(b)),
+        ("media play-pause", Some(b)) => media(Command::PlayPause(b)),
+        ("media next", Some(b)) => media(Command::Next(b)),
+        ("submit", _) => {
+            app.sent = app.lock.input.chars();
+            let e = app.lock.key(Input::Submit);
+            effect(app, e)
+        }
+        _ => Task::none(),
+    }
 }
 
 /// Carries out what the lock state decided.
@@ -166,10 +269,27 @@ fn check(user: &str, password: secret::Secret, _preview: bool) -> pam::Verdict {
 /// flushes the unlock before it stops).
 fn unlock(_proof: pam::Accepted) -> Task<Message> {
     log::info!("unlocked");
-    Task::batch([iced::unlock_session(), iced_runtime::exit().into()])
+    Task::batch([
+        kestrel_runtime::task::unlock_session(),
+        kestrel_runtime::task::exit(),
+    ])
 }
 
 pub fn update(app: &mut App, m: Message) -> Task<Message> {
+    let task = handle(app, m);
+    // Each screen with the view as it is now (differences only), once it can be whole.
+    let live: Vec<(SurfaceId, OutputId)> = if app.ready {
+        app.surfaces.iter().map(|(o, s)| (*s, *o)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut host = std::mem::take(&mut app.host);
+    let _ = host.sync(&live, |_, w, h| Some(screen(app, w, h)));
+    app.host = host;
+    task
+}
+
+fn handle(app: &mut App, m: Message) -> Task<Message> {
     match m {
         Message::Session(LockEvent::Locked) => {
             log::info!("session locked");
@@ -183,28 +303,31 @@ pub fn update(app: &mut App, m: Message) -> Task<Message> {
             } else {
                 log::warn!("the compositor ended the lock");
             }
-            iced_runtime::exit().into()
+            kestrel_runtime::task::exit()
         }
         Message::Output(OutputEvent::Added(info)) => {
             if app.surfaces.contains_key(&info.id) {
                 return Task::none();
             }
-            let (id, task) = iced::new_lock_surface(info.id);
+            let (id, task) = kestrel_runtime::task::new_lock_surface(info.id);
             app.surfaces.insert(info.id, id);
             task
         }
         Message::Output(OutputEvent::Removed(output)) => match app.surfaces.remove(&output) {
-            Some(id) => iced::destroy_layer_surface(id),
+            Some(id) => kestrel_runtime::task::destroy_layer_surface(id),
             None => Task::none(),
         },
         Message::Output(_) => Task::none(),
-        Message::Key(input) => {
-            app.lock.caps_lock = iced::caps_lock();
+        Message::Key(input, caps) => {
+            app.lock.caps_lock = caps;
+            if matches!(input, Input::Submit) {
+                app.sent = app.lock.input.chars();
+            }
             let e = app.lock.key(input);
             effect(app, e)
         }
-        Message::Modifiers => {
-            app.lock.caps_lock = iced::caps_lock();
+        Message::Modifiers(caps) => {
+            app.lock.caps_lock = caps;
             Task::none()
         }
         Message::Verdict(n, v) => {
@@ -215,29 +338,83 @@ pub fn update(app: &mut App, m: Message) -> Task<Message> {
             effect(app, e)
         }
         Message::Wallpaper(w) => {
+            if !app.ready {
+                log::info!(
+                    "first frame held {} ms for the wallpaper{}",
+                    app.started.elapsed().as_millis(),
+                    if w.is_some() {
+                        ""
+                    } else {
+                        " (unreadable: plain colour)"
+                    }
+                );
+            }
             app.wallpaper = w;
+            app.ready = true;
+            Task::none()
+        }
+        Message::Ready => {
+            if !app.ready {
+                log::warn!("the wallpaper was not ready in time: drawn without it");
+            }
+            app.ready = true;
             Task::none()
         }
         Message::Tick => {
             app.now = chrono::Local::now();
             Task::none()
         }
+        Message::Configured | Message::Nothing => Task::none(),
+        Message::Pointer(id, e, at) => {
+            let mut host = std::mem::take(&mut app.host);
+            let asked = host.input(id, &e, at);
+            app.host = host;
+            Task::batch(asked.into_iter().filter_map(|m| match m {
+                crate::app::Message::Ipc(cmd) => Some(act(app, &cmd)),
+                _ => None,
+            }))
+        }
+        Message::Power(p) => {
+            app.power = Some(p);
+            Task::none()
+        }
+        Message::Net(n) => {
+            app.net = Some(*n);
+            Task::none()
+        }
+        // Its covers decoded off the UI thread first (a decode is 10-20 ms), as the shell's.
+        Message::Media(m) => {
+            app.media_seen += 1;
+            let seen = app.media_seen;
+            let cold: Vec<String> = m
+                .players
+                .iter()
+                .filter_map(|p| p.art.clone())
+                .filter(|a| !crate::panels::media::art_ready(a))
+                .collect();
+            if cold.is_empty() {
+                app.media = m;
+                return Task::none();
+            }
+            Task::perform(
+                async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cold.iter().for_each(|a| crate::panels::media::warm_art(a));
+                    })
+                    .await;
+                    m
+                },
+                move |m| Message::MediaReady(seen, m),
+            )
+        }
+        // Only the latest: an older state whose covers took longer never replaces a newer one.
+        Message::MediaReady(seen, m) => {
+            if seen == app.media_seen {
+                app.media = m;
+            }
+            Task::none()
+        }
     }
-}
-
-/// What a lock surface shows, as a number: a surface is redrawn only when it changes (the
-/// clock's tick every second redraws once a minute).
-pub fn redraw_key(app: &App, _id: SurfaceId) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    app.now.format("%Y%m%d%H%M").to_string().hash(&mut h);
-    app.lock.input.chars().min(MAX_DOTS + 1).hash(&mut h);
-    app.lock.status.hash(&mut h);
-    app.lock.caps_lock.hash(&mut h);
-    app.wallpaper.is_some().hash(&mut h);
-    let k = h.finish();
-    // Never the "not ready" key: that would hold the surface back.
-    Some(if k == iced::NOT_READY { 0 } else { k })
 }
 
 fn time_text(app: &App) -> String {
@@ -248,127 +425,338 @@ fn time_text(app: &App) -> String {
     }
 }
 
-/// The status line under the field, in its colour. Empty keeps its height (nothing moves).
-fn status_line(app: &App) -> (String, iced::Color) {
+/// The status line under the field, in its colour: what went wrong, else that Caps Lock is on.
+/// Empty keeps its height (nothing moves).
+fn status_line(app: &App) -> (String, crate::theme::Color) {
     let s = app.scheme;
     match &app.lock.status {
-        Status::None => (String::new(), s.ink_dim),
-        Status::Checking => ("Checking…".into(), s.ink_dim),
         Status::Wrong(None) => ("Wrong password".into(), s.bad),
         Status::Wrong(Some(why)) => (format!("Wrong password. {why}"), s.bad),
         Status::Failed(why) => (format!("Could not check the password: {why}"), s.bad),
+        // No words while checking (as macOS): the dots dim until the answer.
+        Status::None | Status::Checking if app.lock.caps_lock => {
+            ("Caps Lock is on".into(), s.ink_dim)
+        }
+        Status::None | Status::Checking => (String::new(), s.ink_dim),
     }
 }
 
-fn field(app: &App) -> Element<'_, Message> {
+/// The shell's one floating material (`modules::kit::frost`, the bar's pills): its dark tint
+/// with a faint rim. The blurred wallpaper under it stands in for the compositor's blur.
+fn glass(s: Scheme, e: View, radius: f32) -> View {
+    e.radius(radius)
+        .fill(rgba(s.base.scale_alpha(tok::GLASS * s.opacity)))
+        .border(tok::HAIR, rgba(s.ink.scale_alpha(tok::FILL * s.opacity)))
+}
+
+/// The password field: a capsule in the bar's material, as tall as the bar's pills, with the
+/// typed dots (or what to type) and Enter as a round button at its end, as the bar's round
+/// buttons. A wrong password turns its rim red.
+fn field(app: &App) -> View {
     let s = app.scheme;
-    let n = app.lock.input.chars();
     let checking = app.lock.is_checking();
-    let content: Element<'_, Message> = if n == 0 && !checking {
-        label("Password", text::BODY, s.ink_faint).into()
+    let n = if checking {
+        app.sent
     } else {
-        let dot = if checking { s.ink_faint } else { s.ink };
-        let dots = (0..n.min(MAX_DOTS)).map(|_| {
-            container(Space::new())
-                .width(tok::M)
-                .height(tok::M)
-                .style(move |_| container::Style {
-                    background: Some(dot.into()),
-                    border: iced::Border::default().rounded(tok::FULL),
-                    ..container::Style::default()
-                })
-                .into()
-        });
-        row(dots).spacing(tok::S).align_y(Alignment::Center).into()
+        app.lock.input.chars()
+    };
+    let secs = |t: f32| std::time::Duration::from_secs_f32(crate::motion::secs(t));
+    let ease = |t: f32| kestrel_ui::Motion::EaseOut(secs(t));
+    // The placeholder and the dots are two layers in one place that cross-fade, so nothing
+    // moves when the first key is typed or the field is cleared after a wrong password (they
+    // took each other's place in the row: a jump and a flash at every Enter, a report).
+    let placeholder = el()
+        .layer()
+        .key("placeholder")
+        .center()
+        .child(label("Enter password", text::BODY, s.ink_faint))
+        .away(kestrel_ui::Away::FADE)
+        .enter(ease(tok::MORPH_IN))
+        .leave(ease(tok::MORPH_OUT));
+    let dot = rgba(if checking { s.ink_faint } else { s.ink });
+    let dots = el().layer().key("dots").center().child(
+        row()
+            .gap(tok::XS + tok::XXS)
+            .center_cross()
+            .children((0..n.min(MAX_DOTS)).map(|i| {
+                // Each dot pops in as its key is typed and shrinks away when deleted (iOS's
+                // passcode dots); while the password is checked they dim together, smoothly.
+                let d = el()
+                    .key(format!("dot{i}"))
+                    .size(DOT, DOT)
+                    .radius(tok::FULL)
+                    .fill(dot)
+                    .tones(ease(tok::MORPH_IN));
+                match crate::modules::kit::spring(tok::SPRING_SYMBOL) {
+                    Some(pop) => d
+                        .away(kestrel_ui::Away::FADE.scale(0.3))
+                        .enter(pop)
+                        .leave(ease(tok::MORPH_OUT)),
+                    None => d,
+                }
+            })),
+    );
+    let mut inside = el().grow().h_full();
+    inside = if n == 0 && !checking {
+        inside.child(placeholder)
+    } else {
+        inside.child(dots)
+    };
+    // Enter, there while there is something to send; it fades in and out in its own place.
+    let slot = el().size(tok::BAR_ITEM, tok::BAR_ITEM);
+    let go = if n > 0 && !checking {
+        slot.child(
+            el().layer()
+                .key("go")
+                .radius(tok::FULL)
+                .fill(rgba(s.ink.scale_alpha(tok::FILL_STRONG)))
+                .center()
+                .child(icon(Icon::ChevronRight, tok::ICON, s.ink))
+                .away(kestrel_ui::Away::FADE.scale(0.6))
+                .enter(ease(tok::MORPH_IN))
+                .leave(ease(tok::MORPH_OUT))
+                // Pressed, it sends the password as Enter does.
+                .on_press(crate::ui::core::send(crate::app::Message::Ipc(
+                    "submit".into(),
+                ))),
+        )
+    } else {
+        slot
     };
     let wrong = matches!(app.lock.status, Status::Wrong(_) | Status::Failed(_));
-    let edge = if wrong { s.bad } else { s.line };
-    container(
-        row![
-            crate::ui::icon(Icon::Lock, tok::ICON, s.ink_dim),
-            container(content)
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-        ]
-        .spacing(tok::M)
-        .align_y(Alignment::Center),
+    let edge = if wrong {
+        s.bad
+    } else {
+        s.ink.scale_alpha(tok::FILL)
+    };
+    glass(
+        s,
+        row()
+            .w(FIELD_W)
+            .h(PILL_H)
+            .padding(tok::XXS, tok::XXS)
+            .center_cross()
+            // As wide as the button on the right, so the dots sit in the middle.
+            .child(el().w(tok::BAR_ITEM))
+            .child(inside)
+            .child(go),
+        tok::FULL,
     )
-    .width(tok::PANEL_S)
-    .height(tok::H_ROW)
-    .padding([tok::NONE, tok::L])
-    .align_y(Alignment::Center)
-    .style(move |_| container::Style {
-        background: Some(s.raised.into()),
-        border: iced::Border::default()
-            .rounded(tok::FULL)
-            .width(tok::HAIR)
-            .color(edge),
-        ..container::Style::default()
-    })
-    .into()
+    // The red edge of a wrong password comes and goes smoothly.
+    .border(tok::HAIR, rgba(edge))
+    .tones(ease(tok::MORPH_IN))
 }
 
-pub fn view(app: &App, id: SurfaceId) -> Element<'_, Message> {
-    if !app.surfaces.values().any(|s| *s == id) {
-        return Space::new().into();
-    }
+/// The music playing (or paused), under the clock: one quiet pill in the lock's own glass, as
+/// the password field is, with the cover, the title over the artist, and previous, play/pause
+/// and next as plain round buttons (the shell's ghost controls). No accent block and no wash
+/// of the cover's colour: on a lock screen the music is a footnote to the clock, as iOS's
+/// compact player (a report 2026-11-28: the big tinted card read loud and out of place).
+fn music(app: &App) -> Option<View> {
+    use crate::ui::control::Kind;
+    use crate::ui::core::{kind, send};
     let s = app.scheme;
-    let background: Element<'_, Message> = match &app.wallpaper {
-        Some(h) => iced::widget::image(h.clone())
-            .content_fit(ContentFit::Cover)
-            .filter_method(iced::widget::image::FilterMethod::Linear)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
-        None => Space::new().width(Length::Fill).height(Length::Fill).into(),
+    let p = app.media.main().filter(|p| !p.title.is_empty())?;
+    let art = match crate::panels::media::art_pixmap(p, ART, tok::R_CONTROL()) {
+        Some(pic) => kestrel_ui::image(pic).size(ART, ART),
+        None => el()
+            .size(ART, ART)
+            .radius(tok::R_CONTROL())
+            .fill(rgba(s.ink.scale_alpha(tok::FILL)))
+            .center()
+            .child(icon(Icon::Music, tok::ICON, s.ink_faint)),
     };
-    let base = s.base;
-    let scrim_alpha = if app.wallpaper.is_some() { SCRIM } else { 1.0 };
-    let scrim = container(Space::new())
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(base.scale_alpha(scrim_alpha).into()),
-            ..container::Style::default()
-        });
-    let (status, status_color) = status_line(app);
-    let caps = if app.lock.caps_lock {
-        "Caps Lock is on"
-    } else {
-        ""
+    let words_w = MUSIC_W - 2.0 * tok::M - ART - tok::L - 3.0 * SIDE - tok::S;
+    let mut words = col().w(words_w).gap(tok::XXS).child(label_w(
+        crate::ui::fit(&p.title, text::BODY, words_w),
+        text::BODY,
+        s.ink,
+        theme::SEMIBOLD,
+    ));
+    if !p.artist.is_empty() {
+        words = words.child(label(
+            crate::ui::fit(&p.artist, text::SMALL, words_w),
+            text::SMALL,
+            s.ink_dim,
+        ));
+    }
+    let button = |i: Icon, cmd: &'static str, can: bool| {
+        let b = kind(
+            el().size(SIDE, SIDE).center().radius(tok::FULL).child(icon(
+                i,
+                tok::ICON_M,
+                if can { s.ink } else { s.ink_faint },
+            )),
+            s,
+            Kind::Ghost,
+        );
+        if can {
+            b.on_press(send(crate::app::Message::Ipc(cmd.into())))
+        } else {
+            b
+        }
     };
-    let content = column![
-        label_w(time_text(app), text::HERO, s.ink, theme::SEMIBOLD),
-        label(
-            app.now.format("%A %-d %B").to_string(),
-            text::HEADING,
-            s.ink_dim
+    let body = row()
+        .w(MUSIC_W)
+        .h(ART + 2.0 * tok::M)
+        .padding(tok::M, tok::M)
+        .gap(tok::L)
+        .center_cross()
+        .child(art)
+        .child(words)
+        .child(
+            row()
+                .gap(tok::XXS)
+                .center_cross()
+                .child(button(Icon::SkipBack, "media previous", p.can_prev))
+                .child(button(
+                    if p.playing { Icon::Pause } else { Icon::Play },
+                    "media play-pause",
+                    true,
+                ))
+                .child(button(Icon::SkipForward, "media next", p.can_next)),
+        );
+    Some(appear(glass(s, body, tok::R_CARD()).key("music")))
+}
+
+/// Comes in and goes with a short fade (the shell's appearing motion), nothing while motion is
+/// off.
+fn appear(e: View) -> View {
+    let secs = |t: f32| std::time::Duration::from_secs_f32(crate::motion::secs(t));
+    e.away(kestrel_ui::Away::FADE)
+        .enter(kestrel_ui::Motion::EaseOut(secs(tok::MORPH_IN)))
+        .leave(kestrel_ui::Motion::EaseOut(secs(tok::MORPH_OUT)))
+}
+
+/// The date, with the weather the shell last read beside it (its picture, as the bar's).
+fn date_line(app: &App) -> View {
+    let s = app.scheme;
+    let mut r = row().gap(tok::M).center_cross().child(label_w(
+        app.now.format("%A, %-d %B").to_string(),
+        text::HEADING,
+        s.ink,
+        theme::MEDIUM,
+    ));
+    if let Some(wx) = &app.weather {
+        let pic = match crate::ui::weather_picture(wx.code, wx.is_day, tok::WEATHER_BAR) {
+            Some(p) => kestrel_ui::image(p).size(tok::WEATHER_BAR, tok::WEATHER_BAR),
+            None => icon(crate::ui::weather_icon(wx), tok::ICON_M, s.ink),
+        };
+        r = r.child(
+            row()
+                .gap(tok::XS)
+                .center_cross()
+                .child(pic)
+                .child(crate::ui::core::figures(
+                    format!("{:.0}°", wx.temp),
+                    text::HEADING,
+                    s.ink,
+                    theme::MEDIUM,
+                )),
+        );
+    }
+    r
+}
+
+/// The clock: Rubik Light (`theme::CLOCK_FONT`), large, its digits all one width.
+fn clock(app: &App) -> View {
+    let mut run = text::run(time_text(app), text::HERO, CLOCK_WEIGHT).tabular();
+    run.family = Some(theme::CLOCK_FAMILY.to_string());
+    kestrel_ui::text(run, rgba(app.scheme.ink))
+}
+
+/// One screen, `w` × `h`: the wallpaper (blurred, dimmed, darker towards the bottom); one line
+/// with the date, the weather, Wi-Fi and the battery over a large light clock and the music;
+/// the password field near the bottom with its status line under it (keeping its height:
+/// nothing moves). One centred column, nothing in the corners.
+fn screen(app: &App, w: f32, h: f32) -> View {
+    let s = app.scheme;
+    let mut root = el().size(w, h).clip();
+    // The picture covers the screen (cut to its shape, centred).
+    if let Some(p) = &app.wallpaper {
+        let (pw, ph) = (p.width() as f32, p.height() as f32);
+        let k = (w / pw.max(1.0)).max(h / ph.max(1.0));
+        let (cw, ch) = (pw * k, ph * k);
+        root = root.child(
+            el().layer().child(
+                kestrel_ui::image(p.clone())
+                    .size(cw, ch)
+                    .at((w - cw) / 2.0, (h - ch) / 2.0),
+            ),
+        );
+    }
+    let scrim = if app.wallpaper.is_some() { SCRIM } else { 1.0 };
+    root = root.child(
+        el().layer()
+            .fill(rgba(s.base.scale_alpha(scrim)))
+            // Darker where the field and its words are.
+            .gradient(rgba(s.base.scale_alpha((scrim + SCRIM_FOOT).min(1.0)))),
+    );
+    // One line at the top (the date, the weather, Wi-Fi and the battery), the clock, the
+    // music: everything in one centred column, nothing in the corners.
+    let mut line = row().gap(tok::XL).center_cross().child(date_line(app));
+    if let Some(st) = quiet_status(app) {
+        line = line.child(st);
+    }
+    let mut top = col().w(w).center_cross().child(line).child(clock(app));
+    if let Some(m) = music(app) {
+        top = top.child(el().h(tok::XL)).child(m);
+    }
+    root = root.child(el().layer().at(0.0, (h * TOP).round()).child(top));
+    // The field and its line, near the bottom.
+    let (said, said_color) = status_line(app);
+    let bottom = col().gap(tok::L).center_cross().child(field(app)).child(
+        el().h(tok::H_SMALL)
+            .child(label(said, text::SMALL, said_color)),
+    );
+    root.child(
+        el().layer().child(
+            col()
+                .size(w, h)
+                .center_cross()
+                .child(el().grow())
+                .child(bottom)
+                .child(el().h(h * FOOT)),
         ),
-        Space::new().height(tok::XXXL),
-        label(app.shown_name.as_str(), text::TITLE, s.ink_dim),
-        field(app),
-        container(label(status, text::SMALL, status_color)).height(tok::H_SMALL),
-        container(label(caps, text::SMALL, s.warn)).height(tok::H_SMALL),
-    ]
-    .spacing(tok::M)
-    .align_x(Alignment::Center);
-    stack![
-        background,
-        scrim,
-        container(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-    ]
-    .into()
+    )
+}
+
+/// Wi-Fi and the battery, quiet (no pill): what a locked machine may want to know at a glance.
+fn quiet_status(app: &App) -> Option<View> {
+    let s = app.scheme;
+    let mut r = row().gap(tok::L).center_cross();
+    let mut any = false;
+    if let Some(n) = app.net.as_ref().filter(|n| n.available) {
+        r = r.child(icon(crate::panels::control::wifi_icon(n), tok::ICON, s.ink));
+        any = true;
+    }
+    if let Some(p) = app.power.as_ref().filter(|p| p.has_battery) {
+        r = r.child(
+            row()
+                .gap(tok::XS)
+                .center_cross()
+                .child(crate::ui::core::figures(
+                    format!("{:.0}%", p.percent),
+                    text::HEADING,
+                    s.ink,
+                    theme::MEDIUM,
+                ))
+                .child(icon(
+                    crate::panels::control::battery_icon(p),
+                    tok::ICON_M,
+                    s.ink,
+                )),
+        );
+        any = true;
+    }
+    any.then_some(r)
 }
 
 /// A key as the lock screen understands it (`None`: not for it).
-fn key_input(e: iced::event::Event) -> Option<Message> {
-    use iced::keyboard::{Event, Key, key::Named};
+fn key_input(e: kestrel_runtime::Event) -> Option<Message> {
+    use kestrel_runtime::keyboard::{Event, Key, key::Named};
     match e {
-        iced::event::Event::Keyboard(Event::KeyPressed {
+        kestrel_runtime::Event::Keyboard(Event::KeyPressed {
             key,
             modifiers,
             text,
@@ -383,24 +771,23 @@ fn key_input(e: iced::event::Event) -> Option<Message> {
                 _ if modifiers.control() || modifiers.alt() || modifiers.logo() => return None,
                 _ => Input::Text(state::Chars::new(text.as_deref()?)?),
             };
-            Some(Message::Key(input))
+            Some(Message::Key(input, modifiers.caps_lock()))
         }
-        iced::event::Event::Keyboard(Event::ModifiersChanged(_)) => Some(Message::Modifiers),
+        kestrel_runtime::Event::Keyboard(Event::ModifiersChanged(m)) => {
+            Some(Message::Modifiers(m.caps_lock()))
+        }
         _ => None,
     }
 }
 
 pub fn subscription(_app: &App) -> Subscription<Message> {
     Subscription::batch([
-        iced::session_lock_events().map(Message::Session),
-        iced::output_events().map(Message::Output),
-        iced::event::listen_with(|e, _status, _id| key_input(e)),
-        iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick),
+        kestrel_runtime::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick),
+        // What the status line and the music show (none of it on the password's path).
+        crate::subs::power().map(Message::Power),
+        crate::subs::network().map(|n| Message::Net(Box::new(n))),
+        crate::subs::mpris().map(Message::Media),
     ])
-}
-
-pub fn theme(_app: &App, _id: SurfaceId) -> Theme {
-    Theme::Dark
 }
 
 /// Runs the lock screen until the password is accepted. An error when it could not lock.
@@ -412,28 +799,18 @@ pub fn run() -> anyhow::Result<()> {
         return Ok(());
     };
     // Who to check, before anything is locked: without it the screen could never unlock.
-    let Some((user, full)) = pam::current_user() else {
+    let Some((user, _)) = pam::current_user() else {
         anyhow::bail!("kestrel lock: cannot tell which user this is; not locking");
     };
-    let shown = full.unwrap_or_else(|| user.clone());
-    iced::application(move || boot(user, shown), update, view)
+    kestrel_runtime::application(move || boot(user), update)
         .subscription(subscription)
-        .theme(theme)
-        .redraw_key(redraw_key)
-        .default_font(crate::theme::FONT)
-        .font(crate::ui::icon::BYTES)
-        .font(crate::theme::RUBIK_MEDIUM)
-        .font(crate::theme::RUBIK_SEMIBOLD)
-        .font(crate::theme::RUBIK_BOLD)
-        .antialiasing(true)
-        // A 1 px placeholder, as the prompt process has; the lock surfaces are made per output.
-        .layer_shell(LayerShellSettings {
-            layer: Layer::Background,
-            size: Some((1, 1)),
-            anchor: Anchor::TOP | Anchor::LEFT,
-            keyboard_interactivity: KeyboardInteractivity::None,
-            namespace: "kestrel-lock-root".into(),
-            ..LayerShellSettings::default()
+        .on_lock(Message::Session)
+        .on_output(Message::Output)
+        .on_configured(|_| Message::Configured)
+        // A screen's keys (each screen has the keyboard while it is the focused one).
+        .on_input(|id, e, at| match e {
+            kestrel_runtime::Event::Keyboard(_) => key_input(e).unwrap_or(Message::Nothing),
+            _ => Message::Pointer(id, e, at),
         })
         .run()?;
     if REFUSED.load(Ordering::Relaxed) {
@@ -470,4 +847,49 @@ fn single_instance() -> Option<Option<std::fs::File>> {
     // screen from locking.
     let held = std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK);
     if held { None } else { Some(None) }
+}
+
+/// The lock screen as the screen checks draw it (`screens.rs`): a made-up machine (no wallpaper,
+/// a fixed time, on battery, a player), never the user's config or cached weather.
+#[cfg(test)]
+pub(crate) fn shot_view(w: f32, h: f32) -> View {
+    use chrono::TimeZone;
+    let app = App {
+        lock: Lock::default(),
+        scheme: Scheme::default(),
+        user: String::new(),
+        surfaces: HashMap::new(),
+        host: crate::render::Bars::named("lock"),
+        wallpaper: None,
+        ready: true,
+        started: std::time::Instant::now(),
+        now: chrono::Local
+            .with_ymd_and_hms(2026, 11, 30, 9, 41, 0)
+            .single()
+            .unwrap_or_else(chrono::Local::now),
+        h12: false,
+        preview: false,
+        power: Some(crate::services::power::State {
+            has_battery: true,
+            on_battery: true,
+            percent: 64.0,
+            ..Default::default()
+        }),
+        net: None,
+        media: crate::services::mpris::State {
+            players: vec![crate::services::mpris::Player {
+                bus: "org.mpris.MediaPlayer2.shots".into(),
+                identity: "Music".into(),
+                title: "Midnight City".into(),
+                artist: "M83".into(),
+                playing: true,
+                length: 243_000_000,
+                ..Default::default()
+            }],
+        },
+        media_seen: 0,
+        sent: 0,
+        weather: None,
+    };
+    screen(&app, w, h)
 }

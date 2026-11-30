@@ -1,19 +1,20 @@
-//! The bar: the top edge of the kestrel surface, and the panels hanging from it.
+//! The bar's shared geometry (lanes, pills, workspaces, where panels and banners go) and the
+//! overlay surface: the click catcher outside an open panel and the drop-down pop-up when the
+//! island does not host it. The bar itself is on kestrel's own core (`shell::core_bar`), as are
+//! panels and banners (`render::Panels`).
 
-use crate::app::{App, Message, OSD_WIDTH, Output, TOAST_WIDTH};
-use crate::panels::{self, PanelKind};
+use crate::app::{App, OSD_WIDTH, TOAST_WIDTH};
 use crate::services::hyprland;
+use crate::theme::text;
 use crate::theme::tok;
-use crate::theme::{Scheme, text};
-use crate::ui::shape::{BarShape, Drop};
-use crate::ui::{self, label, label_w};
-use iced::widget::{Space, canvas, container, mouse_area, pin, row, stack};
-use iced::{Alignment, Element, Length, Point};
+use crate::ui::{self};
 
 /// Workspace slot size and spacing in the bar.
 pub const SLOT: f32 = 28.0;
 /// The pills' top edge: where what grows out of the island (banners, the notifications) starts.
 const GROWN_TOP: f32 = 3.0;
+/// A colour card's format names' column (`expanded_core`), so the values line up.
+const FORMAT_W: f32 = 44.0;
 
 /// Where the island's notification card is on an output `screen_w` wide, as (x, y, width,
 /// height): its one source, used to draw it and for its click area (app.rs `sync_surfaces`),
@@ -33,12 +34,6 @@ pub const PILL_BOTTOM: f32 = tok::BAR - 3.0;
 /// The floating pills' distance from the screen's sides.
 pub const PILL_MARGIN: f32 = 8.0;
 pub const SLOT_GAP: f32 = 2.0;
-
-/// Left edge and width of the highlight behind the active workspace.
-pub fn pill_geometry(_h: &hyprland::State, _monitor: &str, active: i32, n: u32) -> (f32, f32) {
-    let (first, _) = group(active, n);
-    ((active.max(1) - first) as f32 * (SLOT + SLOT_GAP), SLOT)
-}
 
 /// The workspaces the bar shows: the group of `n` holding `active` (1–5, 6–10, …), as ii does.
 /// It used to show every number up to the highest workspace, so one stray workspace 28 put 28
@@ -67,619 +62,506 @@ pub fn scroll_target(h: &hyprland::State, active: i32, n: u32, step: i32) -> i32
     ids[(at + step).rem_euclid(len) as usize]
 }
 
-/// The bar's buttons on output `o`, as one place for the keyboard: one name per screen, as
-/// an operation reaches every surface and must move along one bar only.
-pub fn root(o: &Output) -> iced::widget::Id {
-    iced::widget::Id::from(format!("kestrel-bar-{}", o.name))
-}
-
-/// The bar surface: the bar itself (its band in the full style, the pills) and the frame's top
-/// corners under it. Only as tall as that, so the bar's own motion (visualiser, workspaces,
-/// clock) repaints a strip, not the screen.
-pub fn view<'a>(app: &'a App, o: &'a Output) -> Element<'a, Message> {
-    build(app, o, false)
-}
-
-/// The overlay surface: panels, toasts and pop-ups over the whole output, and a click catcher
-/// outside the bar while a panel is open. Draws nothing (and repaints nothing) when idle.
-pub fn overlay<'a>(app: &'a App, o: &'a Output) -> Element<'a, Message> {
-    build(app, o, true)
-}
-
-/// Whether the overlay has anything to show on `o`.
-pub fn overlay_busy(app: &App, o: &Output) -> bool {
-    let focused = app.focused_output() == Some(o.id) && app.panel.is_none();
-    let island = crate::modules::island::hosts_osd(app);
-    app.panel.as_ref().is_some_and(|p| p.output == o.id)
-        || (focused && (app.toast_sheet.visible() || !app.toasts.is_empty()))
-        || (focused && !island && app.osd.is_some())
-}
-
-fn build<'a>(app: &'a App, o: &'a Output, overlay: bool) -> Element<'a, Message> {
-    let s = app.scheme;
-    let t = app.frame().thickness;
-    let pills = app.config.bar.style == crate::config::BarStyle::Pills;
-    let panel = app.panel.as_ref().filter(|p| p.output == o.id);
-    let focused = app.focused_output() == Some(o.id) && panel.is_none();
-    let drop = |x: f32, w: f32, h: f32| Drop {
-        x,
-        width: w,
-        height: h,
-        radius: tok::R_PANEL(),
-        join: tok::JOIN,
-        flush_left: !pills && x <= t + 0.5,
-        flush_right: !pills && x + w >= o.size.width - t - 0.5,
-        floating: pills,
-        top: tok::BAR + crate::ui::shape::FLOAT_GAP,
-    };
-    // Pills float with a margin; the full bar runs to the frame.
-    let edge = if pills { PILL_MARGIN } else { t };
-    let top_gap = if pills {
-        crate::ui::shape::FLOAT_GAP
-    } else {
-        0.0
-    };
-    // Banners grow out of the island, at the bar's centre (design call 2026-11-16).
-    let toast_x = card_rect(app.toast_sheet.natural, o.size.width).0;
-    let _ = edge;
-    let osd_x = ((o.size.width - OSD_WIDTH) / 2.0).round();
-    let mut drops = Vec::new();
-    // The panel opens by fading in at its full size (and closes the same way, faster); it does
-    // not unroll or move.
-    let mut panel_drop = None;
-    // On its own surface (floating style) the panel is drawn there, not here: the overlay only
-    // catches the click outside it.
-    let own = app.own_panel_surfaces();
-    if let Some(p) = panel.filter(|_| !own) {
-        let natural = app.natural.get(&p.kind).map_or(0.0, |s| s.height);
-        let k = p.progress(natural);
-        // Known before drawing (the overview): that, so frame and content change together.
-        let h = match p.kind.height_for(app) {
-            Some(h) => h,
-            None if p.h.value > 0.0 => p.h.value,
-            None => natural,
-        };
-        // Its size follows its content while open (the overview gains a card when you switch
-        // to an empty workspace): the frame and the content share one live width, centred
-        // where the panel opened and kept on screen.
-        let (x, w) = panel_span(app, p, o.size.width, edge);
-        let d = drop(x, w, h);
-        panel_drop = Some((d, k, h));
-    }
-    // Notifications always arrive as cards under the bar (design call 2026-11-13: squeezed into
-    // one line in the island they were hard to read); the island keeps the short pop-ups.
-    let show_toasts = focused && (app.toast_sheet.visible() || !app.toasts.is_empty());
-    // With the island in the bar, pop-ups live inside it instead of dropping a box.
-    let show_osd = focused && app.osd.is_some() && !crate::modules::island::hosts_osd(app);
-    // The island grown by a notification: its own shape, centred on it, from the pill's size to
-    // the banner's (app.toast_w and the sheet's height spring together).
-    let grown_w = app.toast_w.value.clamp(1.0, TOAST_WIDTH);
-    let grown_x = ((o.size.width - grown_w) / 2.0).round();
-    let grown_h = app
-        .toast_sheet
-        .h
-        .value
-        .max(if show_toasts { tok::BAR - 6.0 } else { 0.0 });
-    if show_toasts {
-        let mut d = drop(grown_x, grown_w, grown_h);
-        d.top = GROWN_TOP;
-        d.radius = ((tok::BAR - 6.0) / 2.0).max(tok::R_PANEL().min(grown_h / 2.0));
-        drops.push(d);
-    }
-    if show_osd {
-        drops.push(drop(osd_x, OSD_WIDTH, app.osd_sheet.h.value));
-    }
-
-    // The bar surface draws the band (and the frame's top corners); the overlay draws the
-    // toasts' and pop-ups' boxes, joined to the band where it is.
-    let shape = canvas(BarShape {
-        color: s.base.scale_alpha(panel_alpha(app)),
-        bar: tok::BAR,
-        frame: t,
-        corner: if overlay { 0.0 } else { app.frame().radius },
-        band: !pills && !overlay,
-        drops: if overlay { drops.clone() } else { Vec::new() },
-    })
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    // The bar's contents: built for the bar surface only.
-    let bar: Option<Element<'a, Message>> = (!overlay).then(|| {
-        let open = panel.filter(|p| p.open).map(|p| p.kind);
-        // The time sits at the exact centre of the screen, always: the centre items listed before it
-        // line up to its left, the ones after to its right, so switching items on or off never
-        // moves it (the island, which is the time pill; else a clock).
-        let center = &app.config.bar.center;
-        let anchor = center
-            .iter()
-            .position(|m| m == "island")
-            .or_else(|| center.iter().position(|m| m == "clock"));
-        let sides = row![
-            container(section(&app.config.bar.left, app, o, s, open, pills)).width(Length::Fill),
-            container(section(&app.config.bar.right, app, o, s, open, pills))
-                .width(Length::Fill)
-                .align_x(Alignment::End),
-        ]
-        .align_y(Alignment::Center);
-        let middle: Element<'a, Message> = match anchor {
-            Some(i) => {
-                let before = section(&center[..i], app, o, s, open, pills);
-                row![
-                    container(before)
-                        .width(Length::Fill)
-                        .align_x(Alignment::End),
-                    section(&center[i..=i], app, o, s, open, pills),
-                    container(section(&center[i + 1..], app, o, s, open, pills))
-                        .width(Length::Fill)
-                        .align_x(Alignment::Start),
-                ]
-                .spacing(tok::S)
-                .align_y(Alignment::Center)
-                .into()
-            }
-            None => container(section(center, app, o, s, open, pills))
-                .center_x(Length::Fill)
-                .into(),
-        };
-        // The side margin goes on each layer: the stack does not pass a container's padding on
-        // (the pills ended up touching the screen's edges).
-        let margin = if pills { PILL_MARGIN } else { t + 6.0 };
-        let layer = |e: Element<'a, Message>| {
-            container(e)
-                .padding([0.0, margin])
-                .width(Length::Fill)
-                .height(tok::BAR)
-                .center_y(tok::BAR)
-        };
-        // The keyboard's root on this screen's bar (`kestrel focus bar`, app/bar_keys.rs).
-        container(
-            stack![layer(sides.into()), layer(middle)]
-                .width(Length::Fill)
-                .height(tok::BAR),
-        )
-        .id(root(o))
-        .into()
-    });
-
-    if let Some(bar) = bar {
-        // While a panel or menu is open, a click on the bar anywhere but a button closes it
-        // (the overlay's catcher covers the rest of the screen).
-        let shape: Element<'a, Message> = if panel.is_some_and(|p| p.open) {
-            mouse_area(shape)
-                .on_press(Message::Close)
-                .on_right_press(Message::Close)
-                .into()
-        } else {
-            shape.into()
-        };
-        // Frosted, the full bar's band has no fill of its own: the frost goes under it, as under
-        // the pills (without it the band vanished and the bar was bare icons on the wallpaper).
-        if !pills && app.config.material == crate::config::Material::Frosted {
-            let band = frosted(
-                app,
-                o,
-                0.0,
-                s.opacity,
-                Space::new().width(Length::Fill).height(tok::BAR),
-            );
-            return stack![band, shape, bar]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-        }
-        return stack![shape, bar]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
-    }
-    let mut layers: Vec<Element<'a, Message>> = Vec::new();
-    let panel_shape = panel_drop.map(|(d, k, _)| {
-        canvas(BarShape {
-            // Closing, the box goes with its content instead of lingering faintly after it.
-            color: s.base.scale_alpha(panel_alpha(app)).scale_alpha(
-                if panel.is_some_and(|p| p.open) {
-                    k
-                } else {
-                    crate::motion::range(k, tok::FADE_BOX.0, tok::FADE_BOX.1)
-                },
-            ),
-            bar: tok::BAR,
-            frame: t,
-            corner: 0.0,
-            band: false,
-            drops: vec![d],
-        })
-        .width(Length::Fill)
-        .height(Length::Fill)
-    });
-    if panel.is_some() {
-        // Clicking anywhere outside the panel closes it.
-        layers.push(
-            mouse_area(shape)
-                .on_press(Message::Close)
-                .on_right_press(Message::Close)
-                .into(),
-        );
-    } else {
-        layers.push(shape.into());
-    }
-    if let Some(ps) = panel_shape {
-        layers.push(ps.into());
-    }
-    // Frosted: real blur (and its tint) fills the boxes of the panel, banners and pop-ups,
-    // under their content.
-    if app.config.material == crate::config::Material::Frosted {
-        let mut boxes: Vec<(crate::ui::shape::Drop, f32, f32)> = drops
-            .iter()
-            .filter(|d| d.height > 0.5)
-            .map(|d| (*d, d.height, 1.0))
-            .collect();
-        if let Some((d, k, h)) = panel_drop {
-            let a = if panel.is_some_and(|p| p.open) {
-                k
-            } else {
-                crate::motion::range(k, tok::FADE_BOX.0, tok::FADE_BOX.1)
-            };
-            boxes.push((d, h, a));
-        }
-        for (d, h, a) in boxes {
-            layers.push(
-                pin(frosted(
-                    app,
-                    o,
-                    d.radius,
-                    a * s.opacity,
-                    Space::new().width(d.width).height(h),
-                ))
-                .position(Point::new(d.x, d.top))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-            );
-        }
-    }
-    if let Some(p) = panel.filter(|_| !own) {
-        let natural = app.natural.get(&p.kind).map_or(0.0, |s| s.height);
-        let alpha = p.alpha(natural);
-        let (x, width) = panel_span(app, p, o.size.width, edge);
-        let content = panels::view(app, p.kind, s.faded(alpha));
-        let kind = p.kind;
-        layers.push(
-            pin(
-                ui::reveal(content, width, panel_drop.map_or(p.h.value, |d| d.2))
-                    .on_measure(move |sz| Message::Measured(kind, sz)),
-            )
-            .position(Point::new(x, tok::BAR + top_gap))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
-        );
-    }
-    if show_toasts {
-        // Its content comes in as the island reaches its full width (cut while narrower).
-        let w0 = tok::BAR;
-        let a = ((grown_w - w0) / (TOAST_WIDTH - w0))
-            .clamp(0.0, 1.0)
-            .powi(2);
-        let fs = s.faded(a);
-        // The newest only, as the island shows one thing at a time (the rest wait in the list).
-        let mut cards = iced::widget::column![].padding(tok::XS);
-        // While shrinking back (its banner gone) the last one stays drawn, fading with the width.
-        let id = app.toasts.last().map(|t| t.id).or(app.toast_last);
-        if let Some(n) = id.and_then(|id| app.notifications.iter().find(|n| n.id == id)) {
-            cards = cards.push(
-                panels::notifications::popup(
-                    &app.panels.notifications,
-                    fs,
-                    n,
-                    TOAST_WIDTH - 2.0 * tok::XS,
-                )
-                .map(|m| Message::Panel(panels::Message::Notifications(m))),
-            );
-        }
-        layers.push(
-            pin(ui::reveal(cards, TOAST_WIDTH, grown_h).on_measure(Message::MeasuredToasts))
-                .position(Point::new(
-                    toast_x,
-                    card_rect(app.toast_sheet.natural, o.size.width).1,
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-        );
-    }
-    if show_osd && let Some(osd) = &app.osd {
-        let a = app.osd_sheet.alpha();
-        let fs = s.faded(a);
-        layers.push(
-            pin(ui::reveal(
-                osd_view(fs, osd, (app.config.sound.max as f32 / 100.0).max(1.0)),
-                OSD_WIDTH,
-                app.osd_sheet.h.value,
-            )
-            .offset((1.0 - a) * 4.0)
-            .on_measure(Message::MeasuredOsd))
-            .position(Point::new(osd_x, tok::BAR + top_gap))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
-        );
-    }
-    stack(layers)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
 /// Where an open panel stands and how wide it is now: its content's current width, centred on
 /// where it opened, never past the screen's edges.
 pub(crate) fn panel_span(app: &App, p: &crate::app::Panel, screen_w: f32, edge: f32) -> (f32, f32) {
     let w = p.kind.width_for(app).min(screen_w - 2.0 * edge);
-    let centre = p.x.value + p.w.value / 2.0;
+    let centre = p.x + p.w / 2.0;
     let x = (centre - w / 2.0).clamp(edge, (screen_w - edge - w).max(edge));
     (x.round(), w)
 }
 
-/// Icon, level bar, value.
-/// Whether an OSD is the output volume's.
-pub fn is_volume(i: crate::ui::Icon) -> bool {
-    use crate::ui::Icon;
-    matches!(
-        i,
-        Icon::Volume | Icon::Volume1 | Icon::Volume2 | Icon::VolumeX
+/// The drop-down pop-up on kestrel's own core (its card is `App::sync_osd_surface`'s): a level
+/// (icon, bar, value) or an event (icon, title, a line under it). None when there is none to
+/// show here (the island hosts it, or none is up).
+/// The island's pop-up grown into its card, as one object: its top row is the pill itself (the
+/// same icon, the one level, its value; a screenshot's picture and words), the rest below it
+/// (the outputs the volume can play on; a screenshot large with what can be done with it,
+/// through its entry in the notification list). The pill hides while its card shows
+/// (`modules::island`), and the card grows out of it and back (`App::sync_expanded_surface`).
+/// The pointer on it holds it (`App::hold_card`).
+pub(crate) fn expanded_core(app: &App) -> Option<crate::ui::core::View> {
+    use crate::app::{FlashCard, Message};
+    use crate::modules::kit::{PILL_H, figures, icon, line};
+    use crate::theme;
+    use crate::ui::control::Kind;
+    use crate::ui::core::{label, pill, rgba, send};
+    use kestrel_ui::{col, row};
+    let s = app.scheme;
+    let width = app.card_width();
+    let inner = width - 2.0 * tok::L;
+    let button = |name: &str, m: Message, k: Kind| {
+        let ink = if k == Kind::Danger {
+            s.on_accent
+        } else {
+            s.ink
+        };
+        pill(s, label(name.to_string(), text::SMALL, ink), k).on_press(send(m))
+    };
+    // Buttons centred under what the card shows.
+    let centred = || row().w_full().center().gap(tok::S);
+    let volume = app.live_osd().filter(|o| o.volume);
+    let (head, body) = if let Some(o) = volume {
+        // The pill's own row, live (dragged, the icon muting), then the outputs.
+        let head = row()
+            .key("head")
+            .w_full()
+            .h(PILL_H)
+            .center()
+            .child(crate::modules::island::level_row(app, o, true));
+        let (_, cx) = crate::panels::cx::of(app);
+        let body = crate::panels::control::sound::output_core(&cx, inner, false, false);
+        (head, body)
+    } else if let Some((f, card)) = app
+        .flash
+        .as_ref()
+        .and_then(|f| f.card.as_ref().map(|c| (f, c)))
+    {
+        // The pill's own row on top, as the island shows it.
+        let lead = crate::modules::island::flash_lead(s, f);
+        let mut words = row().gap(tok::M).center_cross().child(line(
+            &f.title,
+            text::SMALL,
+            theme::SEMIBOLD,
+            s.ink,
+            inner,
+        ));
+        if !f.detail.is_empty() {
+            words = words.child(line(
+                &f.detail,
+                text::SMALL,
+                theme::MEDIUM,
+                s.ink_dim,
+                inner,
+            ));
+        }
+        let head = row()
+            .key("head")
+            .w_full()
+            .h(PILL_H)
+            .gap(tok::M)
+            .center()
+            .child(lead)
+            .child(words);
+        let body = match card {
+            FlashCard::Shot {
+                note,
+                file,
+                saved,
+                preview,
+            } => {
+                let mut c = col().w_full().gap(tok::M);
+                if let Some(p) = preview {
+                    let h = inner * p.height() as f32 / p.width().max(1) as f32;
+                    c = c.child(
+                        kestrel_ui::image(p.clone())
+                            .size(inner, h)
+                            .radius(tok::R_ROW())
+                            .opacity(s.opacity),
+                    );
+                }
+                let act = |key: String, name: &str| {
+                    let m = Message::Panel(crate::panels::Message::Notifications(
+                        crate::panels::notifications::Message::Action(*note, key),
+                    ));
+                    button(name, m, Kind::Tonal)
+                };
+                let mut buttons = centred()
+                    .child(act(format!("kestrel-open:{file}"), "Open"))
+                    .child(act(format!("kestrel-copy:{file}"), "Copy"));
+                if !saved {
+                    buttons = buttons.child(act(format!("kestrel-save:{file}"), "Save"));
+                }
+                c.child(buttons)
+            }
+            FlashCard::Copied { text: t } => {
+                let first: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty()).take(3).collect();
+                // What was copied, as a block of its own (the screenshot's picture's place):
+                // loose lines under a centred title read as part of the card's chrome.
+                let mut c = col()
+                    .w_full()
+                    .padding(tok::M, tok::M)
+                    .gap(tok::XS)
+                    .radius(tok::R_ROW())
+                    .fill(rgba(s.ink.scale_alpha(tok::FILL)));
+                for l in first {
+                    c = c.child(line(
+                        l.trim(),
+                        text::SMALL,
+                        theme::MEDIUM,
+                        s.ink,
+                        inner - 2.0 * tok::M,
+                    ));
+                }
+                col()
+                    .w_full()
+                    .gap(tok::M)
+                    .child(c)
+                    .child(centred().child(button(
+                        "Clipboard history",
+                        Message::Ipc("toggle clipboard".into()),
+                        Kind::Tonal,
+                    )))
+            }
+            FlashCard::Colour { rgb } => {
+                // The colour large (the screenshot's picture's place), then each format a row:
+                // a click copies it, the one copied last ticked.
+                let swatch = kestrel_ui::el()
+                    .w_full()
+                    .h(tok::H_ROW2)
+                    .radius(tok::R_ROW())
+                    .fill(rgba(crate::panels::picker::colour::color(*rgb)))
+                    .border(tok::HAIR, rgba(s.line));
+                let mut rows = col().w_full();
+                for (name, value) in crate::panels::picker::colour::formats(*rgb) {
+                    let copied = value == f.detail;
+                    let r = row()
+                        .key(name)
+                        .w_full()
+                        .h(tok::H_SMALL)
+                        .padding(tok::M, tok::NONE)
+                        .gap(tok::M)
+                        .center_cross()
+                        .radius(tok::R_CONTROL())
+                        .child(kestrel_ui::el().w(FORMAT_W).child(label(
+                            name.to_string(),
+                            text::CAPTION,
+                            s.ink_dim,
+                        )))
+                        .child(kestrel_ui::el().grow().child(figures(
+                            value.clone(),
+                            text::SMALL,
+                            s.ink,
+                            theme::MEDIUM,
+                        )))
+                        .child(icon(
+                            if copied {
+                                crate::ui::Icon::Check
+                            } else {
+                                crate::ui::Icon::Clipboard
+                            },
+                            tok::ICON_S,
+                            if copied { s.accent } else { s.ink_dim },
+                        ));
+                    rows = rows.child(
+                        crate::ui::core::kind(r, s, Kind::Ghost)
+                            .on_press(send(Message::CopyColour(*rgb, value))),
+                    );
+                }
+                col().w_full().gap(tok::M).child(swatch).child(rows)
+            }
+            FlashCard::Recording => {
+                let secs = app
+                    .hypr
+                    .recording_since
+                    .and_then(|t| t.elapsed().ok())
+                    .map_or(0, |d| d.as_secs());
+                col()
+                    .w_full()
+                    .gap(tok::M)
+                    .child(centred().child(figures(
+                        format!("{}:{:02}", secs / 60, secs % 60),
+                        text::HEADING,
+                        s.ink,
+                        theme::SEMIBOLD,
+                    )))
+                    .child(centred().child(button("Stop", Message::StopRecording, Kind::Danger)))
+            }
+        };
+        (head, body)
+    } else {
+        // At rest: the timer, stopwatch or alarms the pointer went on.
+        clock_card(app, app.clock_card.filter(|_| app.expandable())?, inner)?
+    };
+    Some(
+        col()
+            .key("expanded")
+            .w(width)
+            .pad(tok::L, tok::NONE, tok::L, tok::L)
+            .gap(tok::S)
+            .child(head)
+            .child({
+                // It waits for the card to be over half open, then fades in settling 4 px down
+                // into its place (the content of a shape that grows moves as a second track,
+                // after the shape: the Dynamic Island's, macOS popovers').
+                let secs = |t: f32| std::time::Duration::from_secs_f32(crate::motion::secs(t));
+                body.key(crate::render::CARD_BODY)
+                    .away(kestrel_ui::Away::FADE.rise(-tok::XS))
+                    .enter(
+                        kestrel_scene::Motion::EaseOut(secs(tok::CARD_BODY_IN))
+                            .after(secs(tok::CARD_BODY_WAIT)),
+                    )
+            })
+            .on_hover(|b| b.messages.push(Message::CardHover(true)))
+            .on_leave(|b| b.messages.push(Message::CardHover(false))),
     )
 }
 
-fn osd_view<'a>(s: Scheme, osd: &crate::app::Osd, top_volume: f32) -> Element<'a, Message> {
-    const PAD: f32 = 16.0;
-    if let Some(t) = &osd.text {
-        let mut words = iced::widget::column![label_w(
-            ui::fit(t, text::BODY, OSD_WIDTH - 2.0 * PAD - 30.0),
+/// The timer's ring in its card, and the card's round buttons.
+const CLOCK_RING: f32 = 132.0;
+const CLOCK_BUTTON: f32 = 40.0;
+
+/// A timer's, the stopwatch's or the alarms' card (`expanded_core`): its row from the island on
+/// top (its glyph and name), its time large, and what can be done with it (Pause or Resume,
+/// Lap, Cancel) centred under it, as the recording's card shows its time and Stop.
+fn clock_card(
+    app: &App,
+    w: crate::clocks::Which,
+    inner: f32,
+) -> Option<(crate::ui::core::View, crate::ui::core::View)> {
+    use crate::app::Message;
+    use crate::clocks::{Ask, Which, clock_text, left_text, now_ms, span, words};
+    use crate::modules::kit::{PILL_H, figures, icon, line};
+    use crate::theme;
+    use crate::ui::Icon;
+    use crate::ui::control::Kind;
+    use crate::ui::core::send;
+    use kestrel_ui::{col, row};
+    let s = app.scheme;
+    let now = now_ms();
+    let c = &app.clocks;
+    let twelve = app.config.clock.format == crate::config::ClockFormat::H12;
+    // Round icon buttons, as a phone's timer has them: the main one (pause, resume) in the
+    // ink, the others quiet.
+    let button = |name: &str, ask: Ask, k: Kind| {
+        let i = match name {
+            "Pause" => Icon::Pause,
+            "Resume" => Icon::Play,
+            "Lap" => Icon::Timer,
+            _ => Icon::X,
+        };
+        let (fill, ink) = if k == Kind::Primary {
+            (s.ink, s.base)
+        } else {
+            (s.ink.scale_alpha(tok::FILL_STRONG * s.opacity), s.ink)
+        };
+        kestrel_ui::el()
+            .size(CLOCK_BUTTON, CLOCK_BUTTON)
+            .center()
+            .radius(tok::FULL)
+            .fill(crate::ui::core::rgba(fill))
+            .child(icon(i, tok::ICON, ink))
+            .on_press(send(Message::Clock(ask)))
+    };
+    let pause = |running: bool| {
+        if running {
+            button("Pause", Ask::Pause(w), Kind::Primary)
+        } else {
+            button("Resume", Ask::Resume(w), Kind::Primary)
+        }
+    };
+    // How much of a timer is left, for its ring (the stopwatch and alarms have none).
+    let fraction = match w {
+        Which::Timer => c
+            .timer
+            .as_ref()
+            .map(|t| t.left(now) as f32 / t.total.max(1) as f32),
+        _ => None,
+    };
+    // (glyph, name, what it was set for, its time, whether it runs, its buttons, lines under)
+    let (glyph, name, sub, time, on, buttons, below): (Icon, &str, String, String, bool, _, _) =
+        match w {
+            Which::Timer => {
+                let t = c.timer.as_ref()?;
+                let on = t.paused.is_none();
+                (
+                    Icon::Hourglass,
+                    "Timer",
+                    words(t.total),
+                    left_text(t.left(now)),
+                    on,
+                    vec![pause(on), button("Cancel", Ask::Cancel(w), Kind::Tonal)],
+                    Vec::new(),
+                )
+            }
+            Which::Stopwatch => {
+                let sw = c.stopwatch.as_ref()?;
+                let on = sw.paused.is_none();
+                let mut b = Vec::new();
+                if on {
+                    b.push(button("Lap", Ask::Lap, Kind::Tonal));
+                }
+                b.push(pause(on));
+                b.push(button("Cancel", Ask::Cancel(w), Kind::Tonal));
+                // The last laps, newest first: each lap's own time.
+                let laps: Vec<String> = sw
+                    .laps
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take(3)
+                    .map(|(i, at)| {
+                        let from = if i == 0 { 0 } else { sw.laps[i - 1] };
+                        format!("Lap {}  {}", i + 1, span(at - from))
+                    })
+                    .collect();
+                (
+                    Icon::Timer,
+                    "Stopwatch",
+                    String::new(),
+                    span(sw.elapsed(now)),
+                    on,
+                    b,
+                    laps,
+                )
+            }
+            Which::Alarm => {
+                let first = c.alarms.first()?;
+                let then: Vec<String> = c
+                    .alarms
+                    .iter()
+                    .skip(1)
+                    .map(|a| clock_text(a.at, twelve))
+                    .collect();
+                (
+                    Icon::Alarm,
+                    "Alarm",
+                    String::new(),
+                    clock_text(first.at, twelve),
+                    true,
+                    vec![button("Cancel", Ask::Cancel(w), Kind::Tonal)],
+                    if then.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![format!("Then {}", then.join(" \u{b7} "))]
+                    },
+                )
+            }
+        };
+    let mut words_row = row().gap(tok::M).center_cross().child(line(
+        name,
+        text::SMALL,
+        theme::SEMIBOLD,
+        s.ink,
+        inner,
+    ));
+    if !sub.is_empty() {
+        words_row = words_row.child(line(&sub, text::SMALL, theme::MEDIUM, s.ink_dim, inner));
+    }
+    let head = row()
+        .key("head")
+        .w_full()
+        .h(PILL_H)
+        .gap(tok::M)
+        .center()
+        .child(icon(glyph, tok::ICON_S, s.ink_dim))
+        .child(words_row);
+    let digits = figures(
+        time,
+        text::DISPLAY,
+        if on { s.ink } else { s.ink_dim },
+        theme::SEMIBOLD,
+    );
+    let big = match fraction {
+        Some(f) => kestrel_ui::el()
+            .size(CLOCK_RING, CLOCK_RING)
+            .center()
+            .child(
+                kestrel_ui::ring(
+                    f.clamp(0.0, 1.0),
+                    CLOCK_RING,
+                    4.0,
+                    crate::ui::core::rgba(if on { s.ink } else { s.ink_dim }),
+                    crate::ui::core::rgba(s.ink.scale_alpha(tok::TRACK * s.opacity)),
+                )
+                .key("ring")
+                .tones(kestrel_ui::Motion::EaseOut(
+                    std::time::Duration::from_secs_f32(crate::motion::secs(tok::COUNTDOWN)),
+                )),
+            )
+            .child(kestrel_ui::el().layer().center().child(digits)),
+        None => digits,
+    };
+    let mut body = col()
+        .w_full()
+        .gap(tok::L)
+        .child(row().w_full().center().child(big));
+    // The lines under the time (laps, later alarms) read as one block.
+    if !below.is_empty() {
+        body = body.child(
+            col()
+                .w_full()
+                .gap(tok::XS)
+                .children(below.into_iter().map(|l| {
+                    row()
+                        .w_full()
+                        .center()
+                        .child(figures(l, text::SMALL, s.ink_dim, theme::MEDIUM))
+                })),
+        );
+    }
+    let body = body.child(row().w_full().center().gap(tok::XL).children(buttons));
+    Some((head, body))
+}
+
+pub fn osd_core(app: &App) -> Option<crate::ui::core::View> {
+    use crate::modules::kit::{icon, label, label_w, level_bar};
+    use kestrel_ui::{col, el, row};
+    const PAD: f32 = tok::XL;
+    if crate::modules::island::hosts_osd(app) {
+        return app.osd_expanded.then(|| expanded_core(app)).flatten();
+    }
+    let osd = app.osd.as_ref()?;
+    let s = app.scheme;
+    let body = if let Some(t) = &osd.text {
+        // Beside the icon and its gap; the line under the title too (an error said there,
+        // a screenshot's, ran out of the card uncut).
+        let words_w = OSD_WIDTH - 2.0 * PAD - tok::ICON_M - tok::L;
+        let mut words = col().gap(tok::XXS).child(label_w(
+            ui::fit(t, text::BODY, words_w),
             text::BODY,
             s.ink,
-            crate::theme::MEDIUM
-        )]
-        .spacing(tok::XXS);
+            crate::theme::MEDIUM,
+        ));
         if let Some(sub) = &osd.sub {
-            words = words.push(label(sub.clone(), text::SMALL, s.ink_dim));
+            words = words.child(label(
+                ui::fit(sub, text::SMALL, words_w),
+                text::SMALL,
+                s.ink_dim,
+            ));
         }
-        return container(
-            row![ui::icon(osd.icon, tok::ICON_M, s.ink), words]
-                .spacing(tok::L)
-                .align_y(Alignment::Center),
-        )
-        .center_x(Length::Fill)
-        .padding([14.0, PAD])
-        .into();
-    }
-    const VALUE_W: f32 = 30.0;
-    let track_w = OSD_WIDTH - 2.0 * PAD - 18.0 - VALUE_W - 2.0 * 12.0;
-    // The track a tint of the ink; the number says the real level (a boosted volume reads 120).
-    // A volume that may go past 100 %: the track runs to the maximum and the part
-    // past 100 % is red (as the control centre's slider).
-    let top = if is_volume(osd.icon) { top_volume } else { 1.0 };
-    let track = ui::level_bar(s, osd.value, top, track_w, 22.0);
-    row![
-        ui::icon(osd.icon, tok::ICON_M, s.ink),
-        container(track).center_y(18),
-        container(label(
-            format!("{:.0}", osd.value * 100.0),
-            text::SMALL,
-            s.ink_dim
-        ))
-        .width(VALUE_W)
-        .align_x(Alignment::End),
-    ]
-    .spacing(tok::L)
-    .align_y(Alignment::Center)
-    .padding([14.0, PAD])
-    .into()
-}
-
-/// A module's scroll action for a scroll of `y` (positive = up). A sideways scroll (y 0) is
-/// neither: it ran the scroll-down action.
-fn scrolled<'a>(y: f32, up: &'a Option<String>, down: &'a Option<String>) -> Option<&'a String> {
-    if y > 0.0 {
-        up.as_ref()
-    } else if y < 0.0 {
-        down.as_ref()
+        row()
+            .key("event")
+            .w_full()
+            .gap(tok::L)
+            .center()
+            .child(icon(osd.icon, tok::ICON_M, s.ink))
+            .child(words)
     } else {
-        None
-    }
-}
-
-/// One bar section: its modules' items in order. In the pill style the section sits on its
-/// own floating pill (none when the section is empty).
-/// The message for a configured action: kestrel's own command, or a program to run.
-fn action(cmd: &str) -> Message {
-    match cmd.strip_prefix("kestrel:") {
-        Some(c) => Message::Ipc(c.trim().to_string()),
-        None => Message::Dispatch(crate::services::compositor::Action::Exec(String::from(cmd))),
-    }
-}
-
-/// A module's items with its configured mouse actions (`[modules.<id>]`) around them.
-fn with_actions<'a>(
-    id: &str,
-    app: &'a App,
-    items: Vec<Element<'a, Message>>,
-) -> Vec<Element<'a, Message>> {
-    let Some(m) = app.config.modules.get(id) else {
-        return items;
-    };
-    if items.is_empty() {
-        return items;
-    }
-    let mut area = mouse_area(row(items).spacing(tok::XS).align_y(Alignment::Center));
-    if let Some(c) = &m.right {
-        area = area.on_right_press(action(c));
-    }
-    if let Some(c) = &m.middle {
-        area = area.on_middle_press(action(c));
-    }
-    if m.scroll_up.is_some() || m.scroll_down.is_some() {
-        let (up, down) = (m.scroll_up.clone(), m.scroll_down.clone());
-        area = area.on_scroll(move |d| {
-            let y = match d {
-                iced::mouse::ScrollDelta::Lines { y, .. }
-                | iced::mouse::ScrollDelta::Pixels { y, .. } => y,
-            };
-            match scrolled(y, &up, &down) {
-                Some(c) => action(c),
-                None => Message::Batch(Vec::new()),
-            }
-        });
-    }
-    vec![area.into()]
-}
-
-/// One bar section: its modules' items in order. In the pill style every module sits on its
-/// own floating pill, except neighbours of one `[bar] groups` entry, which share one (none
-/// when empty).
-fn section<'a>(
-    ids: &'a [String],
-    app: &'a App,
-    o: &'a Output,
-    s: Scheme,
-    open: Option<PanelKind>,
-    pills: bool,
-) -> Element<'a, Message> {
-    if !pills {
-        let items: Vec<Element<'a, Message>> = ids
-            .iter()
-            .flat_map(|id| with_actions(id, app, crate::modules::items(id, app, o, s, open)))
-            .collect();
-        return row(items)
-            .spacing(tok::XS)
-            .align_y(Alignment::Center)
-            .into();
-    }
-    let material = app.config.material;
-    // Neighbours of the same group share a pill; every other module is a pill alone.
-    let mut groups: Vec<Vec<Element<'a, Message>>> = Vec::new();
-    let mut last: Option<usize> = None;
-    for id in ids {
-        let items = with_actions(id, app, crate::modules::items(id, app, o, s, open));
-        if items.is_empty() {
-            continue;
-        }
-        let group = app.config.bar.group_of(id);
-        if group.is_some() && group == last {
-            if let Some(g) = groups.last_mut() {
-                g.extend(items);
-            }
+        const VALUE_W: f32 = 30.0;
+        let track_w = OSD_WIDTH - 2.0 * PAD - tok::ICON_M - VALUE_W - 2.0 * tok::L;
+        // The number says the real level (a boosted volume reads 120); a volume that may go
+        // past 100 % runs the track to the maximum, the part past 100 % red.
+        let top = if osd.volume {
+            (app.config.sound.max as f32 / 100.0).max(1.0)
         } else {
-            groups.push(items);
+            1.0
+        };
+        let level = row()
+            .key("level")
+            .w_full()
+            .gap(tok::L)
+            .center_cross()
+            .child(icon(osd.icon, tok::ICON_M, s.ink))
+            .child(level_bar(s, osd.value, top, track_w, 22.0))
+            .child(el().w(VALUE_W).end().child(crate::ui::core::figures(
+                format!("{:.0}", osd.value * 100.0),
+                text::SMALL,
+                s.ink,
+                crate::theme::MEDIUM,
+            )));
+        // What the level is of (the output a volume plays on), above it.
+        match &osd.sub {
+            Some(of) => col()
+                .gap(tok::S)
+                .child(label(
+                    ui::fit(of, text::SMALL, OSD_WIDTH - 2.0 * PAD),
+                    text::SMALL,
+                    s.ink_dim,
+                ))
+                .child(level),
+            None => level,
         }
-        last = group;
-    }
-    let pills_row = groups.into_iter().map(|items| {
-        // A pill with one item (the island) is that item: it fills the pill edge to edge.
-        let single = items.len() == 1;
-        let pill = container(row(items).spacing(tok::XS).align_y(Alignment::Center))
-            .padding([0, if single { 0 } else { 4 }])
-            .height(tok::BAR - 6.0)
-            .center_y(tok::BAR - 6.0)
-            .style(move |_| pill_style(material, s, (tok::BAR - 6.0) / 2.0));
-        frosted(app, o, (tok::BAR - 6.0) / 2.0, s.opacity, pill)
-    });
-    row(pills_row)
-        .spacing(tok::S)
-        .align_y(Alignment::Center)
-        .into()
-}
-
-/// A pill's box in each material. Frosted has no fill of its own: the frost (`ui::frost`) is
-/// drawn under it, and a faint rim keeps its edge on a dark wallpaper.
-pub fn pill_style(m: crate::config::Material, s: Scheme, radius: f32) -> container::Style {
-    use crate::config::Material;
-    container::Style {
-        background: match m {
-            Material::Black => Some(s.base.into()),
-            Material::Frosted => None,
-        },
-        border: iced::Border {
-            color: match m {
-                Material::Black => iced::Color::TRANSPARENT,
-                Material::Frosted => s.ink.scale_alpha(tok::FILL * s.opacity),
-            },
-            width: if m == Material::Black { 0.0 } else { 1.0 },
-            radius: radius.into(),
-        },
-        ..container::Style::default()
-    }
-}
-
-/// `content` on frost at `radius` when the look is Frosted and the wallpaper is in; else as is.
-pub fn frosted<'a>(
-    app: &App,
-    _o: &Output,
-    radius: f32,
-    opacity: f32,
-    content: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    if app.config.material != crate::config::Material::Frosted {
-        return content.into();
-    }
-    // Real frosted glass: the compositor blurs whatever is behind (windows, the wallpaper)
-    // in this shape (ext-background-effect-v1), and a dark tint on top keeps white text
-    // readable on anything. Not a copy of the wallpaper: it is what is really there.
-    let s = app.scheme;
-    iced::blur_container(content)
-        .style(move |_| iced::widget::container::Style {
-            background: Some(s.base.scale_alpha(0.42 * opacity).into()),
-            border: iced::Border::default().rounded(radius),
-            ..iced::widget::container::Style::default()
-        })
-        .into()
-}
-
-/// How opaque the panels' and banners' own fill is: none when frosted (the compositor's blur
-/// and its tint are under them).
-pub fn panel_alpha(app: &App) -> f32 {
-    match app.config.material {
-        crate::config::Material::Frosted => 0.0,
-        _ => 1.0,
-    }
-}
-
-/// An open panel on its own surface (floating style): its card, frosted or black, with the
-/// panel's corners, exactly the surface's size. It reports its natural size, which sizes the
-/// surface (app.rs `sync_panel_surface`).
-pub fn panel_surface<'a>(app: &'a App, o: &'a Output) -> Element<'a, Message> {
-    let Some(p) = app.panel.as_ref().filter(|p| p.output == o.id) else {
-        return Space::new().into();
     };
-    let s = app.scheme;
-    let (_, width) = panel_span(app, p, o.size.width, app.panel_edge());
-    let kind = p.kind;
-    let content = panels::view(app, kind, s);
-    let material = app.config.material;
-    let card = container(content)
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: match material {
-                crate::config::Material::Black => Some(s.base.into()),
-                crate::config::Material::Frosted => None,
-            },
-            border: iced::Border::default().rounded(tok::R_PANEL()),
-            ..container::Style::default()
-        });
-    let card = frosted(app, o, tok::R_PANEL(), s.opacity, card);
-    ui::reveal(card, width, p.h.value.max(1.0))
-        .on_measure(move |sz| Message::Measured(kind, sz))
-        .into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::scrolled;
-
-    #[test]
-    fn a_sideways_scroll_runs_no_scroll_action() {
-        let (up, down) = (Some("up".to_string()), Some("down".to_string()));
-        assert_eq!(scrolled(1.0, &up, &down).map(String::as_str), Some("up"));
-        assert_eq!(scrolled(-0.2, &up, &down).map(String::as_str), Some("down"));
-        assert_eq!(scrolled(0.0, &up, &down), None);
-    }
+    Some(el().w(OSD_WIDTH).padding(PAD, tok::L).child(body))
 }

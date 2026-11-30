@@ -4,7 +4,6 @@ use super::*;
 use crate::app::Change;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
 /// A display's size on the desktop (after scale and rotation).
 pub(super) fn logical(d: &crate::services::displays::Display) -> (i32, i32) {
@@ -111,56 +110,59 @@ pub(super) fn revert_displays(st: &mut State) -> Task<Message> {
     Task::future(async move { crate::services::displays::apply(&all).await }).discard()
 }
 
-pub(super) fn displays_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// The page on kestrel's own core.
+pub(super) fn displays_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{
+        app, button, button_ink, choice_text, dropdown_text, group, row_of, segments, send, switch,
+    };
+    use crate::ui::control::Kind;
+    use crate::ui::core::{label, label_w, rgba};
+    use kestrel_ui::{col, el, row};
     let s = cx.scheme;
-    let mut out: Vec<Element<'_, Message>> = Vec::new();
+    let mut out = Vec::new();
     if let Some(left) = display_countdown(st) {
         out.push(
-            container(
-                row![
-                    column![
-                        label_w(
+            row()
+                .w_full()
+                .padding(tok::XL, tok::L)
+                .gap(tok::M)
+                .center_cross()
+                .radius(tok::R_CARD())
+                .fill(rgba(s.accent.scale_alpha(0.14 * s.opacity)))
+                .child(
+                    col()
+                        .grow()
+                        .gap(tok::XXS)
+                        .child(label_w(
                             "Keep these display settings?",
                             text::BODY,
                             s.ink,
-                            theme::SEMIBOLD
-                        ),
-                        label(format!("Going back in {left} s"), text::SMALL, s.ink_dim),
-                    ]
-                    .spacing(tok::XXS)
-                    .width(Length::Fill),
-                    control(label_w("Go back", text::SMALL, s.ink, theme::MEDIUM))
-                        .pill(s, crate::ui::control::Pill::Plain)
-                        .on_press(Message::DisplayRevert),
-                    control(label_w("Keep", text::SMALL, s.on_accent, theme::SEMIBOLD))
-                        .pill(s, crate::ui::control::Pill::Primary)
-                        .on_press(Message::DisplayKeep),
-                ]
-                .spacing(tok::M)
-                .align_y(Alignment::Center),
-            )
-            .padding([tok::L, tok::XL])
-            .style(move |_| container::Style {
-                background: Some(s.accent.scale_alpha(0.14 * s.opacity).into()),
-                border: iced::Border::default().rounded(tok::R_CARD()),
-                ..container::Style::default()
-            })
-            .into(),
+                            theme::SEMIBOLD,
+                        ))
+                        .child(label(
+                            format!("Going back in {left} s"),
+                            text::SMALL,
+                            s.ink_dim,
+                        )),
+                )
+                .child(button_ink(s, "Go back", s.ink, Message::DisplayRevert))
+                .child(button(s, "Keep", Kind::Primary, Message::DisplayKeep)),
         );
     }
     let on_count = st.displays.iter().filter(|d| d.enabled).count();
     for (i, d) in st.displays.iter().enumerate() {
+        let key = format!("display-{i}");
         let mut rows = vec![row_of(
             s,
             "Use this display",
             None,
             if d.enabled && on_count <= 1 {
-                // The only one on: it cannot be turned off.
-                ui::switch(s, true, Message::DisplayTick)
+                switch(s, true, &key, Message::DisplayTick)
             } else {
-                ui::switch(
+                switch(
                     s,
                     d.enabled,
+                    &key,
                     Message::Display(i, DisplayChange::On(!d.enabled)),
                 )
             },
@@ -181,7 +183,6 @@ pub(super) fn displays_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, M
             if open {
                 for (w, h) in d.sizes() {
                     let on = w == d.width && h == d.height;
-                    // A new size keeps the refresh rate when it has it, else its highest.
                     let rates = d.rates(w, h);
                     let hz = rates
                         .iter()
@@ -189,15 +190,17 @@ pub(super) fn displays_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, M
                         .find(|r| (r - d.refresh).abs() < 0.5)
                         .or_else(|| rates.first().copied())
                         .unwrap_or(d.refresh);
-                    rows.push(Some(choice_text(
-                        s,
-                        format!("{w} × {h}"),
-                        on,
-                        Message::Display(i, DisplayChange::Mode(w, h, hz)),
-                    )));
+                    rows.push(Some(
+                        choice_text(
+                            s,
+                            format!("{w} × {h}"),
+                            on,
+                            Message::Display(i, DisplayChange::Mode(w, h, hz)),
+                        )
+                        .key(format!("{key}-{w}x{h}")),
+                    ));
                 }
             }
-            // Refresh rates at this size, when there is a choice.
             let rates = d.rates(d.width, d.height);
             if rates.len() > 1 {
                 let opts: Vec<(&str, bool, Message)> = rates
@@ -236,7 +239,6 @@ pub(super) fn displays_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, M
                     })
                     .collect();
             rows.push(row_of(s, "Rotation", None, segments(s, &turns)));
-            // Show another screen's picture (presenting), or its own space.
             let others: Vec<&crate::services::displays::Display> = st
                 .displays
                 .iter()
@@ -261,7 +263,6 @@ pub(super) fn displays_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, M
                 }
                 rows.push(row_of(s, "Show", None, segments(s, &opts)));
             }
-            // The second of two screens: where it sits next to the first.
             if i == 1
                 && st.displays.len() == 2
                 && st.displays[0].enabled
@@ -282,66 +283,65 @@ pub(super) fn displays_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, M
         }
         out.extend(group(s, Some(d.label.as_str()), rows));
     }
-    // Night light: on or off, how warm, and from sunset to sunrise by itself (the same as the
-    // control centre's).
+    // Night light: on or off, how warm, and from sunset to sunrise by itself.
     {
         use crate::panels::control::{COOLEST, WARMEST};
         let k = st.kelvin.unwrap_or(cx.config.night_light_temperature);
         let v = ((k as f32 - WARMEST) / (COOLEST - WARMEST)).clamp(0.0, 1.0);
-        let warm = Color::from_rgb8(0xFF, 0xA8, 0x55);
-        let bar = crate::ui::slider::slider(
-            iced::widget::Space::new().width(Length::Fill),
+        let warm = Color::WARM;
+        let bar = crate::ui::core::slider(
             v,
+            200.0,
             22.0,
             (s.ink.scale_alpha(tok::FILL * s.opacity), s.fade(warm)),
-            Message::Warmth,
+            |o, t| o.messages.push(app(Message::Warmth(t))),
         )
-        .on_release(Message::WarmthDone);
-        let mut rows = vec![
-            row_of(
-                s,
-                "Night light",
-                None,
-                ui::switch(s, cx.night_light, chg(Change::NightLight)),
-            ),
-            row_of(
-                s,
-                "Warmth",
-                None,
-                row![
-                    container(bar).width(200),
-                    container(label(format!("{k} K"), text::SMALL, s.ink_dim))
-                        .width(56)
-                        .align_right(56),
-                ]
-                .spacing(tok::L)
-                .align_y(Alignment::Center)
-                .into(),
-            ),
-        ];
+        .on_drag_end(send(Message::WarmthDone));
+        let mut rows =
+            vec![
+                row_of(
+                    s,
+                    "Night light",
+                    None,
+                    switch(s, cx.night_light, "night", chg(Change::NightLight)),
+                ),
+                row_of(
+                    s,
+                    "Warmth",
+                    None,
+                    row().gap(tok::L).center_cross().child(bar).child(
+                        el().w(56.0)
+                            .end()
+                            .child(label(format!("{k} K"), text::SMALL, s.ink_dim)),
+                    ),
+                ),
+            ];
         if let Some(w) = cx.weather.as_ref().filter(|w| !w.sunset.is_empty()) {
             let auto = cx.config.night_light_schedule;
             rows.push(row_of(
                 s,
                 "Sunset to sunrise",
                 None,
-                row![
-                    label(
+                row()
+                    .gap(tok::L)
+                    .center_cross()
+                    .child(label(
                         format!("{} – {}", w.sunset, w.sunrise),
                         text::SMALL,
-                        s.ink_dim
-                    ),
-                    ui::switch(s, auto, chg(Change::NightSchedule(!auto))),
-                ]
-                .spacing(tok::L)
-                .align_y(Alignment::Center)
-                .into(),
+                        s.ink_dim,
+                    ))
+                    .child(switch(
+                        s,
+                        auto,
+                        "night-auto",
+                        chg(Change::NightSchedule(!auto)),
+                    )),
             ));
         }
         out.extend(group(s, Some("Night light"), rows));
     }
     if let Some(e) = &st.error {
-        out.push(label(e.clone(), text::SMALL, s.bad).into());
+        out.push(label(e.clone(), text::SMALL, s.bad));
     }
     out
 }

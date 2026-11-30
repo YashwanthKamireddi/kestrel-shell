@@ -3,18 +3,16 @@
 use super::*;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
-/// A file change for Startup apps, off the UI thread, then the list read again.
+/// A file change for Startup apps, by the disk writer, then the list read again.
 pub(super) fn startup_job(
     f: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Task<Message> {
     Task::perform(
         async move {
-            let r = tokio::task::spawn_blocking(f)
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            let list = tokio::task::spawn_blocking(crate::services::autostart::list)
+            // By the disk writer, in the order made, and the list read behind the change.
+            let r = crate::disk::change(f).await;
+            let list = crate::disk::run(crate::services::autostart::list)
                 .await
                 .unwrap_or_default();
             (r, list)
@@ -23,67 +21,58 @@ pub(super) fn startup_job(
     )
 }
 
-pub(super) fn startup_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// The page on kestrel's own core.
+pub(super) fn startup_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{add_row, group, pick_search, plain_row, remove_button, switch};
+    use crate::ui::core::{icon, label};
+    use kestrel_ui::{col, el, row};
     let s = cx.scheme;
-    let mut rows: Vec<Option<Element<'_, Message>>> = st
+    let mut rows: Vec<Option<crate::ui::core::View>> = st
         .startup
         .iter()
         .map(|e| {
-            let ic: Element<'_, Message> = match crate::services::icons::lookup(&e.icon) {
-                Some(p) => ui::image_file_faded(&p, 18.0, s.opacity),
-                None => icon(Icon::AppWindow, tok::ICON, s.ink_dim).into(),
-            };
-            let remove: Element<'_, Message> = if e.user_only {
-                crate::ui::remove_button(s, Message::StartupRemove(e.id.clone()))
-            } else {
-                iced::widget::Space::new().into()
-            };
-            Some(
-                container(
-                    row![
-                        ic,
-                        label(e.name.clone(), text::BODY, s.ink).width(Length::Fill),
-                        remove,
-                        ui::switch(s, e.enabled, Message::StartupOn(e.id.clone(), !e.enabled)),
-                    ]
-                    .spacing(tok::L)
-                    .align_y(Alignment::Center),
-                )
-                .padding([tok::NONE, tok::XL])
-                .height(46)
-                .align_y(Alignment::Center)
-                .into(),
-            )
+            let ic = crate::services::icons::lookup(&e.icon)
+                .and_then(|p| crate::ui::sharp_file(&p, APP_CHIP_ICON))
+                .map_or_else(
+                    || icon(Icon::AppWindow, tok::ICON, s.ink_dim),
+                    |p| {
+                        kestrel_ui::image(p)
+                            .size(APP_CHIP_ICON, APP_CHIP_ICON)
+                            .opacity(s.opacity)
+                    },
+                );
+            let mut r = row()
+                .w_full()
+                .gap(tok::L)
+                .center_cross()
+                .child(ic)
+                .child(el().grow().child(label(e.name.clone(), text::BODY, s.ink)));
+            if e.user_only {
+                r = r.child(remove_button(s, Message::StartupRemove(e.id.clone())));
+            }
+            r = r.child(switch(
+                s,
+                e.enabled,
+                &e.id,
+                Message::StartupOn(e.id.clone(), !e.enabled),
+            ));
+            Some(plain_row(r, 46.0).key(format!("app-{}", e.id)))
         })
         .collect();
-    rows.push(Some(
-        control(
-            row![
-                icon(Icon::Plus, tok::ICON, s.ink_dim),
-                label("Add an app", text::BODY, s.ink_dim)
-            ]
-            .spacing(tok::L)
-            .align_y(Alignment::Center),
-        )
-        .padding([tok::NONE, tok::XL])
-        .height(42)
-        .width(Length::Fill)
-        .radius(tok::R_ROW())
-        .kind(s, crate::ui::control::Kind::Ghost)
-        .no_press_scale()
-        .on_press(Message::StartupAddOpen(!st.startup_add))
-        .into(),
-    ));
-    let mut out: Vec<Element<'_, Message>> = group(s, None, rows).into_iter().collect();
+    rows.push(Some(add_row(
+        s,
+        Icon::Plus,
+        "Add an app",
+        Message::StartupAddOpen(!st.startup_add),
+    )));
+    let mut out: Vec<crate::ui::core::View> = group(s, None, rows).into_iter().collect();
     if st.startup_add {
         let q = st.startup_query.trim().to_lowercase();
-        let mut list = column![pick_search(
+        let mut list = col().w_full().gap(tok::XXS).child(pick_search(
             s,
-            "startup-search",
             &st.startup_query,
-            Message::StartupQuery
-        )]
-        .spacing(tok::XXS);
+            Message::StartupQuery,
+        ));
         for a in st
             .apps
             .iter()
@@ -91,21 +80,26 @@ pub(super) fn startup_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
             .filter(|a| q.is_empty() || a.name.to_lowercase().contains(&q))
             .take(30)
         {
-            list = list.push(
-                control(app_chip(s, a))
-                    .padding([tok::NONE, tok::L])
-                    .height(36)
-                    .width(Length::Fill)
-                    .radius(tok::R_ROW())
-                    .kind(s, crate::ui::control::Kind::Ghost)
-                    .no_press_scale()
-                    .on_press(Message::StartupAdd(a.id.clone())),
+            list = list.child(
+                crate::ui::core::kind(
+                    row()
+                        .key(a.id.clone())
+                        .w_full()
+                        .h(36.0)
+                        .padding(tok::L, tok::NONE)
+                        .center_cross()
+                        .radius(tok::R_ROW())
+                        .child(app_chip_core(s, a)),
+                    s,
+                    crate::ui::control::Kind::Ghost,
+                )
+                .on_press(super::kit::send(Message::StartupAdd(a.id.clone()))),
             );
         }
-        out.push(list.into());
+        out.push(list);
     }
     if let Some(e) = &st.error {
-        out.push(label(e.clone(), text::SMALL, s.bad).into());
+        out.push(label(e.clone(), text::SMALL, s.bad));
     }
     out
 }

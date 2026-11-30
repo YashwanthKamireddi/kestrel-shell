@@ -25,9 +25,71 @@ pub fn weather_icon_for(code: u32, day: bool) -> Icon {
     }
 }
 
-/// The weather's own colour: a warm sun, a pale moon, grey cloud, blue rain, violet storms.
-pub fn weather_tint(w: &crate::services::web::Weather) -> Color {
-    weather_tint_for(w.code, w.is_day)
+/// The illustrated icon (Meteocons fill, MIT: assets/weather) for WMO code `code`, by day or
+/// night, as Open-Meteo reports it.
+fn meteocon(code: u32, day: bool) -> (&'static str, &'static [u8]) {
+    macro_rules! svg {
+        ($n:literal) => {
+            (
+                $n,
+                include_bytes!(concat!("../../assets/weather/", $n, ".svg")).as_slice(),
+            )
+        };
+    }
+    match (code, day) {
+        (0, true) => svg!("clear-day"),
+        (0, false) => svg!("clear-night"),
+        (1, true) => svg!("mostly-clear-day"),
+        (1, false) => svg!("mostly-clear-night"),
+        (2, true) => svg!("partly-cloudy-day"),
+        (2, false) => svg!("partly-cloudy-night"),
+        (3, true) => svg!("overcast-day"),
+        (3, false) => svg!("overcast-night"),
+        (45 | 48, true) => svg!("fog-day"),
+        (45 | 48, false) => svg!("fog-night"),
+        (51..=55, _) => svg!("drizzle"),
+        (56 | 57 | 66 | 67, _) => svg!("sleet"),
+        (61..=65, _) => svg!("rain"),
+        (71..=77, _) => svg!("snow"),
+        (80..=82, true) => svg!("partly-cloudy-day-rain"),
+        (80..=82, false) => svg!("partly-cloudy-night-rain"),
+        (85 | 86, true) => svg!("partly-cloudy-day-snow"),
+        (85 | 86, false) => svg!("partly-cloudy-night-snow"),
+        (95, true) => svg!("thunderstorms-day-rain"),
+        (95, false) => svg!("thunderstorms-night-rain"),
+        (96..=99, true) => svg!("thunderstorms-day-hail"),
+        (96..=99, false) => svg!("thunderstorms-night-hail"),
+        _ => svg!("cloudy"),
+    }
+}
+
+/// The weather's illustrated icon at `size` logical px: drawn once per icon and size, then
+/// kept (`warm_weather` draws a forecast's ahead of time, off the UI thread).
+pub fn weather_picture(code: u32, day: bool, size: f32) -> Option<crate::ui::Picture> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    type Kept = Mutex<HashMap<(&'static str, u32), Option<crate::ui::Picture>>>;
+    static DRAWN: LazyLock<Kept> = LazyLock::new(Default::default);
+    let (name, data) = meteocon(code, day);
+    let key = (name, size.to_bits());
+    if let Some(hit) = DRAWN.lock().ok()?.get(&key) {
+        return hit.clone();
+    }
+    let made = crate::ui::svg_data(data, size);
+    DRAWN.lock().ok()?.insert(key, made.clone());
+    made
+}
+
+/// Every icon `w` shows, drawn ahead of time at the sizes the bar and the panel use.
+pub fn warm_weather(w: &crate::services::web::Weather, sizes: &[f32]) {
+    let codes = std::iter::once((w.code, w.is_day))
+        .chain(w.hours.iter().map(|&(_, _, c, day)| (c, day)))
+        .chain(w.days.iter().map(|d| (d.1, true)));
+    for (code, day) in codes {
+        for &size in sizes {
+            let _ = weather_picture(code, day, size);
+        }
+    }
 }
 
 /// `weather_tint` for WMO code `code`, by day or night (for forecasts).
@@ -43,21 +105,6 @@ pub fn weather_tint_for(code: u32, day: bool) -> Color {
         71..=77 | 85 | 86 => rgb(0xE6, 0xF2, 0xFF),
         95..=99 => rgb(0xB9, 0x9C, 0xFF),
         _ => rgb(0xB8, 0xC0, 0xCC),
-    }
-}
-
-/// A sky for the weather card: two colours, top to bottom, by condition and time of day.
-pub fn weather_sky(w: &crate::services::web::Weather) -> (Color, Color) {
-    let rgb = |r, g, b| Color::from_rgb8(r, g, b);
-    match (w.code, w.is_day) {
-        (0 | 1, true) => (rgb(0x2E, 0x6C, 0xC4), rgb(0x16, 0x2F, 0x5A)),
-        (0 | 1, false) => (rgb(0x1A, 0x1F, 0x4A), rgb(0x0B, 0x0E, 0x22)),
-        (2, true) => (rgb(0x3A, 0x62, 0x9A), rgb(0x1B, 0x2C, 0x48)),
-        (2, false) => (rgb(0x22, 0x27, 0x45), rgb(0x0E, 0x11, 0x22)),
-        (51..=67 | 80..=82, _) => (rgb(0x2B, 0x3A, 0x52), rgb(0x12, 0x18, 0x24)),
-        (95..=99, _) => (rgb(0x2D, 0x24, 0x48), rgb(0x10, 0x0C, 0x1E)),
-        (71..=77 | 85 | 86, _) => (rgb(0x50, 0x5E, 0x74), rgb(0x22, 0x2A, 0x36)),
-        _ => (rgb(0x37, 0x40, 0x4E), rgb(0x18, 0x1C, 0x24)),
     }
 }
 

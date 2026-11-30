@@ -22,17 +22,9 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
                     cx.net.networks.iter().map(|n| n.ssid.as_str()),
                 );
             }
-            // Each page starts at its top (the last page's scroll carried over).
-            return Task::batch([
-                load(p),
-                Task::Iced(iced::widget::scroll_to(
-                    BODY_ID.clone(),
-                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
-                )),
-            ]);
+            // Each page starts at its top: its scroll is its own (`view::core_window`).
+            return load(p);
         }
-        // Typing searches at once.
-        Message::Shown => return Task::Iced(iced::widget::focus(SEARCH_ID.clone())),
         Message::About(a) => st.about = Some(a),
         Message::Time(t) => st.time = Some(t),
         Message::Ntp(on) => {
@@ -44,9 +36,6 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         Message::ZonesOpen(open) => {
             st.zones_open = open;
             st.zone_query.clear();
-            if open {
-                return Task::Iced(iced::widget::focus(iced::widget::Id::new("zone-search")));
-            }
         }
         Message::ZoneQuery(q) => st.zone_query = q,
         Message::Zone(z) => {
@@ -61,14 +50,12 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         Message::Hypr(v) => st.hypr.extend(v),
         Message::HyprSet(o, v, save) => {
             st.hypr.insert(o.option, v.clone());
-            return Task::future(async move {
-                if save {
-                    crate::hypr_settings::save(o, v).await;
-                } else {
-                    crate::hypr_settings::apply(o, v).await;
-                }
-            })
-            .discard();
+            // `save` queues the file change now, in the order the choices were made.
+            return if save {
+                Task::future(crate::hypr_settings::save(o, v)).discard()
+            } else {
+                Task::future(crate::hypr_settings::apply(o, v)).discard()
+            };
         }
         Message::HyprKeep(o) => {
             if let Some(v) = st.hypr.get(o.option).cloned() {
@@ -78,9 +65,6 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         Message::LayoutsOpen(open) => {
             st.layouts_open = open;
             st.layout_query.clear();
-            if open {
-                return Task::Iced(iced::widget::focus(iced::widget::Id::new("layout-search")));
-            }
         }
         Message::LayoutQuery(q) => st.layout_query = q,
         Message::Xkb(k, v) => {
@@ -132,11 +116,7 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
             st.kept = st.displays.clone();
             let all = st.displays.clone();
             return Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || crate::services::displays::save(&all))
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
-                },
+                crate::disk::change(move || crate::services::displays::save(&all)),
                 Message::Done,
             );
         }
@@ -166,12 +146,13 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         Message::StartupAddOpen(open) => {
             st.startup_add = open;
             st.startup_query.clear();
-            if open {
-                return Task::Iced(iced::widget::focus(iced::widget::Id::new("startup-search")));
-            }
         }
         Message::StartupQuery(q) => st.startup_query = q,
         Message::Updates(v) => st.updates = Some(v),
+        Message::UsageWeek(w) => {
+            st.usage_week = w;
+            return Task::none();
+        }
         Message::Volumes(v) => {
             st.volumes = v;
             // The home folder's use: measured only while Storage is shown (never by the preload),
@@ -196,11 +177,7 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         }
         Message::Account(a) => st.account = Some(a),
         Message::FullName(t) => {
-            let open = t.is_some() && st.full_name.is_none();
             st.full_name = t;
-            if open {
-                return Task::Iced(iced::widget::focus(iced::widget::Id::new("full-name")));
-            }
         }
         Message::Picture(p) => {
             if let Some(p) = p {
@@ -234,11 +211,7 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
             });
         }
         Message::Rename(t) => {
-            let open = t.is_some() && st.rename.is_none();
             st.rename = t;
-            if open {
-                return Task::Iced(iced::widget::focus(iced::widget::Id::new("rename")));
-            }
         }
         Message::RenameSubmit => {
             if let Some(name) = st.rename.take()
@@ -248,9 +221,11 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
             }
         }
         Message::QuietOpen(w) => st.quiet_open = w,
-        Message::Binds(b) => {
+        Message::Binds(b, kept) => {
             st.binds = b;
-            st.custom = crate::hypr_settings::shortcuts();
+            if let Some(kept) = kept {
+                st.custom = kept;
+            }
         }
         Message::Record(on) => {
             st.recording = on;
@@ -292,31 +267,13 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
                 };
                 st.new_name.clear();
                 st.new_command.clear();
-                return Task::batch([
-                    Task::future(crate::hypr_settings::add_shortcut(sc)).discard(),
-                    // Read back once Hyprland has it.
-                    Task::perform(
-                        async {
-                            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                            crate::services::hyprland::binds().await
-                        },
-                        Message::Binds,
-                    ),
-                ]);
+                // Its file change is queued now; read back once Hyprland has it.
+                return super::load::read_binds(crate::hypr_settings::add_shortcut(sc));
             }
         }
         Message::RemoveShortcut(keys) => {
             st.custom.retain(|c| c.keys != keys);
-            return Task::batch([
-                Task::future(crate::hypr_settings::remove_shortcut(keys)).discard(),
-                Task::perform(
-                    async {
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                        crate::services::hyprland::binds().await
-                    },
-                    Message::Binds,
-                ),
-            ]);
+            return super::load::read_binds(crate::hypr_settings::remove_shortcut(keys));
         }
         Message::SoundPick(k) => st.sound_pick = k,
         Message::TextScale(f) => {
@@ -407,9 +364,6 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         Message::RegionOpen(open) => {
             st.region_open = open;
             st.region_query.clear();
-            if open {
-                return Task::Iced(iced::widget::focus(iced::widget::Id::new("region-search")));
-            }
         }
         Message::RegionQuery(q) => st.region_query = q,
         Message::RegionSet(r) => {
@@ -502,13 +456,7 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         Message::TerminalSet(id) => {
             st.terminal = Some(id.clone());
             return Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        crate::services::defaults::set_terminal(&id)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-                },
+                crate::disk::change(move || crate::services::defaults::set_terminal(&id)),
                 Message::Done,
             );
         }
@@ -520,9 +468,7 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
             if let Some(p) = &mut st.privacy {
                 p.0 = Some(on);
             }
-            return Task::perform(crate::services::idle::set_lock_on_sleep(on), |r| {
-                Message::Done(r)
-            });
+            return Task::perform(crate::idle::settings_set_lock_on_sleep(on), Message::Done);
         }
         Message::RememberRecent(on) => {
             if let Some(p) = &mut st.privacy {
@@ -548,9 +494,6 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         Message::LookOpen(which) => {
             st.look_open = which;
             st.look_query.clear();
-            if which.is_some() {
-                return Task::Iced(iced::widget::focus(iced::widget::Id::new("look-search")));
-            }
         }
         Message::LookQuery(q) => st.look_query = q,
         Message::Lid(l) => st.lid = l,
@@ -571,7 +514,7 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
             return Task::perform(crate::services::power::set_lid(l), Message::Done);
         }
         Message::Rules(r, a) => {
-            // A rule opened before the saved ones were read (from the overview): its saved
+            // A rule opened before the saved ones were read (from the switcher): its saved
             // form, if it has one.
             if let Some(e) = &st.rule_edit
                 && let Some(saved) = r.iter().find(|x| x.class == e.class)
@@ -582,12 +525,8 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
             st.rule_apps = a;
         }
         Message::RulePick(q) => {
-            let start = st.rule_pick.is_none() && q.is_some();
             st.rule_pick = q;
             st.rule_edit = None;
-            if start {
-                return Task::Iced(iced::widget::focus(iced::widget::Id::new("rule-search")));
-            }
         }
         Message::RuleOpen(class) => {
             st.rule_pick = None;
@@ -615,7 +554,6 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         }
         Message::BtRename(target, now) => {
             st.bt_rename = Some((target, now));
-            return Task::Iced(iced::widget::focus(iced::widget::Id::new("bt-rename")));
         }
         Message::BtRenameText(t) => {
             if let Some((_, text)) = &mut st.bt_rename {
@@ -641,16 +579,13 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         }
         Message::HiddenOpen(open) => {
             st.hidden_open = open;
-            if open {
-                return Task::Iced(iced::widget::focus(iced::widget::Id::new("hidden-name")));
-            }
         }
         Message::Idle(step, secs) => {
             st.idle_open = None;
             if let Some(e) = st.idle.iter_mut().find(|(s, _)| *s == step) {
                 e.1 = Some(secs);
             }
-            return Task::perform(crate::services::idle::set(step, secs), Message::Done);
+            return Task::perform(crate::idle::settings_set_time(step, secs), Message::Done);
         }
         Message::DefaultSet(k, id) => {
             st.default_open = None;
@@ -658,13 +593,9 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
                 *slot = Some(id.clone());
             }
             return Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        crate::services::defaults::set(&crate::services::defaults::KINDS[k], &id)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-                },
+                crate::disk::change(move || {
+                    crate::services::defaults::set(&crate::services::defaults::KINDS[k], &id)
+                }),
                 Message::Done,
             );
         }
@@ -692,12 +623,17 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         // Asked of the shell: see `update`.
         Message::WeekStart(..)
         | Message::Profile(..)
+        | Message::SourceProfile(..)
+        | Message::SourceLight(..)
+        | Message::SourceLights(..)
+        | Message::SaverAt(..)
         | Message::Quiet(..)
         | Message::SoundStep(..)
         | Message::SoundMax(..)
         | Message::SoundOpt(..)
         | Message::CursorSize(..)
         | Message::NotifyRule(..)
+        | Message::Tiles(..)
         | Message::PickPicture
         | Message::OpenFile(..)
         | Message::OpenMade(..)
@@ -711,10 +647,12 @@ pub(super) fn own(st: &mut State, m: Message, cx: &Cx<'_>) -> Task<Message> {
         | Message::JoinNet(..)
         | Message::NotifyOpt(..)
         | Message::NotifySilent(..)
+        | Message::PopUp(..)
         | Message::Units(..)
         | Message::Style(..)
         | Message::Workspaces(..)
         | Message::ThemeApps(..)
+        | Message::Gpu(..)
         | Message::Material(..)
         | Message::SubmitCity
         | Message::Opt(..)

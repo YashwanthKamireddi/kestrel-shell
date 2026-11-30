@@ -3,11 +3,18 @@
 use super::*;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
-pub(super) fn windows_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
-    let s = cx.scheme;
+/// "1" to "10" as static text (segment labels borrow them).
+pub(super) fn ws_name(n: u32) -> &'static str {
+    const NAMES: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
+    NAMES[(n.clamp(1, 10) - 1) as usize]
+}
+
+/// The page on kestrel's own core.
+pub(super) fn windows_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{group, hypr_row};
     use crate::hypr_settings::{WINDOW_BEHAVIOUR, WINDOW_LOOK};
+    let s = cx.scheme;
     let mut out = Vec::new();
     out.extend(group(
         s,
@@ -22,110 +29,99 @@ pub(super) fn windows_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
             .map(|o| hypr_row(st, cx, *o))
             .collect(),
     ));
-    out.extend(group(s, Some("App rules"), rule_rows(st, cx)));
+    out.extend(group(s, Some("App rules"), rule_core(st, cx)));
     out
 }
 
-/// An app by its window class: its icon and its name.
-pub(super) fn class_chip<'a>(s: Scheme, class: &str) -> (Element<'a, Message>, String) {
-    use crate::services::apps;
-    let icon_el = ui::app_icon(s, class, 20.0, Icon::AppWindow);
-    (icon_el, apps::name_for_class(class))
-}
-
-/// App rules: each app's rule (a click opens it), the open one's choices, and adding one by
-/// choosing an app (open windows first, any installed app by search).
-pub(super) fn rule_rows<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Option<Element<'a, Message>>> {
+/// App rules on the core (`rule_rows`).
+fn rule_core(st: &State, cx: &Cx<'_>) -> Vec<Option<crate::ui::core::View>> {
+    use super::kit::{app, button_ink, plain_row, row_of, send};
+    use crate::ui::control::Kind;
+    use crate::ui::core::{app_icon, icon, kind, label};
+    use kestrel_ui::{col, el, row};
     let s = cx.scheme;
+    let chip = |class: &str| {
+        (
+            app_icon(s, class, super::RULE_ICON, Icon::AppWindow),
+            crate::services::apps::name_for_class(class),
+        )
+    };
     let mut rows = Vec::new();
     for r in &st.rules {
-        let (ic, name) = class_chip(s, &r.class);
+        let (ic, name) = chip(&r.class);
         if !matches(&name) && !matches("rule") {
             continue;
         }
         let open = st.rule_edit.as_ref().is_some_and(|e| e.class == r.class);
         rows.push(Some(
-            control(
-                row![
-                    ic,
-                    column![
-                        label(name, text::BODY, s.ink),
-                        label(r.summary(), text::CAPTION, s.ink_dim)
-                    ]
-                    .spacing(tok::XXS)
-                    .width(Length::Fill),
-                    icon(
+            kind(
+                row()
+                    .key(format!("rule-{}", r.class))
+                    .w_full()
+                    .h(56.0)
+                    .padding(tok::XL, tok::NONE)
+                    .gap(tok::L)
+                    .center_cross()
+                    .child(ic)
+                    .child(
+                        col()
+                            .grow()
+                            .gap(tok::XXS)
+                            .child(label(name, text::BODY, s.ink))
+                            .child(label(r.summary(), text::CAPTION, s.ink_dim)),
+                    )
+                    .child(icon(
                         if open {
                             Icon::ChevronUp
                         } else {
                             Icon::ChevronDown
                         },
                         14.0,
-                        s.ink_dim
-                    ),
-                ]
-                .spacing(tok::L)
-                .align_y(Alignment::Center),
+                        s.ink_dim,
+                    )),
+                s,
+                Kind::Ghost,
             )
-            .padding([tok::NONE, tok::XL])
-            .height(56)
-            .width(Length::Fill)
-            .kind(s, crate::ui::control::Kind::Ghost)
-            .no_press_scale()
-            .on_press(Message::RuleOpen((!open).then(|| r.class.clone())))
-            .into(),
+            .on_press(send(Message::RuleOpen((!open).then(|| r.class.clone())))),
         ));
         if open && let Some(e) = &st.rule_edit {
-            rows.extend(rule_editor(st, cx, e));
+            rows.extend(rule_editor_core(st, cx, e));
         }
     }
-    // A new rule being made (an app with none yet).
     if let Some(e) = &st.rule_edit
         && !st.rules.iter().any(|r| r.class == e.class)
     {
-        let (ic, name) = class_chip(s, &e.class);
-        rows.push(Some(
-            container(
-                row![ic, label(name, text::BODY, s.ink).width(Length::Fill)]
-                    .spacing(tok::L)
-                    .align_y(Alignment::Center),
-            )
-            .padding([tok::NONE, tok::XL])
-            .height(46)
-            .align_y(Alignment::Center)
-            .into(),
-        ));
-        rows.extend(rule_editor(st, cx, e));
+        let (ic, name) = chip(&e.class);
+        rows.push(Some(plain_row(
+            row()
+                .w_full()
+                .gap(tok::L)
+                .center_cross()
+                .child(ic)
+                .child(el().grow().child(label(name, text::BODY, s.ink))),
+            46.0,
+        )));
+        rows.extend(rule_editor_core(st, cx, e));
     }
     match &st.rule_pick {
         None => rows.push(row_of(
             s,
             "Add a rule for an app",
             None,
-            control(label("Choose…", text::SMALL, s.ink))
-                .pill(s, crate::ui::control::Pill::Plain)
-                .on_press(Message::RulePick(Some(String::new())))
-                .into(),
+            button_ink(s, "Choose…", s.ink, Message::RulePick(Some(String::new()))),
         )),
         Some(q) => {
-            rows.push(Some(
-                container(
-                    container(
-                        text_input("Search apps", q)
-                            .id(iced::widget::Id::new("rule-search"))
-                            .on_input(|t| Message::RulePick(Some(t)))
-                            .padding([tok::M, tok::L])
-                            .size(text::BODY)
-                            .font(theme::FONT)
-                            .style(crate::ui::input_style(s)),
-                    )
-                    .width(Length::Fill)
-                    .style(move |_| ui::field_style(s)),
-                )
-                .padding([tok::M, tok::XL])
-                .into(),
-            ));
-            // Open windows first (their class is exact), then installed apps that match.
+            rows.push(Some(el().w_full().padding(tok::XL, tok::M).child(
+                crate::ui::core::input(
+                    s,
+                    "Search apps",
+                    q,
+                    false,
+                    |o, t| o.messages.push(app(Message::RulePick(Some(t)))),
+                    None,
+                    true,
+                ),
+            )));
             let ql = q.trim().to_lowercase();
             let mut classes: Vec<String> = Vec::new();
             let free = |c: &str| !st.rules.iter().any(|r| r.class == c);
@@ -148,7 +144,7 @@ pub(super) fn rule_rows<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Option<Element<'a
             }
             let mut shown = 0;
             for c in classes {
-                let (ic, name) = class_chip(s, &c);
+                let (ic, name) = chip(&c);
                 if !ql.is_empty()
                     && !name.to_lowercase().contains(&ql)
                     && !c.to_lowercase().contains(&ql)
@@ -159,51 +155,45 @@ pub(super) fn rule_rows<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Option<Element<'a
                 if shown > 8 {
                     break;
                 }
-                // The class only where it says more than the name (two apps named alike).
                 let same = name.eq_ignore_ascii_case(&c);
-                let mut line = row![ic, label(name, text::BODY, s.ink).width(Length::Fill)]
-                    .spacing(tok::L)
-                    .align_y(Alignment::Center);
+                let mut line = row()
+                    .key(format!("pick-{c}"))
+                    .w_full()
+                    .h(44.0)
+                    .padding(tok::XL, tok::NONE)
+                    .gap(tok::L)
+                    .center_cross()
+                    .child(ic)
+                    .child(el().grow().child(label(name, text::BODY, s.ink)));
                 if !same {
-                    line = line.push(label(c.clone(), text::CAPTION, s.ink_faint));
+                    line = line.child(label(c.clone(), text::CAPTION, s.ink_faint));
                 }
                 rows.push(Some(
-                    control(line)
-                        .padding([tok::NONE, tok::XL])
-                        .height(44)
-                        .width(Length::Fill)
-                        .kind(s, crate::ui::control::Kind::Ghost)
-                        .no_press_scale()
-                        .on_press(Message::RuleOpen(Some(c)))
-                        .into(),
+                    kind(line, s, Kind::Ghost).on_press(send(Message::RuleOpen(Some(c)))),
                 ));
             }
             rows.push(Some(
-                container(
-                    row![
-                        iced::widget::Space::new().width(Length::Fill),
-                        control(label("Cancel", text::SMALL, s.ink))
-                            .pill(s, crate::ui::control::Pill::Plain)
-                            .on_press(Message::RulePick(None)),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .padding([tok::M, tok::XL])
-                .into(),
+                row()
+                    .w_full()
+                    .padding(tok::XL, tok::M)
+                    .end()
+                    .child(button_ink(s, "Cancel", s.ink, Message::RulePick(None))),
             ));
         }
     }
     rows
 }
 
-/// The choices of the rule being edited, each applied at once.
-pub(super) fn rule_editor<'a>(
-    st: &'a State,
-    cx: &Cx<'a>,
+/// The choices of the rule being edited, on the core (`rule_editor`).
+fn rule_editor_core(
+    st: &State,
+    cx: &Cx<'_>,
     e: &crate::hypr_settings::WindowRule,
-) -> Vec<Option<Element<'a, Message>>> {
-    let s = cx.scheme;
+) -> Vec<Option<crate::ui::core::View>> {
+    use super::kit::{button_ink, row_of, segments, switch};
     use crate::hypr_settings::RULE_SIZES;
+    use kestrel_ui::row;
+    let s = cx.scheme;
     let set = |f: &dyn Fn(&mut crate::hypr_settings::WindowRule)| {
         let mut r = e.clone();
         f(&mut r);
@@ -244,13 +234,13 @@ pub(super) fn rule_editor<'a>(
             s,
             "In the middle of the screen",
             None,
-            ui::switch(s, e.center, set(&|r| r.center = !e.center)),
+            switch(s, e.center, "center", set(&|r| r.center = !e.center)),
         ));
         rows.push(row_of(
             s,
             "On top, on every workspace",
             None,
-            ui::switch(s, e.pin, set(&|r| r.pin = !e.pin)),
+            switch(s, e.pin, "pin", set(&|r| r.pin = !e.pin)),
         ));
     }
     let count = cx.config.workspaces.clamp(1, 10);
@@ -277,29 +267,16 @@ pub(super) fn rule_editor<'a>(
             .collect();
     rows.push(row_of(s, "Opacity", None, segments(s, &opacity)));
     let saved = st.rules.iter().any(|r| r.class == e.class);
-    let mut buttons = row![iced::widget::Space::new().width(Length::Fill)].spacing(tok::M);
+    let mut buttons = row().w_full().padding(tok::XL, tok::M).gap(tok::M).end();
     if saved {
-        buttons = buttons.push(
-            control(label("Remove rule", text::SMALL, s.ink))
-                .pill(s, crate::ui::control::Pill::Plain)
-                .on_press(Message::RuleRemove(e.class.clone())),
-        );
+        buttons = buttons.child(button_ink(
+            s,
+            "Remove rule",
+            s.ink,
+            Message::RuleRemove(e.class.clone()),
+        ));
     }
-    buttons = buttons.push(
-        control(label("Done", text::SMALL, s.ink))
-            .pill(s, crate::ui::control::Pill::Plain)
-            .on_press(Message::RuleOpen(None)),
-    );
-    rows.push(Some(
-        container(buttons.align_y(Alignment::Center))
-            .padding([tok::M, tok::XL])
-            .into(),
-    ));
+    buttons = buttons.child(button_ink(s, "Done", s.ink, Message::RuleOpen(None)));
+    rows.push(Some(buttons));
     rows
-}
-
-/// "1" to "10" as static text (segment labels borrow them).
-pub(super) fn ws_name(n: u32) -> &'static str {
-    const NAMES: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
-    NAMES[(n.clamp(1, 10) - 1) as usize]
 }

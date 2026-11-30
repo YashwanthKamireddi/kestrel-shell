@@ -2,67 +2,21 @@
 //! scaled once), rounded and fitted copies kept so a list never decodes twice, and
 //! notification pixel data.
 
-use super::*;
+/// A picture ready to draw: premultiplied RGBA, as the scene shows it, shared by every layer
+/// that shows it (one copy in memory, made once).
+pub type Picture = std::sync::Arc<kestrel_scene::tiny_skia::Pixmap>;
 
-/// An image that fills a `w` × `h` frame (cropping as needed). Wrapped in a `Control`
-/// because that is what clips: iced's image draws a covering image past its own bounds, and a
-/// container's `clip` only narrows the viewport, it does not cut the drawing.
-pub fn cover<'a, M: Clone + 'a>(
-    handle: iced::widget::image::Handle,
-    w: f32,
-    h: f32,
-    radius: f32,
-) -> Element<'a, M> {
-    control(snap::snap(
-        iced::widget::image(handle)
-            .width(w)
-            .height(h)
-            .content_fit(iced::ContentFit::Cover)
-            .border_radius(radius),
-    ))
-    .width(w)
-    .height(h)
-    .into()
-}
-
-/// An image file (SVG or raster) at a square size.
-pub fn image_file<'a, M: 'a>(path: &std::path::Path, size: f32) -> Element<'a, M> {
-    image_file_faded(path, size, 1.0)
-}
-
-/// An app's icon by its window class or name (from its desktop entry), at `px`; without one,
-/// `fallback` drawn a little smaller in the dim ink.
-pub fn app_icon<'a, M: 'a>(
-    s: crate::theme::Scheme,
-    class: &str,
-    px: f32,
-    fallback: Icon,
-) -> Element<'a, M> {
-    use crate::services::{apps, icons};
-    match icons::lookup(&apps::icon_for_class(class)) {
-        Some(p) => image_file_faded(&p, px, s.opacity),
-        None => icon(fallback, (px * 0.85).round(), s.ink_dim).into(),
+/// A picture from straight (not premultiplied) RGBA pixels, `w` × `h`. None if they do not
+/// make one (no pixels, or fewer than `w` × `h`).
+pub fn picture_rgba(w: u32, h: u32, mut px: Vec<u8>) -> Option<Picture> {
+    for c in px.as_chunks_mut::<4>().0 {
+        let a = u16::from(c[3]);
+        for v in &mut c[..3] {
+            *v = ((u16::from(*v) * a + 127) / 255) as u8;
+        }
     }
-}
-
-/// `image_file` at `opacity` (a panel's fade: `Scheme::opacity`).
-pub fn image_file_faded<'a, M: 'a>(
-    path: &std::path::Path,
-    size: f32,
-    opacity: f32,
-) -> Element<'a, M> {
-    if let Some(h) = sharp_file(path, size) {
-        snap::snap(
-            iced::widget::image(h)
-                .width(size)
-                .height(size)
-                .opacity(opacity),
-        )
-        .into()
-    } else {
-        // Unreadable: an empty square instead (the renderer aborts on undecodable pictures).
-        Space::new().width(size).height(size).into()
-    }
+    let size = kestrel_scene::tiny_skia::IntSize::from_wh(w, h)?;
+    kestrel_scene::tiny_skia::Pixmap::from_vec(px, size).map(std::sync::Arc::new)
 }
 
 /// Device pixels per logical pixel to prepare pictures for: every screen here runs at scale 1,
@@ -72,7 +26,7 @@ pub(super) const PICTURE_SCALE: f32 = 1.0;
 /// `img` resized to `size` logical px with a high-quality filter. The renderer scales
 /// pictures with a plain bilinear filter, which turns a 256 px app icon drawn at 20 px into a
 /// jagged, pixelated one; done here once, it stays smooth.
-pub fn sharp_image(img: &::image::RgbaImage, size: f32) -> iced::widget::image::Handle {
+pub fn sharp_image(img: &::image::RgbaImage, size: f32) -> Option<Picture> {
     let px = (size * PICTURE_SCALE).round().max(1.0) as u32;
     let (w, h) = img.dimensions();
     let out = if w > px || h > px {
@@ -92,16 +46,61 @@ pub fn sharp_image(img: &::image::RgbaImage, size: f32) -> iced::widget::image::
         img.clone()
     };
     let (w, h) = out.dimensions();
-    iced::widget::image::Handle::from_rgba(w, h, out.into_raw())
+    picture_rgba(w, h, out.into_raw())
 }
 
 /// A picture file prepared by `sharp_image` (decoded by content, once per file and size).
 /// None when it does not decode (the renderer aborts on undecodable pictures).
 /// An SVG file rendered to `size` logical px (aspect kept, centred in a square).
-pub fn svg_pixels(path: &std::path::Path, size: f32) -> Option<iced::widget::image::Handle> {
+pub fn svg_pixels(path: &std::path::Path, size: f32) -> Option<Picture> {
+    read_on_ui_thread(&path.to_string_lossy());
+    svg_data(&std::fs::read(path).ok()?, size)
+}
+
+/// The view or handler that asked for a picture: the first frame of the call stack in
+/// kestrel's own code outside the picture helpers (the installed build keeps its symbols).
+fn asked_by() -> String {
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    trace
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| l.split_once(": ").map(|(_, f)| f))
+        .find(|f| {
+            f.starts_with("kestrel::")
+                && !f.starts_with("kestrel::ui::pictures")
+                && !f.contains("read_on_ui_thread")
+                && !f.contains("art_data")
+                && !f.contains("art_at")
+                && !f.contains("art_pixmap")
+        })
+        .map_or_else(
+            || "unknown".into(),
+            |f| f.split('<').next().unwrap_or(f).to_string(),
+        )
+}
+
+/// A picture file about to be read and decoded: on the UI thread that is a stall (a disk read
+/// and a decode while a frame waits, the covers', icons' and tray's stalls of 2026-11-22/23),
+/// so it is logged, once per file, naming it. Pictures are prepared off the thread
+/// (`warm_picture` and the like) before the views that show them are built.
+pub(crate) fn read_on_ui_thread(what: &str) {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex};
+    static TOLD: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+    if std::thread::current().name() != Some("main") {
+        return;
+    }
+    if let Ok(mut told) = TOLD.lock()
+        && told.insert(what.to_string())
+    {
+        log::warn!("picture read on the UI thread: {what} (for {})", asked_by());
+    }
+}
+
+/// SVG source `data` rendered to `size` logical px (aspect kept, centred in a square).
+pub fn svg_data(data: &[u8], size: f32) -> Option<Picture> {
     use resvg::{tiny_skia, usvg};
-    let data = std::fs::read(path).ok()?;
-    let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_data(data, &usvg::Options::default()).ok()?;
     let px = (size * PICTURE_SCALE).round().max(1.0) as u32;
     let mut pixmap = tiny_skia::Pixmap::new(px, px)?;
     let s = tree.size();
@@ -115,17 +114,102 @@ pub fn svg_pixels(path: &std::path::Path, size: f32) -> Option<iced::widget::ima
         tiny_skia::Transform::from_row(k, 0.0, 0.0, k, dx, dy),
         &mut pixmap.as_mut(),
     );
-    // tiny-skia keeps premultiplied alpha; images take straight RGBA.
-    let mut rgba = pixmap.take();
-    for p in rgba.as_chunks_mut::<4>().0 {
-        let a = u16::from(p[3]);
-        if a > 0 && a < 255 {
-            for c in &mut p[..3] {
-                *c = ((u16::from(*c) * 255 + a / 2) / a).min(255) as u8;
+    // resvg's tiny-skia is the scene's (one version in the build): its pixels are already
+    // premultiplied, as the scene takes them.
+    Some(std::sync::Arc::new(pixmap))
+}
+
+/// Pictures kept by key up to a memory budget: past it, the least recently used go first
+/// (down to three quarters of it, so it is not trimmed at every new picture). The caches used
+/// to be emptied whole at a count (512, 256): every icon prepared off the UI thread went with
+/// them, and the next draw read them from disk on the UI thread (the journal: Thunar's, mpv's,
+/// Zed's and Brave's icons, 2026-11-23; the launcher's last rows came a few frames late).
+pub(crate) struct Kept<K> {
+    map: std::collections::HashMap<K, (Option<Picture>, u64)>,
+    /// Use counter: each look-up and insert stamps its entry.
+    tick: u64,
+    bytes: usize,
+    budget: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> Kept<K> {
+    pub(crate) fn new(budget: usize) -> Self {
+        Kept {
+            map: std::collections::HashMap::new(),
+            tick: 0,
+            bytes: 0,
+            budget,
+        }
+    }
+
+    fn size(p: &Option<Picture>) -> usize {
+        // A miss (`None`) is kept too, at the cost of its key.
+        64 + p
+            .as_ref()
+            .map_or(0, |p| p.width() as usize * p.height() as usize * 4)
+    }
+
+    pub(crate) fn get(&mut self, k: &K) -> Option<Option<Picture>> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.map.get_mut(k).map(|(p, used)| {
+            *used = tick;
+            p.clone()
+        })
+    }
+
+    /// Memory is short: only the most recently used quarter of the budget stays (what is on
+    /// screen now), so nothing shown has to be read again while drawing.
+    pub(crate) fn shrink(&mut self) {
+        let keep = self.budget / 4;
+        let mut by_age: Vec<(u64, K)> =
+            self.map.iter().map(|(k, (_, t))| (*t, k.clone())).collect();
+        by_age.sort_unstable_by_key(|(t, _)| std::cmp::Reverse(*t));
+        let mut kept = 0;
+        for (_, k) in by_age {
+            let size = self.map.get(&k).map_or(0, |(p, _)| Self::size(p));
+            if kept + size <= keep {
+                kept += size;
+            } else if let Some((p, _)) = self.map.remove(&k) {
+                self.bytes -= Self::size(&p);
+            }
+        }
+        self.map.shrink_to_fit();
+    }
+
+    /// Keeps only the entries `keep` says yes to.
+    fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        let mut freed = 0;
+        self.map.retain(|k, (p, _)| {
+            let kept = keep(k);
+            if !kept {
+                freed += Self::size(p);
+            }
+            kept
+        });
+        self.bytes -= freed;
+    }
+
+    pub(crate) fn put(&mut self, k: K, p: Option<Picture>) {
+        self.tick += 1;
+        self.bytes += Self::size(&p);
+        if let Some((old, _)) = self.map.insert(k, (p, self.tick)) {
+            self.bytes -= Self::size(&old);
+        }
+        if self.bytes > self.budget {
+            let mut by_age: Vec<(u64, K)> =
+                self.map.iter().map(|(k, (_, t))| (*t, k.clone())).collect();
+            by_age.sort_unstable_by_key(|(t, _)| *t);
+            for (_, k) in by_age {
+                if self.bytes <= self.budget / 4 * 3 {
+                    break;
+                }
+                if let Some((p, _)) = self.map.remove(&k) {
+                    self.bytes -= Self::size(&p);
+                }
             }
         }
     }
-    Some(iced::widget::image::Handle::from_rgba(px, px, rgba))
 }
 
 /// Makes `path`'s picture at `size` ahead of time (off the UI thread), so drawing it later
@@ -134,74 +218,85 @@ pub fn warm_picture(path: &std::path::Path, size: f32) {
     let _ = sharp_file(path, size);
 }
 
-pub fn sharp_file(path: &std::path::Path, size: f32) -> Option<iced::widget::image::Handle> {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
-    type Key = (std::path::PathBuf, u32);
-    static CACHE: LazyLock<Mutex<HashMap<Key, Option<iced::widget::image::Handle>>>> =
-        LazyLock::new(Default::default);
+/// Icons and pictures from files (`sharp_file`): every app's icon at a few sizes fits many
+/// times over.
+static SHARP: std::sync::LazyLock<std::sync::Mutex<Kept<(std::path::PathBuf, u32)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Kept::new(24 << 20)));
+/// Pixels sent by apps, prepared for a size (`pixels_at`).
+static PIXELS_AT: std::sync::LazyLock<std::sync::Mutex<Kept<(u64, u32)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Kept::new(8 << 20)));
+/// Pixels sent by apps, by content (`pixels`).
+static PIXELS: std::sync::LazyLock<std::sync::Mutex<Kept<u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Kept::new(16 << 20)));
+
+/// Memory is short (`services::pressure`): every picture cache keeps only what was used last
+/// (what is on screen), and the previews, made again off the UI thread when next asked, go.
+pub fn shrink_caches() {
+    if let Ok(mut c) = SHARP.lock() {
+        c.shrink();
+    }
+    if let Ok(mut c) = PIXELS_AT.lock() {
+        c.shrink();
+    }
+    if let Ok(mut c) = PIXELS.lock() {
+        c.shrink();
+    }
+    if let Ok(mut c) = ROUNDED.lock() {
+        c.shrink();
+    }
+    if let Ok(mut c) = FITTED.lock() {
+        c.clear();
+        c.shrink_to_fit();
+    }
+}
+
+pub fn sharp_file(path: &std::path::Path, size: f32) -> Option<Picture> {
+    static CACHE: &std::sync::LazyLock<std::sync::Mutex<Kept<(std::path::PathBuf, u32)>>> = &SHARP;
     let key = (path.to_path_buf(), size as u32);
     if let Some(hit) = CACHE.lock().ok()?.get(&key) {
-        return hit.clone();
+        return hit;
     }
     let made = if path.extension().is_some_and(|e| e == "svg" || e == "svgz") {
         // Drawn once at the size it shows, then only those pixels are kept: the renderer's own
         // SVG path held every parsed icon for good (a panel full of app icons left ~8 MB).
         svg_pixels(path, size)
     } else {
-        decode_shrunk(path, size, size, Fit::Inside).map(|i| sharp_image(&i, size))
+        decode_shrunk(path, size, size, Fit::Inside).and_then(|i| sharp_image(&i, size))
     };
     if let Ok(mut m) = CACHE.lock() {
-        if m.len() > 512 {
-            m.clear();
-        }
-        m.insert(key, made.clone());
+        m.put(key, made.clone());
     }
     made
 }
 
-/// One renderer handle per distinct image (by content id), so pixels re-read by a service are
-/// not uploaded again.
 /// `pixels`, prepared for drawing at `size` logical px (see `sharp_image`).
-pub fn pixels_at(
-    p: &crate::services::notifications::Pixels,
-    size: f32,
-) -> iced::widget::image::Handle {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
-    static CACHE: LazyLock<Mutex<HashMap<(u64, u32), iced::widget::image::Handle>>> =
-        LazyLock::new(Default::default);
+pub fn pixels_at(p: &crate::services::notifications::Pixels, size: f32) -> Option<Picture> {
+    static CACHE: &std::sync::LazyLock<std::sync::Mutex<Kept<(u64, u32)>>> = &PIXELS_AT;
     let key = (p.id, size as u32);
-    if let Some(h) = CACHE.lock().ok().and_then(|m| m.get(&key).cloned()) {
+    if let Some(h) = CACHE.lock().ok().and_then(|mut m| m.get(&key)) {
         return h;
     }
     let made = ::image::RgbaImage::from_raw(p.width, p.height, p.data.as_ref().clone())
         .map_or_else(|| pixels(p), |img| sharp_image(&img, size));
     if let Ok(mut m) = CACHE.lock() {
-        if m.len() > 256 {
-            m.clear();
-        }
-        m.insert(key, made.clone());
+        m.put(key, made.clone());
     }
     made
 }
 
-pub fn pixels(p: &crate::services::notifications::Pixels) -> iced::widget::image::Handle {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<u64, iced::widget::image::Handle>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let Ok(mut map) = cache.lock() else {
-        return iced::widget::image::Handle::from_rgba(p.width, p.height, p.data.as_ref().clone());
+/// One picture per distinct image (by content id), so pixels re-read by a service are not
+/// converted again.
+pub fn pixels(p: &crate::services::notifications::Pixels) -> Option<Picture> {
+    static CACHE: &std::sync::LazyLock<std::sync::Mutex<Kept<u64>>> = &PIXELS;
+    let Ok(mut map) = CACHE.lock() else {
+        return picture_rgba(p.width, p.height, p.data.as_ref().clone());
     };
-    if map.len() > 256 {
-        map.clear();
+    if let Some(hit) = map.get(&p.id) {
+        return hit;
     }
-    map.entry(p.id)
-        .or_insert_with(|| {
-            iced::widget::image::Handle::from_rgba(p.width, p.height, p.data.as_ref().clone())
-        })
-        .clone()
+    let made = picture_rgba(p.width, p.height, p.data.as_ref().clone());
+    map.put(p.id, made.clone());
+    made
 }
 
 /// `img` cropped to fill `w` × `h` (logical px), made at the screen's pixel size, with its
@@ -247,41 +342,29 @@ pub fn rounded_cover(img: &::image::RgbaImage, w: f32, h: f32, radius: f32) -> :
 /// per file and size.
 pub(super) type RoundedKey = (std::path::PathBuf, u32, u32, u32);
 
-pub(super) static ROUNDED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<RoundedKey, Option<iced::widget::image::Handle>>>,
-> = std::sync::LazyLock::new(Default::default);
+/// Kept up to 24 MB, the least used going first (`Kept`): emptied whole when full, it threw out
+/// notifications' pictures made on their arrival, and opening the list read them again on the
+/// UI thread (22-33 ms, 2026-11-26).
+static ROUNDED: std::sync::LazyLock<std::sync::Mutex<Kept<RoundedKey>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Kept::new(24 << 20)));
 
 /// Forgets the pictures made from `path` (the file changed under the same name).
 pub fn forget_picture(path: &std::path::Path) {
     if let Ok(mut c) = ROUNDED.lock() {
-        c.retain(|(p, ..), _| p != path);
+        c.retain(|(p, ..)| p != path);
     }
 }
 
-pub fn rounded_file(
-    path: &std::path::Path,
-    w: f32,
-    h: f32,
-    radius: f32,
-) -> Option<iced::widget::image::Handle> {
+pub fn rounded_file(path: &std::path::Path, w: f32, h: f32, radius: f32) -> Option<Picture> {
     let key = (path.to_path_buf(), w as u32, h as u32, radius as u32);
     if let Some(hit) = ROUNDED.lock().ok()?.get(&key) {
         return hit.clone();
     }
-    let made = decode_shrunk(path, w, h, Fit::Cover).map(|img| {
+    let made = decode_shrunk(path, w, h, Fit::Cover).and_then(|img| {
         let r = rounded_cover(&img, w, h, radius);
-        iced::widget::image::Handle::from_rgba(r.width(), r.height(), r.into_raw())
+        picture_rgba(r.width(), r.height(), r.into_raw())
     });
-    let mut cache = ROUNDED.lock().ok()?;
-    // Capped by size: ~24 MB of pictures at most, then it starts over.
-    let bytes: u64 = cache
-        .iter()
-        .map(|((_, w, h, _), _)| u64::from(*w) * u64::from(*h) * 4)
-        .sum();
-    if bytes > 24 * 1024 * 1024 {
-        cache.clear();
-    }
-    cache.insert(key, made.clone());
+    ROUNDED.lock().ok()?.put(key, made.clone());
     made
 }
 
@@ -290,7 +373,7 @@ pub fn rounded_file(
 /// screenshot in the clipboard).
 pub(super) type FittedKey = (std::path::PathBuf, u32, u32);
 
-pub(super) type FittedHit = Option<(iced::widget::image::Handle, f32, f32)>;
+pub(super) type FittedHit = Option<(Picture, f32, f32)>;
 
 pub(super) static FITTED: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<FittedKey, FittedHit>>,
@@ -311,7 +394,7 @@ pub fn fitted_file(
     max_w: f32,
     max_h: f32,
     radius: f32,
-) -> Option<(iced::widget::image::Handle, f32, f32)> {
+) -> Option<(Picture, f32, f32)> {
     static CACHE: &std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<FittedKey, FittedHit>>,
     > = &FITTED;
@@ -326,17 +409,13 @@ pub fn fitted_file(
     // One background decode at a time, whole shell: a picture's full size is in memory only
     // while it is shrunk, and only one is.
     let _turn = DECODE_TURN.lock();
-    let made = decode_shrunk(path, max_w, max_h, Fit::Inside).map(|img| {
+    let made = decode_shrunk(path, max_w, max_h, Fit::Inside).and_then(|img| {
         let (iw, ih) = (img.width() as f32, img.height() as f32);
         let k = (max_w / iw).min(max_h / ih);
         // At least a few pixels each way, so a thin strip stays visible.
         let (w, h) = ((iw * k).round().max(4.0), (ih * k).round().max(4.0));
         let r = rounded_cover(&img, w, h, radius.min(w / 2.0).min(h / 2.0));
-        (
-            iced::widget::image::Handle::from_rgba(r.width(), r.height(), r.into_raw()),
-            w,
-            h,
-        )
+        Some((picture_rgba(r.width(), r.height(), r.into_raw())?, w, h))
     });
     let mut cache = CACHE.lock().ok()?;
     // Capped by size, not count: a clipboard preview is up to ~1 MB, a row thumbnail ~10 KB.
@@ -391,22 +470,39 @@ impl Drop for Making {
 /// `path` decoded and, before anything else is done with it, shrunk to twice what a `w` × `h`
 /// (logical px) box needs, so the full-size picture is never copied: an 8K wallpaper is
 /// ~200 MB decoded, and converting it to RGBA or resizing it whole doubled that per picture.
-/// The final, smooth resize (and the rounding) is done on the small copy.
+/// The final, smooth resize (and the rounding) is done on the small copy. A photo is turned
+/// the way its camera says it was held (its EXIF orientation), as every viewer shows it: a
+/// phone's portrait shot lay on its side.
 fn decode_shrunk(path: &std::path::Path, w: f32, h: f32, fit: Fit) -> Option<::image::RgbaImage> {
-    let img = ::image::ImageReader::open(path)
+    use ::image::ImageDecoder;
+    use ::image::metadata::Orientation;
+    read_on_ui_thread(&path.to_string_lossy());
+    let mut decoder = ::image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?
-        .decode()
+        .into_decoder()
+        .ok()?;
+    let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let img = ::image::DynamicImage::from_decoder(decoder)
         .ok()
         .filter(|i| i.width() > 0 && i.height() > 0)?;
     let (iw, ih) = (img.width() as f32, img.height() as f32);
+    // Its size as shown: a quarter turn swaps its sides.
+    let sideways = matches!(
+        turn,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    let (sw, sh) = if sideways { (ih, iw) } else { (iw, ih) };
     let (bw, bh) = (2.0 * w * PICTURE_SCALE, 2.0 * h * PICTURE_SCALE);
     let k = match fit {
-        Fit::Inside => (bw / iw).min(bh / ih),
-        Fit::Cover => (bw / iw).max(bh / ih),
+        Fit::Inside => (bw / sw).min(bh / sh),
+        Fit::Cover => (bw / sw).max(bh / sh),
     };
-    let img = if k < 1.0 {
+    let mut img = if k < 1.0 {
         let (nw, nh) = (
             (iw * k).ceil().max(1.0) as u32,
             (ih * k).ceil().max(1.0) as u32,
@@ -415,5 +511,7 @@ fn decode_shrunk(path: &std::path::Path, w: f32, h: f32, fit: Fit) -> Option<::i
     } else {
         img
     };
+    // Turned once small: the same result, a fraction of the pixels moved.
+    img.apply_orientation(turn);
     Some(img.into_rgba8())
 }

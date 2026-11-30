@@ -3,93 +3,129 @@
 use super::*;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
-/// A section title inside a page.
-pub(super) fn heading<'a>(s: Scheme, title: &'a str) -> Element<'a, Message> {
-    container(ui::section(s, title, tok::S))
-        .padding([tok::S, tok::NONE])
-        .into()
+// --- On kestrel's own core ---------------------------------------------------------------------
+
+fn to_app(m: Message) -> crate::app::Message {
+    crate::app::Message::Panel(crate::panels::Message::Control(m))
 }
 
-/// A plain "name — value" line.
-pub(super) fn fact<'a>(
+fn heading_core(s: Scheme, title: &str) -> crate::ui::core::View {
+    kestrel_ui::el()
+        .w_full()
+        .padding(tok::S, tok::S)
+        .child(crate::ui::core::label_w(
+            title.to_string(),
+            text::SMALL,
+            s.ink_dim,
+            theme::SEMIBOLD,
+        ))
+}
+
+fn fact_core(
     s: Scheme,
     name: impl Into<String>,
     value: impl Into<String>,
-) -> Element<'a, Message> {
-    row![
-        label(name.into(), text::SMALL, s.ink_dim).width(Length::Fill),
-        label(value.into(), text::SMALL, s.ink),
-    ]
-    .padding([tok::XS, tok::S])
-    .into()
+) -> crate::ui::core::View {
+    use crate::ui::core as k;
+    kestrel_ui::row()
+        .w_full()
+        .padding(tok::S, tok::XS)
+        .child(
+            kestrel_ui::el()
+                .grow()
+                .child(k::label(name, text::SMALL, s.ink_dim)),
+        )
+        .child(k::label(value, text::SMALL, s.ink))
 }
 
-/// A setting with a switch.
-pub(super) fn setting<'a>(s: Scheme, name: &'a str, on: bool, m: Message) -> Element<'a, Message> {
-    row![
-        label(name, text::BODY, s.ink).width(Length::Fill),
-        switch(s, on, m)
-    ]
-    .padding([tok::S, tok::S])
-    .align_y(Alignment::Center)
-    .into()
+fn setting_core(s: Scheme, name: &str, on: bool, m: Message) -> crate::ui::core::View {
+    use crate::ui::core::{self as k, send};
+    kestrel_ui::row()
+        .w_full()
+        .padding(tok::S, tok::S)
+        .center_cross()
+        .child(
+            kestrel_ui::el()
+                .grow()
+                .child(k::label(name.to_string(), text::BODY, s.ink)),
+        )
+        .child(k::switch(s, on, name, send(to_app(m))))
 }
 
-/// A big status line: icon, state, and what it means.
-pub(super) fn summary<'a>(
-    s: Scheme,
-    i: Icon,
-    on: bool,
-    title: String,
-    sub: String,
-) -> Element<'a, Message> {
-    row![
-        container(icon(
-            i,
-            tok::ICON_XL,
-            if on { s.on_accent } else { s.ink_dim }
-        ))
-        .center(44)
-        .style(move |_| container::Style {
-            background: Some(
-                if on {
+fn summary_core(s: Scheme, i: Icon, on: bool, title: String, sub: String) -> crate::ui::core::View {
+    use crate::ui::core::{self as k, rgba};
+    use kestrel_ui::{col, el, row};
+    row()
+        .w_full()
+        .padding(tok::XS, tok::XS)
+        .gap(tok::L)
+        .center_cross()
+        .child(
+            el().size(44.0, 44.0)
+                .center()
+                .radius(tok::FULL)
+                .fill(rgba(if on {
                     s.accent
                 } else {
                     s.ink.scale_alpha(tok::FILL * s.opacity)
-                }
-                .into()
-            ),
-            border: iced::Border::default().rounded(tok::FULL),
-            ..container::Style::default()
-        }),
-        column![
-            label_w(title, text::BODY, s.ink, theme::SEMIBOLD),
-            label(sub, text::CAPTION, s.ink_dim),
-        ]
-        .spacing(tok::XXS),
-    ]
-    .spacing(tok::L)
-    .padding([tok::XS, tok::XS])
-    .align_y(Alignment::Center)
-    .into()
+                }))
+                .child(k::icon(
+                    i,
+                    tok::ICON_XL,
+                    if on { s.on_accent } else { s.ink_dim },
+                )),
+        )
+        .child(
+            col()
+                .gap(tok::XXS)
+                .child(k::label_w(title, text::BODY, s.ink, theme::SEMIBOLD))
+                .child(k::label(sub, text::CAPTION, s.ink_dim)),
+        )
 }
 
-pub(super) fn warp_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
+/// A checked row of a choice list.
+fn choice_core(
+    s: Scheme,
+    i: Icon,
+    name: String,
+    note: Option<String>,
+    on: bool,
+    m: Option<Message>,
+) -> crate::ui::core::View {
+    use crate::ui::core as k;
+    k::list_row(
+        s,
+        k::icon(i, tok::ICON, if on { s.accent } else { s.ink_dim }),
+        name,
+        note,
+        if on {
+            k::icon(Icon::Check, tok::ICON, s.accent)
+        } else {
+            kestrel_ui::el()
+        },
+        on,
+        m.map(to_app),
+    )
+}
+
+/// `warp_page` on the core.
+pub(super) fn warp_core(st: &State, cx: &Cx<'_>) -> Vec<(String, crate::ui::core::View)> {
+    use crate::ui::core::{self as k, send};
+    use kestrel_ui::col;
     let s = cx.scheme;
     let on = cx.vpn.warp.unwrap_or(false);
-    let header = subpage_header(
+    let header = k::subpage_header(
         s,
         "Cloudflare WARP",
-        Message::Page(Page::Main),
-        switch(s, on, Message::Warp(!on)),
+        to_app(Message::Page(Page::Main)),
+        k::switch(s, on, "warp", send(to_app(Message::Warp(!on)))),
     );
-    let w = st.warp.clone().filter(|_| on);
-    let Some(w) = w else {
-        return column![
-            header,
-            summary(
+    let mut parts = vec![("header".to_string(), header)];
+    let Some(w) = st.warp.clone().filter(|_| on) else {
+        parts.push((
+            "summary".into(),
+            summary_core(
                 s,
                 Icon::Cloud,
                 false,
@@ -98,11 +134,10 @@ pub(super) fn warp_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> 
                 } else {
                     "Off".into()
                 },
-                "Your connection is direct".into()
-            )
-        ]
-        .spacing(tok::L)
-        .into();
+                "Your connection is direct".into(),
+            ),
+        ));
+        return parts;
     };
     let connected = w.status.starts_with("Connected");
     let mut sub = if connected {
@@ -113,75 +148,72 @@ pub(super) fn warp_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> 
     if !w.reason.is_empty() && !connected {
         sub = w.reason.clone();
     }
-    let mut col = column![
-        header,
-        summary(s, Icon::Cloud, connected, w.status.clone(), sub)
-    ]
-    .spacing(tok::S);
-    // Modes: what WARP carries.
-    col = col.push(heading(s, "Mode"));
-    let mut modes = column![].spacing(tok::XXS);
-    for (m, name, note) in [
-        (
-            "warp+doh",
-            "WARP and DNS",
-            "Everything through Cloudflare, DNS encrypted",
-        ),
-        ("warp", "WARP", "Everything through Cloudflare"),
-        (
-            "tunnel_only",
-            "Tunnel only",
-            "Through Cloudflare, your own DNS",
-        ),
-        ("doh", "DNS only", "Only DNS, encrypted (1.1.1.1)"),
-    ] {
-        let active = w.mode == m;
-        modes = modes.push(list_row(
-            s,
-            icon(
+    parts.push((
+        "summary".into(),
+        summary_core(s, Icon::Cloud, connected, w.status.clone(), sub),
+    ));
+    let modes = col().w_full().gap(tok::XXS).children(
+        [
+            (
+                "warp+doh",
+                "WARP and DNS",
+                "Everything through Cloudflare, DNS encrypted",
+            ),
+            ("warp", "WARP", "Everything through Cloudflare"),
+            (
+                "tunnel_only",
+                "Tunnel only",
+                "Through Cloudflare, your own DNS",
+            ),
+            ("doh", "DNS only", "Only DNS, encrypted (1.1.1.1)"),
+        ]
+        .map(|(m, name, note)| {
+            let active = w.mode == m;
+            choice_core(
+                s,
                 if active { Icon::CircleDot } else { Icon::Globe },
-                tok::ICON,
-                if active { s.accent } else { s.ink_dim },
+                name.to_string(),
+                Some(note.to_string()),
+                active,
+                Some(Message::WarpMode(m.to_string())),
             )
-            .into(),
-            name.to_string(),
-            Some(note.to_string()),
-            if active {
-                icon(Icon::Check, tok::ICON, s.accent).into()
-            } else {
-                Space::new().into()
-            },
-            active,
-            Some(Message::WarpMode(m.to_string())),
-        ));
-    }
-    col = col.push(modes);
-    let mut facts = column![].spacing(tok::NONE);
-    if !w.account.is_empty() {
-        facts = facts.push(fact(s, "Account", w.account.clone()));
-    }
-    for (k, v) in w.stats.iter().take(5) {
-        facts = facts.push(fact(s, k.clone(), ui::fit(v, text::SMALL, 200.0)));
-    }
+        }),
+    );
+    parts.push((
+        "modes".into(),
+        col().w_full().child(heading_core(s, "Mode")).child(modes),
+    ));
     if !w.account.is_empty() || !w.stats.is_empty() {
-        col = col.push(heading(s, "Details")).push(facts);
+        let mut facts = col().w_full().child(heading_core(s, "Details"));
+        if !w.account.is_empty() {
+            facts = facts.child(fact_core(s, "Account", w.account.clone()));
+        }
+        for (key, v) in w.stats.iter().take(5) {
+            facts = facts.child(fact_core(s, key.clone(), ui::fit(v, text::SMALL, 200.0)));
+        }
+        parts.push(("details".into(), facts));
     }
-    col.into()
+    parts
 }
 
-pub(super) fn tailscale_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
+/// `tailscale_page` on the core.
+pub(super) fn tailscale_core(st: &State, cx: &Cx<'_>) -> Vec<(String, crate::ui::core::View)> {
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, send};
+    use kestrel_ui::{col, el, row};
     let s = cx.scheme;
     let on = cx.vpn.tailscale.unwrap_or(false);
-    let header = subpage_header(
+    let header = k::subpage_header(
         s,
         "Tailscale",
-        Message::Page(Page::Main),
-        switch(s, on, Message::Tailscale(!on)),
+        to_app(Message::Page(Page::Main)),
+        k::switch(s, on, "tailscale", send(to_app(Message::Tailscale(!on)))),
     );
+    let mut parts = vec![("header".to_string(), header)];
     let Some(net) = st.tailnet.as_ref().filter(|_| on) else {
-        return column![
-            header,
-            summary(
+        parts.push((
+            "summary".into(),
+            summary_core(
                 s,
                 Icon::Network,
                 false,
@@ -190,34 +222,36 @@ pub(super) fn tailscale_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Mess
                 } else {
                     "Off".into()
                 },
-                "Not on your tailnet".into()
-            )
-        ]
-        .spacing(tok::L)
-        .into();
+                "Not on your tailnet".into(),
+            ),
+        ));
+        return parts;
     };
     let ts = |args: &[&str]| Message::Tailscale2(args.iter().map(|a| a.to_string()).collect());
     let running = net.state == "Running";
-    let mut col = column![header].spacing(tok::S);
     if net.state == "NeedsLogin" {
-        col = col.push(summary(
-            s,
-            Icon::Lock,
-            false,
-            "Sign in needed".into(),
-            "Opens the Tailscale sign-in page".into(),
+        parts.push((
+            "summary".into(),
+            summary_core(
+                s,
+                Icon::Lock,
+                false,
+                "Sign in needed".into(),
+                "Opens the Tailscale sign-in page".into(),
+            ),
         ));
-        col = col.push(
-            ui::control(label_w(
-                "Sign in",
-                text::SMALL,
-                s.on_accent,
-                theme::SEMIBOLD,
-            ))
-            .pill(s, crate::ui::control::Pill::Primary)
-            .on_press(Message::Login),
-        );
-        return col.into();
+        parts.push((
+            "login".into(),
+            row().child(
+                k::pill(
+                    s,
+                    k::label_w("Sign in", text::SMALL, s.on_accent, theme::SEMIBOLD),
+                    Kind::Primary,
+                )
+                .on_press(send(to_app(Message::Login))),
+            ),
+        ));
+        return parts;
     }
     let sub = if net.tailnet.is_empty() {
         net.state.clone()
@@ -232,95 +266,99 @@ pub(super) fn tailscale_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Mess
             net.tailnet
         )
     };
-    col = col.push(summary(s, Icon::Network, running, net.name.clone(), sub));
+    let mut me = col().w_full().child(summary_core(
+        s,
+        Icon::Network,
+        running,
+        net.name.clone(),
+        sub,
+    ));
     if let Some(e) = &st.ts_error {
-        col = col
-            .push(container(label(e.clone(), text::CAPTION, s.warn)).padding([tok::XXS, tok::S]));
+        me = me.child(el().padding(tok::S, tok::XXS).child(k::label(
+            e.clone(),
+            text::CAPTION,
+            s.warn,
+        )));
     }
-    // This device.
-    let mut me = column![].spacing(tok::NONE);
     if !net.ip.is_empty() {
-        me = me.push(
-            ui::control(row![
-                label("IPv4", text::SMALL, s.ink_dim).width(Length::Fill),
-                label(net.ip.clone(), text::SMALL, s.ink),
-            ])
-            .padding([tok::XS, tok::S])
-            .radius(tok::R_CONTROL())
-            .kind(s, crate::ui::control::Kind::Ghost)
-            .on_press(Message::CopyIp(net.ip.clone())),
+        me = me.child(
+            k::kind(
+                row()
+                    .w_full()
+                    .padding(tok::S, tok::XS)
+                    .radius(tok::R_CONTROL())
+                    .child(el().grow().child(k::label("IPv4", text::SMALL, s.ink_dim)))
+                    .child(k::label(net.ip.clone(), text::SMALL, s.ink)),
+                s,
+                Kind::Ghost,
+            )
+            .on_press(send(to_app(Message::CopyIp(net.ip.clone())))),
         );
     }
     if !net.ip6.is_empty() {
-        me = me.push(fact(s, "IPv6", ui::fit(&net.ip6, text::SMALL, 220.0)));
+        me = me.child(fact_core(s, "IPv6", ui::fit(&net.ip6, text::SMALL, 220.0)));
     }
-    col = col.push(me);
-    col = col
-        .push(heading(s, "Settings"))
-        .push(setting(
-            s,
-            "MagicDNS",
-            net.magic_dns,
-            ts(&["set", &format!("--accept-dns={}", !net.magic_dns)]),
-        ))
-        .push(setting(
-            s,
-            "Tailscale SSH",
-            net.ssh,
-            ts(&["set", &format!("--ssh={}", !net.ssh)]),
-        ))
-        .push(setting(
-            s,
-            "Shields up",
-            net.shields_up,
-            ts(&["set", &format!("--shields-up={}", !net.shields_up)]),
-        ));
-    // Exit node: where internet traffic leaves from.
+    parts.push(("me".into(), me));
+    parts.push((
+        "settings".into(),
+        col()
+            .w_full()
+            .child(heading_core(s, "Settings"))
+            .child(setting_core(
+                s,
+                "MagicDNS",
+                net.magic_dns,
+                ts(&["set", &format!("--accept-dns={}", !net.magic_dns)]),
+            ))
+            .child(setting_core(
+                s,
+                "Tailscale SSH",
+                net.ssh,
+                ts(&["set", &format!("--ssh={}", !net.ssh)]),
+            ))
+            .child(setting_core(
+                s,
+                "Shields up",
+                net.shields_up,
+                ts(&["set", &format!("--shields-up={}", !net.shields_up)]),
+            )),
+    ));
     let exits: Vec<&crate::services::vpn::Peer> =
         net.peers.iter().filter(|p| p.exit_option).collect();
     if !exits.is_empty() {
-        col = col.push(heading(s, "Exit node"));
         let none = !exits.iter().any(|p| p.exit_node);
-        let mut list = column![list_row(
-            s,
-            icon(Icon::Laptop, tok::ICON, if none { s.accent } else { s.ink }).into(),
-            "None".to_string(),
-            Some("Internet goes out from here".into()),
-            if none {
-                icon(Icon::Check, tok::ICON, s.accent).into()
-            } else {
-                Space::new().into()
-            },
-            none,
-            Some(ts(&["set", "--exit-node="])),
-        )]
-        .spacing(tok::XXS);
-        for p in exits {
-            list = list.push(list_row(
+        let mut list = col()
+            .w_full()
+            .gap(tok::XXS)
+            .child(heading_core(s, "Exit node"))
+            .child(choice_core(
                 s,
-                icon(
-                    Icon::Server,
-                    tok::ICON,
-                    if p.exit_node { s.accent } else { s.ink },
-                )
-                .into(),
-                p.name.clone(),
-                Some(if p.online { "Online" } else { "Offline" }.to_string()),
-                if p.exit_node {
-                    icon(Icon::Check, tok::ICON, s.accent).into()
-                } else {
-                    Space::new().into()
-                },
-                p.exit_node,
-                p.online
-                    .then(|| ts(&["set", &format!("--exit-node={}", p.ip)])),
+                Icon::Laptop,
+                "None".into(),
+                Some("Internet goes out from here".into()),
+                none,
+                Some(ts(&["set", "--exit-node="])),
             ));
+        for p in exits {
+            list = list.child(
+                choice_core(
+                    s,
+                    Icon::Server,
+                    p.name.clone(),
+                    Some(if p.online { "Online" } else { "Offline" }.to_string()),
+                    p.exit_node,
+                    p.online
+                        .then(|| ts(&["set", &format!("--exit-node={}", p.ip)])),
+                )
+                .key(format!("exit-{}", p.ip)),
+            );
         }
-        col = col.push(list);
+        parts.push(("exits".into(), list));
     }
-    // Devices.
-    col = col.push(heading(s, "Devices"));
-    let mut list = column![].spacing(tok::XXS);
+    let mut devices = col()
+        .w_full()
+        .gap(tok::XXS)
+        .child(heading_core(s, "Devices"));
     for p in net.peers.iter().take(8) {
         let i = match p.os.as_str() {
             "iOS" | "android" => Icon::Smartphone,
@@ -335,42 +373,36 @@ pub(super) fn tailscale_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Mess
             format!("Last seen {}", p.last_seen)
         };
         sub.push_str(&format!(" · {}", p.ip));
-        let trailing: Element<'_, Message> = match st.pings.get(&p.ip) {
-            Some(r) => label(r.clone(), text::CAPTION, s.ink_dim).into(),
-            None if p.online => ui::control(label("Ping", text::CAPTION, s.ink_dim))
-                .pill(s, crate::ui::control::Pill::Plain)
-                .on_press(Message::Ping(p.ip.clone()))
-                .into(),
-            None => Space::new().into(),
+        let trailing = match st.pings.get(&p.ip) {
+            Some(r) => k::label(r.clone(), text::CAPTION, s.ink_dim),
+            None if p.online => k::pill(s, k::label("Ping", text::CAPTION, s.ink_dim), Kind::Tonal)
+                .on_press(send(to_app(Message::Ping(p.ip.clone())))),
+            None => el(),
         };
-        list = list.push(list_row(
-            s,
-            icon(i, tok::ICON, if p.online { s.ink } else { s.ink_faint }).into(),
-            p.name.clone(),
-            Some(sub),
-            trailing,
-            false,
-            Some(Message::CopyIp(p.ip.clone())),
-        ));
+        devices = devices.child(
+            k::list_row(
+                s,
+                k::icon(i, tok::ICON, if p.online { s.ink } else { s.ink_faint }),
+                p.name.clone(),
+                Some(sub),
+                trailing,
+                false,
+                Some(to_app(Message::CopyIp(p.ip.clone()))),
+            )
+            .key(format!("dev-{}", p.ip)),
+        );
     }
-    col = col.push(list);
-    col = col.push(
-        row![
-            Space::new().width(Length::Fill),
-            ui::control(label("Log out", text::SMALL, s.ink_dim))
-                .pill(s, crate::ui::control::Pill::Quiet)
-                .on_press(ts(&["logout"])),
-        ]
-        .padding([tok::XS, tok::NONE]),
-    );
-    ui::smooth(
-        iced::widget::scrollable(col)
-            .height(Length::Shrink)
-            .direction(iced::widget::scrollable::Direction::Vertical(
-                iced::widget::scrollable::Scrollbar::new()
-                    .width(0)
-                    .scroller_width(0),
-            )),
-    )
-    .into()
+    parts.push(("devices".into(), devices));
+    parts.push((
+        "logout".into(),
+        row()
+            .w_full()
+            .padding(tok::NONE, tok::XS)
+            .child(el().grow())
+            .child(
+                k::pill(s, k::label("Log out", text::SMALL, s.ink_dim), Kind::Ghost)
+                    .on_press(send(to_app(ts(&["logout"])))),
+            ),
+    ));
+    parts
 }

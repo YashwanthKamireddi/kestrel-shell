@@ -26,6 +26,8 @@ pub enum Change {
     /// Night light's warmth (kelvin), kept in config.toml.
     NightTemperature(u32),
     Caffeine,
+    /// Caffeine for this many minutes (0: until turned off).
+    CaffeineFor(u64),
     /// The next power mode (the tile), or this one (its page).
     NextProfile,
     Profile(power::Profile),
@@ -150,8 +152,25 @@ impl App {
             Change::Caffeine => {
                 let on = !self.caffeine;
                 self.caffeine = on;
-                crate::state::update(|s| s.toggles.caffeine = on);
+                crate::state::update(|s| {
+                    s.toggles.caffeine = on;
+                    s.toggles.caffeine_until = None;
+                });
                 Task::future(toggles::set_caffeine(on)).discard()
+            }
+            Change::CaffeineFor(minutes) => {
+                let until = (minutes > 0).then(|| dnd_until(minutes)).flatten();
+                let was = self.caffeine;
+                self.caffeine = true;
+                crate::state::update(|s| {
+                    s.toggles.caffeine = true;
+                    s.toggles.caffeine_until = until;
+                });
+                if was {
+                    Task::none()
+                } else {
+                    Task::future(toggles::set_caffeine(true)).discard()
+                }
             }
             Change::NextProfile => match self.power.profile {
                 Some(p) => self.change(Change::Profile(p.next())),
@@ -159,16 +178,40 @@ impl App {
             },
             Change::Profile(p) => {
                 self.power.profile = Some(p);
+                // Chosen by hand: the choice from now on, kept for this source when it is left
+                // (`app::power_source`), even if it is power saver.
+                if crate::state::get(|s| s.power.saver_by_itself) {
+                    crate::state::update(|s| s.power.saver_by_itself = false);
+                }
                 Task::future(power::set_profile(p)).discard()
             }
             Change::GameMode => {
                 self.game_mode = !self.game_mode;
                 remember_game_mode(self.game_mode);
-                // No shell motion at all while a game runs.
+                // No shell motion at all while a game runs, and every corner square.
                 crate::motion::set_still(self.game_mode);
-                // Game mode drops the screen frame too, so the game gets every pixel.
+                kestrel_scene::compositor::set_square(self.game_mode);
+                // The plain look in effect (`game_look`) or the file's again: the whole black
+                // bar, square, no visualiser. Game mode drops the screen frame too, so the game
+                // gets every pixel.
+                let look = super::reload::apply_config(self, self.config_file.clone());
+                self.bar_host.redraw_all();
+                self.panel_host.redraw_all();
                 let hypr = Task::future(hyprland::game_mode(self.game_mode)).discard();
-                Task::batch([hypr, self.apply_frame()])
+                // The apps' look follows (`apptheme::frosted`): solid while a game runs (the
+                // compositor's blur is off, so a see-through window showed other windows'
+                // text), their glass back after.
+                crate::apptheme::request(crate::apptheme::Request {
+                    scheme: self.scheme,
+                    wallpaper: self
+                        .config
+                        .wallpaper
+                        .as_deref()
+                        .map(|p| crate::config::expand(p).to_string_lossy().into_owned()),
+                    icons: self.config.look.icons.clone(),
+                    themed: self.config.theme_apps,
+                });
+                Task::batch([hypr, look, self.apply_frame()])
             }
             Change::Warp(on) => {
                 self.vpn.warp = Some(on);
@@ -189,6 +232,7 @@ impl App {
                 if let Some(d) = self.audio.sinks.iter_mut().find(|d| d.name == default) {
                     d.volume = v;
                     d.muted = false;
+                    self.level_set = Some((d.name.clone(), v, Instant::now()));
                     audio::command(audio::Command::SinkVolume(d.name.clone(), d.channels, v));
                     if v > 0.0 {
                         audio::command(audio::Command::SinkMute(d.name.clone(), false));
@@ -208,6 +252,7 @@ impl App {
                 let default = self.audio.default_source.clone();
                 if let Some(d) = self.audio.sources.iter_mut().find(|d| d.name == default) {
                     d.volume = v;
+                    self.level_set = Some((d.name.clone(), v, Instant::now()));
                     audio::command(audio::Command::SourceVolume(d.name.clone(), d.channels, v));
                 }
                 Task::none()

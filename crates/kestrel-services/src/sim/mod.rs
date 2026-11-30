@@ -6,6 +6,7 @@
 //! `KESTREL_SIM_SEED=<seed> cargo test --release -p kestrel-services sim::<service>`.
 //! `KESTREL_SIM_SEEDS=<count>` runs a longer hunt (`make check` runs the default count).
 
+pub(crate) mod hyprland;
 pub(crate) mod mpris;
 pub(crate) mod tray;
 

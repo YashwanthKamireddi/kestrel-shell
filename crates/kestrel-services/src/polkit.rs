@@ -176,10 +176,11 @@ pub fn stream() -> impl Stream<Item = Event> {
     crate::stream::channel(4, async |mut out| {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let conn = async {
-            let c = zbus::connection::Builder::system()?
+            let c = crate::dbus::builder(crate::dbus::Bus::System, crate::dbus::CALL_TIMEOUT)?
                 .serve_at(AGENT_PATH, Agent { tx })?
                 .build()
                 .await?;
+            let restarted = crate::dbus::restarted(&c, "org.freedesktop.PolicyKit1").await;
             let session = std::env::var("XDG_SESSION_ID").unwrap_or_default();
             let mut details: HashMap<&str, Value> = HashMap::new();
             details.insert("session-id", Value::from(session.as_str()));
@@ -193,10 +194,10 @@ pub fn stream() -> impl Stream<Item = Event> {
                 &(subject, locale.as_str(), AGENT_PATH),
             )
             .await?;
-            Ok::<_, zbus::Error>(c)
+            Ok::<_, zbus::Error>((c, restarted))
         }
         .await;
-        let _conn = match conn {
+        let (_conn, restarted) = match conn {
             Ok(c) => {
                 log::info!("polkit: kestrel is the authentication agent");
                 c
@@ -206,9 +207,28 @@ pub fn stream() -> impl Stream<Item = Event> {
                 return;
             }
         };
-        while let Some(e) = rx.recv().await {
-            if out.send(e).await.is_err() {
-                return;
+        // Until the bus or polkitd restarts: polkitd forgets its agents, and before, every
+        // password prompt went unanswered until the shell restarted.
+        let forward = async {
+            while let Some(e) = rx.recv().await {
+                if out.send(e).await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = forward => {}
+            () = restarted => {
+                // The questions the old polkitd asked died with it (it will never cancel them):
+                // each is closed, so no prompt is left open answering nobody.
+                let cookies: Vec<String> = WAITING
+                    .lock()
+                    .map(|w| w.keys().cloned().collect())
+                    .unwrap_or_default();
+                for cookie in cookies {
+                    cancel(&cookie);
+                    let _ = out.send(Event::Done(cookie)).await;
+                }
             }
         }
     })
