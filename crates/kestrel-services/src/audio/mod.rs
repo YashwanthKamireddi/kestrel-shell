@@ -134,8 +134,9 @@ pub enum Command {
     Refresh,
     /// A sound's upload into the server's sample cache ended (its name; whether it is there).
     Uploaded(String, bool),
-    /// The server no longer has this sample.
-    Forget(String),
+    /// A cached sound the server did not play (no longer in its cache): uploaded again and
+    /// played, once.
+    Again(Arc<crate::sounds::Pcm>, f32),
     /// The connection's state changed: the loop looks at it, and ends when it is gone.
     Connection,
 }
@@ -240,8 +241,11 @@ fn run(out: tokio::sync::mpsc::UnboundedSender<State>) -> Option<()> {
             }
             Command::Play(pcm, volume) => samples.play(&mut ctx, &pcm, volume, &tx),
             Command::Uploaded(name, ok) => samples.uploaded(&mut ctx, name, ok, &tx),
-            Command::Forget(name) => {
+            Command::Again(pcm, volume) => {
+                let name = samples::sample_name(&pcm);
+                log::warn!("sound {name}: not played from the server's cache; uploaded again");
                 samples.cached.remove(&name);
+                samples.play(&mut ctx, &pcm, volume, &tx);
             }
             // The sound server went away (restarted, crashed): this connection is dead for
             // good, and nothing else would ever say so. The loop ends, the stream with it, and
@@ -403,7 +407,7 @@ fn apply(
         | Command::RecordEnd
         | Command::Play(..)
         | Command::Uploaded(..)
-        | Command::Forget(_)
+        | Command::Again(..)
         | Command::Connection
         | Command::Refresh => {}
     }

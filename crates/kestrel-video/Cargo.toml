@@ -1,0 +1,25 @@
+[package]
+name = "kestrel-video"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+# ChromeOS's pure-Rust stateless decoders (H.264, HEVC, VP8, VP9, AV1) on VA-API. Its
+# cros-libva is patched (vendor/README.md, patch 46).
+cros-codecs = { version = "0.0.6", features = ["vaapi"] }
+# The decode buffers: NV12 DMA-BUFs from Mesa's libgbm (the version cros-codecs links).
+gbm-sys = "0.3.1"
+# Containers, pure Rust: MP4/MOV (rerun's re_mp4, maintained) and Matroska/WebM.
+re_mp4 = "0.6"
+matroska-demuxer = "0.8"
+log = "0.4"
+# Animated GIF wallpapers (src/gif.rs): the shell's own image decoder (frames composed onto
+# the canvas, with their delays) and the gif crate under it for the loop count.
+image = { version = "0.25", default-features = false, features = ["gif"] }
+gif = "0.14"
+
+[dev-dependencies]
+# The bench raises its decode thread as the shell does (rtkit, a short slice), to measure it.
+kestrel-services = { path = "../kestrel-services" }
+tokio = { version = "1", features = ["rt", "macros"] }

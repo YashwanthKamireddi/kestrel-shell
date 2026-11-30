@@ -189,7 +189,8 @@ pub fn terminal() -> String {
         .map_or_else(|| "kitty.desktop".into(), str::to_string)
 }
 
-/// Makes `id` the first terminal in xdg-terminals.list, keeping the rest of the list.
+/// Makes `id` the first terminal in xdg-terminals.list, keeping the rest of the list. Blocking:
+/// the shell runs it on its disk writer.
 pub fn set_terminal(id: &str) -> Result<(), String> {
     let path = terminals_list();
     let old = std::fs::read_to_string(&path).unwrap_or_default();
@@ -204,7 +205,8 @@ pub fn set_terminal(id: &str) -> Result<(), String> {
         .take_while(|l| l.trim_start().starts_with('#'))
         .count();
     lines.insert(at, id.to_string());
-    std::fs::write(&path, lines.join("\n") + "\n").map_err(|e| e.to_string())
+    crate::files::write_atomic(&path, (lines.join("\n") + "\n").as_bytes())
+        .map_err(|e| e.to_string())
 }
 
 /// `cmd` run in the default terminal (with a window title where the terminal takes one).

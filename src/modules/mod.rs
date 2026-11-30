@@ -9,11 +9,16 @@ pub mod app_name;
 pub mod battery;
 pub mod bluetooth;
 pub mod clock;
+pub mod containers;
 pub mod island;
+pub(crate) mod kit;
 mod lua;
 pub mod media;
+pub mod netspeed;
 pub mod network;
 pub mod notifications;
+pub mod picker;
+pub mod ports;
 pub mod power;
 pub mod privacy;
 pub mod system;
@@ -23,20 +28,15 @@ pub mod volume;
 pub mod weather;
 pub mod workspaces;
 
-pub use tray::tray_icon_at;
-
-use crate::app::{App, Message, Output};
+use crate::app::{App, Output};
 use crate::config::BarConfig;
 use crate::panels::PanelKind;
 use crate::theme::Scheme;
-use crate::theme::tok;
-use crate::ui::{self, Icon, icon};
-use iced::Element;
-use iced::widget::container;
+use crate::ui::Icon;
 
-/// What a module draws: its bar items for output `o` (none when it has nothing to show now).
-pub type View =
-    for<'a> fn(&'a App, &'a Output, Scheme, Option<PanelKind>) -> Vec<Element<'a, Message>>;
+/// What a module draws: its bar items for output `o` on kestrel's own core (none when it has
+/// nothing to show now).
+pub type View = fn(&App, &Output, Scheme, Option<PanelKind>) -> Vec<crate::ui::core::View>;
 
 /// A module: its id (as in config.toml), its name and icon in Settings, its own options, and
 /// its view (which lane it sits in is chosen in Settings' bar editor). Settings and the bar are both built from this list.
@@ -135,7 +135,11 @@ pub const MODULES: &[Info] = &[
     Info { id: "tray", name: "Tray icons", icon: Icon::Package, options: &[], view: tray::view },
     Info { id: "system", name: "CPU and memory", icon: Icon::Cpu, options: &[], view: system::view },
     Info { id: "updates", name: "Updates", icon: Icon::Cube, options: &[], view: updates::view },
-    Info { id: "privacy", name: "Microphone, camera and screen in use", icon: Icon::Mic, options: &[], view: privacy::view },
+    Info { id: "picker", name: "Colour picker", icon: Icon::Pipette, options: &[], view: picker::view },
+    Info { id: "ports", name: "Ports in use", icon: Icon::Server, options: &[], view: ports::view },
+    Info { id: "containers", name: "Containers", icon: Icon::Container, options: &[], view: containers::view },
+    Info { id: "netspeed", name: "Network speed", icon: Icon::Download, options: &[], view: netspeed::view },
+    Info { id: "privacy", name: "Privacy indicator", icon: Icon::Shield, options: &[], view: privacy::view },
     Info { id: "network", name: "Network", icon: Icon::Wifi, options: &[], view: network::view },
     Info { id: "bluetooth", name: "Bluetooth", icon: Icon::Bluetooth, options: &[], view: bluetooth::view },
     Info { id: "volume", name: "Sound", icon: Icon::Volume2, options: &[], view: volume::view },
@@ -169,6 +173,9 @@ pub struct Needs {
     pub airpods: bool,
     /// Whether a camera is in use (the privacy indicator).
     pub camera: bool,
+    pub ports: bool,
+    pub containers: bool,
+    pub netspeed: bool,
 }
 
 pub fn needs(bar: &BarConfig) -> Needs {
@@ -188,59 +195,48 @@ pub fn needs(bar: &BarConfig) -> Needs {
         weather: on("weather") || island,
         airpods: on("airpods"),
         camera: on("privacy"),
+        ports: on("ports"),
+        containers: on("containers"),
+        netspeed: on("netspeed"),
     }
 }
 
-/// The bar items for module `id` (empty when it has nothing to show right now).
-pub fn items<'a>(
+/// The bar items for module `id` (empty when it has nothing to show right now), each keyed by
+/// the module so its layers stay across commits.
+pub fn items(
     id: &str,
-    app: &'a App,
-    o: &'a Output,
+    app: &App,
+    o: &Output,
     s: Scheme,
     open: Option<PanelKind>,
-) -> Vec<Element<'a, Message>> {
+) -> Vec<crate::ui::core::View> {
     // A module that panics is switched off; the rest of the bar keeps drawing.
     crate::guard::run(
         &format!("module {id}"),
-        || match info(id) {
-            Some(m) => (m.view)(app, o, s, open),
-            // Anything else is a Lua widget (shown once it has produced something).
-            None => app
-                .chips
-                .get_key_value(id)
-                .map(|(name, c)| vec![lua::chip(name, c, s)])
-                .unwrap_or_default(),
+        || {
+            let items = match info(id) {
+                Some(m) => (m.view)(app, o, s, open),
+                // Anything else is a Lua widget (shown once it has produced something).
+                None => app
+                    .chips
+                    .get_key_value(id)
+                    .map(|(name, c)| vec![lua::chip(name, c, s)])
+                    .unwrap_or_default(),
+            };
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    if e.key_name().is_some() {
+                        e
+                    } else {
+                        e.key(format!("{id}.{i}"))
+                    }
+                })
+                .collect()
         },
         Vec::new,
     )
-}
-
-// --- The bar's design language: every module is drawn from these. ---------------------------
-
-/// A bar button holding `content` (an icon and a label, a few icons): the bar's one height,
-/// padding, shape and hover / pressed / open states.
-pub fn chip<'a>(
-    s: Scheme,
-    content: impl Into<Element<'a, Message>>,
-    active: bool,
-) -> ui::control::Control<'a, Message> {
-    ui::control(content)
-        .padding([tok::NONE, tok::L])
-        .height(tok::BAR_ITEM)
-        .radius(tok::BAR_ITEM / 2.0)
-        .bar(s, active)
-}
-
-/// A round bar button holding one icon.
-pub fn icon_chip<'a>(
-    s: Scheme,
-    i: Icon,
-    color: iced::Color,
-    active: bool,
-) -> ui::control::Control<'a, Message> {
-    ui::control(container(icon(i, tok::ICON, color)).center(tok::BAR_ITEM))
-        .radius(tok::BAR_ITEM / 2.0)
-        .bar(s, active)
 }
 
 /// Whether the control centre is open on `page` (its button shows as open).

@@ -5,7 +5,7 @@
 
 use crate::app::Message as AppMessage;
 use crate::services::compositor;
-use iced::Task;
+use kestrel_runtime::Task;
 
 pub enum Action<M> {
     None,
@@ -15,6 +15,14 @@ pub enum Action<M> {
     Close,
     /// Ask the compositor (focus a window, start a program, open a file).
     Dispatch(compositor::Action),
+    /// Close the panel, then this once the compositor shows its surface is gone
+    /// (`App::after_close`). Sent earlier, a focus change was undone: Hyprland gives the
+    /// keyboard back to the window it had when the panel's layer goes, and the focus request
+    /// (IPC socket) and the layer's destruction (Wayland) have no order between them.
+    CloseThen(compositor::Action),
+    /// The same with one of the shell's own commands (`Command`): a screenshot, which must
+    /// not catch the panel that asked for it.
+    CloseThenCommand(String),
     /// Change the system (radios, sound, brightness, a network, a device…).
     Change(crate::app::Change),
     /// The same, and `M` back to the panel once it is done (to read the result again).
@@ -27,13 +35,11 @@ pub enum Action<M> {
     /// Show the file picker for a question whose answer comes back on its own channel
     /// (`filechooser::local`).
     Ask(crate::services::filechooser::Request),
-    /// Open a tray app's menu, from the open panel.
-    TrayMenu(crate::services::tray::Item),
     /// Show a panel on an output, hanging from `at` (a panel that waited for what it shows).
     Open {
         kind: super::PanelKind,
-        output: iced::OutputId,
-        at: iced::Rectangle,
+        output: kestrel_runtime::OutputId,
+        at: kestrel_runtime::Rectangle,
     },
     /// Open Settings on a page.
     Settings(super::settings::Page),
@@ -79,10 +85,16 @@ pub enum Note {
     ClearAll,
     /// Press one of its buttons (or the card itself: its default action).
     Invoke(u32, String),
+    /// The card pressed with no action of its own: its app's window brought forward, or the
+    /// app started, and the notification taken away (GNOME Shell's activation).
+    Activate(u32),
     /// Take its banner off the screen; it stays in the list.
     HideBanner(u32),
     /// The pointer is on its banner (true): its time stops until it leaves.
     HoldBanner(u32, bool),
+    /// An app's notifications from now on: 0 shown, 1 quiet (kept in the list, no banner),
+    /// 2 off (dropped); the same rule Settings › Notifications sets.
+    AppRule(String, u8),
 }
 
 impl<M> Action<M> {
@@ -98,6 +110,20 @@ impl<M> Action<M> {
     }
 }
 
+/// Closes the open panel, then sends `then` once the compositor shows its surface gone
+/// (`App::after_close`).
+pub(crate) fn close_then(app: &mut crate::app::App, then: AppMessage) -> Task<AppMessage> {
+    app.after_close = Some(then);
+    // Read again once closed: the layer list shows when the surface is gone (and the
+    // `closelayer` event reads it again if this read was too early).
+    Task::done(AppMessage::Close).chain(Task::perform(crate::services::hyprland::snapshot(), |s| {
+        match s {
+            Some(s) => AppMessage::HyprRead(s),
+            None => AppMessage::Batch(Vec::new()),
+        }
+    }))
+}
+
 /// Carries out a panel's action. `wrap` turns the panel's own messages into the shell's.
 pub fn perform<M: Send + 'static>(
     app: &mut crate::app::App,
@@ -109,6 +135,8 @@ pub fn perform<M: Send + 'static>(
         Action::Run(t) => t.map(wrap),
         Action::Close => Task::done(AppMessage::Close),
         Action::Dispatch(a) => Task::done(AppMessage::Dispatch(a)),
+        Action::CloseThen(a) => close_then(app, AppMessage::Dispatch(a)),
+        Action::CloseThenCommand(c) => close_then(app, AppMessage::Ipc(c)),
         Action::Change(c) => app.change(c),
         Action::ChangeThen(c, m) => app.change(c).chain(Task::done(wrap(m))),
         Action::Command(c) => app.ipc(&c),
@@ -117,15 +145,11 @@ pub fn perform<M: Send + 'static>(
             None => Task::none(),
         },
         Action::Ask(r) => Task::done(AppMessage::FileRequest(r)),
-        Action::TrayMenu(item) => match app.panel.as_ref().map(|p| p.output) {
-            Some(o) => Task::done(AppMessage::TrayMenu(Some(item), o, None)),
-            None => Task::none(),
-        },
         Action::Open { kind, output, at } => app.open_panel(kind, output, at),
         Action::Settings(page) => Task::done(AppMessage::SettingsAt(page)),
         Action::WindowRule(class) => Task::done(AppMessage::RuleFor(class)),
         Action::ReadHyprland => Task::perform(crate::services::hyprland::snapshot(), |s| match s {
-            Some(s) => AppMessage::Hypr(s),
+            Some(s) => AppMessage::HyprRead(s),
             None => AppMessage::Batch(Vec::new()),
         }),
         Action::Type(text) => {
@@ -174,7 +198,7 @@ pub fn perform<M: Send + 'static>(
             Task::done(AppMessage::Close).chain(Task::done(AppMessage::FileRequest(request)))
         }
         Action::Notice(icon, title) => {
-            app.show_event(icon, title, String::new());
+            app.show_event(crate::app::PopUp::Reply, icon, title, String::new());
             Task::none()
         }
         Action::HideNotice => {

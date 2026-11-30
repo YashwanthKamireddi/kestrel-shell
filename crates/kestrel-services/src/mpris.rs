@@ -25,6 +25,9 @@ pub struct Player {
     pub album: String,
     /// Local file path of the artwork.
     pub art: Option<String>,
+    /// The artwork's web address, when the player gives one (Spotify, most native players
+    /// streaming: `https://…`): fetched into the cache (`remote_art`), then `art` is that file.
+    pub art_url: Option<String>,
     pub playing: bool,
     /// Microseconds.
     pub length: i64,
@@ -90,8 +93,13 @@ pub(crate) struct Known {
     pub(crate) root: HashMap<String, OwnedValue>,
 }
 
+/// How long a player has to answer a read. Players are read one after another, so a hung one
+/// (a frozen browser tab) held every other player's change back for as long as it hung.
+const PLAYER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Reads a player that appeared: who owns the name, and every property, in one call each.
-/// Nothing when the name has no owner (it is gone).
+/// Nothing when the name has no owner (it is gone). A player that does not answer in
+/// `PLAYER_WAIT` is not shown, its owner kept, and read again at its next signal (`Known`).
 async fn learn(c: &Connection, bus: &str) -> Option<Known> {
     let name = zbus::names::BusName::try_from(bus.to_string()).ok()?;
     let owner = zbus::fdo::DBusProxy::new(c)
@@ -101,11 +109,73 @@ async fn learn(c: &Connection, bus: &str) -> Option<Known> {
         .await
         .ok()?
         .to_string();
+    let read = |iface| async move {
+        tokio::time::timeout(PLAYER_WAIT, dbus::get_all(c, bus, PATH, iface))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    };
     Some(Known {
         owner,
-        player: dbus::get_all(c, bus, PATH, PLAYER).await.ok(),
-        root: dbus::get_all(c, bus, PATH, ROOT).await.unwrap_or_default(),
+        player: read(PLAYER).await,
+        root: read(ROOT).await.unwrap_or_default(),
     })
+}
+
+/// Where a player's web artwork is kept once fetched: `$XDG_CACHE_HOME/kestrel/art/`, named
+/// by the address's hash (a track's cover is the same file every time it plays).
+pub fn art_cache(url: &str) -> std::path::PathBuf {
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(url.as_bytes());
+    let name: String = hash[..12].iter().map(|b| format!("{b:02x}")).collect();
+    crate::xdg::cache_home().join("kestrel/art").join(name)
+}
+
+/// Fetches a player's web artwork into the cache (`art_cache`), at most 8 MB; its path, or none
+/// when it could not be had. Off the UI thread: a network wait.
+pub async fn remote_art(url: String) -> Option<String> {
+    let path = art_cache(&url);
+    if path.is_file() {
+        return Some(path.to_string_lossy().into_owned());
+    }
+    let r = crate::web::client().get(&url).send().await.ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let bytes = r.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > 8 << 20 {
+        return None;
+    }
+    let p = path.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        crate::files::write_atomic(&p, &bytes).ok()
+    })
+    .await
+    .ok()??;
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// A `file://` path with its `%20`s and the like decoded (players escape spaces in paths).
+fn percent_decoded(p: &str) -> String {
+    let b = p.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&p[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| p.to_string())
 }
 
 fn flag(m: &HashMap<String, OwnedValue>, k: &str) -> bool {
@@ -135,7 +205,22 @@ fn player(bus: &str, k: &Known) -> Player {
                 .or_else(|| u64::try_from(v.clone()).ok().map(|u| u as i64))
         })
         .unwrap_or(0);
-    let art = s(&meta, "mpris:artUrl").and_then(|u| u.strip_prefix("file://").map(str::to_string));
+    let url = s(&meta, "mpris:artUrl");
+    let art_url = url
+        .clone()
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+    // A local picture, or a web one already fetched into the cache.
+    let art = url
+        .as_deref()
+        .and_then(|u| u.strip_prefix("file://"))
+        .map(percent_decoded)
+        .or_else(|| {
+            art_url
+                .as_deref()
+                .map(art_cache)
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().into_owned())
+        });
     // kestrel's own browser host says it (`kestrel:pid`), as KDE's integration does (`kde:pid`).
     let pid = meta
         .get("kestrel:pid")
@@ -155,6 +240,7 @@ fn player(bus: &str, k: &Known) -> Player {
         artist,
         album: s(&meta, "xesam:album").unwrap_or_default(),
         art,
+        art_url,
         playing: s(props, "PlaybackStatus").as_deref() == Some("Playing"),
         length,
         can_next: flag(props, "CanGoNext"),
@@ -505,7 +591,7 @@ async fn feed(c: &Connection, t: &mut Tracker, m: &zbus::Message) {
 /// The service's state stream: a snapshot on start and after every change.
 pub fn stream() -> impl Stream<Item = State> {
     crate::stream::channel(4, async |mut out| {
-        let Ok(c) = Connection::session().await else {
+        let Ok(c) = dbus::connect(dbus::Bus::Session).await else {
             return;
         };
         let props = MatchRule::builder()

@@ -13,12 +13,16 @@ pub(super) fn idle_time(secs: u64) -> String {
     }
 }
 
-pub(super) fn power_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
-    let s = cx.scheme;
+/// The page on kestrel's own core.
+pub(super) fn power_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{choice_text, dropdown_text, group, row_of, segments, value_row};
     use crate::services::idle::Step;
     use crate::services::power::Profile;
-    let mut out: Vec<Element<'_, Message>> = Vec::new();
-    if let Some(p) = cx.power.profile {
+    use crate::ui::core::label;
+    let s = cx.scheme;
+    let mut out = Vec::new();
+    // With a battery, the mode in use is the row of the source the laptop is on (`by_source`).
+    if let Some(p) = cx.power.profile.filter(|_| !cx.power.has_battery) {
         out.extend(group(
             s,
             None,
@@ -35,6 +39,7 @@ pub(super) fn power_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
         ));
     }
     if cx.power.has_battery {
+        out.extend(by_source(st, cx));
         let mut rows = vec![value_row(
             s,
             "Charge",
@@ -58,8 +63,6 @@ pub(super) fn power_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                 rows.push(value_row(s, "Charge cycles", c.to_string()));
             }
         }
-        // Charging: the firmware's modes (Stop at 80% keeps a battery that lives on the
-        // charger from wearing out).
         if let Some((offered, now)) = &st.charging {
             let opts: Vec<(&str, bool, Message)> = offered
                 .iter()
@@ -67,7 +70,6 @@ pub(super) fn power_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                 .collect();
             rows.push(row_of(s, "Charging", None, segments(s, &opts)));
         }
-        // Low battery (UPower's policy): when to warn, and what happens when nearly empty.
         if let Some(l) = &st.low {
             let action = l.action.clone();
             let warn: Vec<(&str, bool, Message)> = [10u32, 15, 20, 25, 30]
@@ -100,7 +102,6 @@ pub(super) fn power_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                     Message::LowSet(l.warn_at, "Suspend".into()),
                 ),
             ];
-            // An action set elsewhere (hibernate) stays shown as it is.
             if !suspend && !poweroff {
                 ends.push((kept(l.action.clone()), true, Message::DisplayTick));
             }
@@ -113,7 +114,6 @@ pub(super) fn power_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
         }
         out.extend(group(s, Some("Battery"), rows));
     }
-    // Idle steps: each a list of times to pick from (the one set now kept even if unusual).
     const TIMES: [u64; 9] = [60, 120, 300, 600, 900, 1800, 2700, 3600, 5400];
     let mut rows = Vec::new();
     for (step, secs) in &st.idle {
@@ -142,17 +142,14 @@ pub(super) fn power_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
                 times.sort_unstable();
             }
             for t in times {
-                rows.push(Some(choice_text(
-                    s,
-                    idle_time(t),
-                    t == *secs,
-                    Message::Idle(*step, t),
-                )));
+                rows.push(Some(
+                    choice_text(s, idle_time(t), t == *secs, Message::Idle(*step, t))
+                        .key(format!("{name}-{t}")),
+                ));
             }
         }
     }
     out.extend(group(s, Some("When idle"), rows));
-    // The lid and the power button (logind): each row's choices, a change asks once.
     if let Some(l) = st.lid {
         use crate::services::power::Action as A;
         let pick = |now: A,
@@ -210,7 +207,103 @@ pub(super) fn power_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mess
         ));
     }
     if let Some(e) = &st.error {
-        out.push(label(e.clone(), text::SMALL, s.bad).into());
+        out.push(label(e.clone(), text::SMALL, s.bad));
     }
     out
+}
+
+/// Power by source (`[power]`, `app::power_source`): what plugging in and unplugging set. The
+/// source the laptop is on shows what is in use now (a change there is kept for it when it is
+/// left); the other shows what it will get.
+fn by_source(st: &State, cx: &Cx<'_>) -> Option<crate::ui::core::View> {
+    use super::kit::{group, row_of, segments, slider_row, switch};
+    use crate::services::power::Profile;
+    let s = cx.scheme;
+    let cfg = &cx.config.power;
+    let on_battery = cx.power.on_battery;
+    let mut rows = Vec::new();
+    for (battery, mode_name) in [
+        (false, "Power mode while plugged in"),
+        (true, "Power mode on battery"),
+    ] {
+        let mode = if battery == on_battery {
+            cx.power.profile
+        } else {
+            Some(cfg.profile(battery))
+        };
+        if let Some(mode) = mode.filter(|_| cx.power.profile.is_some()) {
+            rows.push(row_of(
+                s,
+                mode_name,
+                None,
+                segments(
+                    s,
+                    &[Profile::PowerSaver, Profile::Balanced, Profile::Performance]
+                        .map(|q| (q.label(), q == mode, Message::SourceProfile(battery, q))),
+                ),
+            ));
+        }
+    }
+    let follows = cfg.plugged_in_brightness.is_some() || cfg.on_battery_brightness.is_some();
+    rows.push(row_of(
+        s,
+        "Brightness by power source",
+        Some("Each keeps the brightness last used on it"),
+        switch(s, follows, "source-lights", Message::SourceLights(!follows)),
+    ));
+    if follows {
+        for (battery, name) in [
+            (false, "Brightness while plugged in"),
+            (true, "Brightness on battery"),
+        ] {
+            let kept = cfg.brightness(battery).unwrap_or(100).clamp(1, 100) as f32 / 100.0;
+            let v = match (battery == on_battery, cx.light, st.source_light) {
+                (true, crate::panels::cx::Light::Backlight(v), _) => v,
+                (false, _, Some((b, v))) if b == battery => v,
+                _ => kept,
+            };
+            rows.push(row_of(
+                s,
+                name,
+                None,
+                slider_row(
+                    s,
+                    v,
+                    format!("{:.0}%", v * 100.0),
+                    move |t| Message::SourceLight(battery, t, false),
+                    Some(Message::SourceLight(battery, v, true)),
+                ),
+            ));
+        }
+    }
+    if cx.power.profile.is_some() {
+        let mut opts: Vec<(&str, bool, Message)> = [0u32, 10, 20, 30, 40]
+            .into_iter()
+            .map(|p| {
+                (
+                    if p == 0 {
+                        "Never"
+                    } else {
+                        kept(format!("{p}%"))
+                    },
+                    cfg.saver_at == p,
+                    Message::SaverAt(p),
+                )
+            })
+            .collect();
+        if ![0, 10, 20, 30, 40].contains(&cfg.saver_at) {
+            opts.push((
+                kept(format!("{}%", cfg.saver_at.min(100))),
+                true,
+                Message::SaverAt(cfg.saver_at),
+            ));
+        }
+        rows.push(row_of(
+            s,
+            "Power saver on battery at",
+            Some("Off again when plugged in"),
+            segments(s, &opts),
+        ));
+    }
+    group(s, Some("Plugged in and on battery"), rows)
 }

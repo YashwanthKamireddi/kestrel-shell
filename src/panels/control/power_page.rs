@@ -3,45 +3,49 @@
 use super::*;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
-pub(super) fn power_page<'a>(cx: &Cx<'a>) -> Element<'a, Message> {
+/// `power_page` on the core.
+pub(super) fn power_core(cx: &Cx<'_>) -> Vec<(String, crate::ui::core::View)> {
+    use crate::ui::core as k;
     let s = cx.scheme;
-    let header = subpage_header(
+    let to_app = |m: Message| crate::app::Message::Panel(crate::panels::Message::Control(m));
+    let header = k::subpage_header(
         s,
         "Power mode",
-        Message::Page(Page::Main),
-        Space::new().into(),
+        to_app(Message::Page(Page::Main)),
+        kestrel_ui::el(),
     );
     let current = cx.power.profile;
-    let mut list = column![].spacing(tok::XXS);
-    for (p, i, note) in [
-        (
-            power::Profile::PowerSaver,
-            Icon::Leaf,
-            "Longest battery, slower",
-        ),
-        (power::Profile::Balanced, Icon::Gauge, "Speed when needed"),
-        (
-            power::Profile::Performance,
-            Icon::Rocket,
-            "Fastest, uses more power",
-        ),
-    ] {
-        let active = current == Some(p);
-        list = list.push(list_row(
-            s,
-            icon(i, tok::ICON, if active { s.accent } else { s.ink }).into(),
-            p.label().to_string(),
-            Some(note.to_string()),
-            if active {
-                icon(Icon::Check, tok::ICON, s.accent).into()
-            } else {
-                Space::new().into()
-            },
-            active,
-            Some(Message::SetProfile(p)),
-        ));
-    }
-    column![header, list].spacing(tok::M).into()
+    let list = kestrel_ui::col().w_full().gap(tok::XXS).children(
+        [
+            (
+                power::Profile::PowerSaver,
+                Icon::Leaf,
+                "Longest battery, slower",
+            ),
+            (power::Profile::Balanced, Icon::Gauge, "Speed when needed"),
+            (
+                power::Profile::Performance,
+                Icon::Rocket,
+                "Fastest, uses more power",
+            ),
+        ]
+        .map(|(p, i, note)| {
+            let active = current == Some(p);
+            k::list_row(
+                s,
+                k::icon(i, tok::ICON, if active { s.accent } else { s.ink }),
+                p.label(),
+                Some(note.to_string()),
+                if active {
+                    k::icon(Icon::Check, tok::ICON, s.accent)
+                } else {
+                    kestrel_ui::el()
+                },
+                active,
+                Some(to_app(Message::SetProfile(p))),
+            )
+        }),
+    );
+    vec![("header".into(), header), ("list".into(), list)]
 }

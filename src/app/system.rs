@@ -3,6 +3,13 @@
 
 use super::*;
 
+/// How long a level set here stands over the sound server's readings: past the last of the
+/// steps it is still answering, short enough that a change made elsewhere shows at once after.
+const LEVEL_SETTLE: Duration = Duration::from_millis(400);
+
+/// How long the in-use indicator stays after the last use ends.
+const PRIVACY_HOLD: Duration = Duration::from_millis(1500);
+
 impl App {
     /// The external monitor whose brightness the slider and keys set: the focused one, when it
     /// answers DDC/CI and the laptop screen is off.
@@ -43,24 +50,19 @@ impl App {
 
     /// After every change: the in-use capsule follows what is in use (fading out when nothing
     /// is), and apps that stop using the camera or microphone are remembered for 10 minutes.
-    pub(crate) fn track_privacy(&mut self, cam_before: &[String], mic_before: &[String]) {
+    /// `before`: the camera's, the microphone's and the screen's apps before the update.
+    pub(crate) fn track_privacy(&mut self, before: &[Vec<String>; 3]) {
         let now = crate::modules::privacy::glyphs(self);
+        // In use: shown now, with what is in use. Not any more: it stays `PRIVACY_HOLD` more
+        // (`expire` takes it away), so a moment's use never blinks it in and out, as Android
+        // keeps its indicator.
         if now.is_empty() {
-            if self.privacy_fade.target > 0.0 {
-                self.privacy_fade.to(0.0, tok::SPRING_CLOSE);
-                self.privacy_w.to(0.0, tok::SPRING_CLOSE);
-                self.clock.reset();
+            if self.privacy_on && self.privacy_hold.is_none() {
+                self.privacy_hold = Some(Instant::now() + PRIVACY_HOLD);
             }
-        } else if now != self.privacy_glyphs || self.privacy_fade.target < 1.0 {
-            let w = crate::modules::privacy::capsule_width(now.len());
-            // Appearing from nothing: it grows and fades in (as it leaves); an icon joining or
-            // leaving: the width springs there.
-            if self.privacy_fade.value < 0.02 {
-                self.privacy_w.snap(0.0);
-            }
-            self.privacy_w.to(w, tok::SPRING_SNAP);
-            self.privacy_fade.to(1.0, tok::SPRING_SHOW);
-            self.clock.reset();
+        } else {
+            self.privacy_on = true;
+            self.privacy_hold = None;
             self.privacy_glyphs = now;
         }
         let ended = |before: &[String], after: &[String], i: Icon, recent: &mut Vec<_>| {
@@ -69,15 +71,18 @@ impl App {
                 recent.insert(0, (i, a.clone(), Instant::now()));
             }
         };
-        let cam = self.camera_apps.clone();
-        let mic = self.audio.recording.clone();
-        ended(cam_before, &cam, Icon::Video, &mut self.privacy_recent);
-        ended(mic_before, &mic, Icon::Mic, &mut self.privacy_recent);
+        let now = [
+            (self.camera_apps.clone(), Icon::Video),
+            (self.audio.recording.clone(), Icon::Mic),
+            (self.screen_apps.clone(), Icon::ScreenShare),
+        ];
+        for (was, (is, i)) in before.iter().zip(&now) {
+            ended(was, is, *i, &mut self.privacy_recent);
+        }
         // In use again: no longer "recent".
         self.privacy_recent.retain(|(d, n, t)| {
             t.elapsed() < Duration::from_secs(600)
-                && !(*d == Icon::Video && cam.contains(n))
-                && !(*d == Icon::Mic && mic.contains(n))
+                && !now.iter().any(|(is, i)| d == i && is.contains(n))
         });
         self.privacy_recent.truncate(8);
     }
@@ -97,49 +102,46 @@ impl App {
         });
     }
 
-    /// The colours from the wallpaper's seed, or from the accent chosen in Settings; then the
-    /// apps' colours too when kestrel themes them.
-    pub fn recolour(&mut self) -> Task<Message> {
-        let seed = match self
-            .config
-            .accent
-            .as_deref()
-            .and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok())
-        {
-            // A chosen colour counts as a wallpaper made of it: Material builds the accent.
-            Some(rgb) => crate::theme::Seed {
-                source: Some(rgb),
-                chroma: 0.2,
-                coverage: 1.0,
-                ..self.seed
+    /// The colours again (the accent chosen in Settings changed): worked out off the UI thread
+    /// (Material's theme builder is the slow part), then applied by `Message::Recoloured`.
+    pub fn recolour(&self) -> Task<Message> {
+        let (seed, accent) = (self.seed, self.config.accent.clone());
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || colours(seed, accent.as_deref()))
+                    .await
+                    .ok()
             },
-            None => self.seed,
-        };
-        self.scheme = Scheme::dark(seed);
+            Message::Recoloured,
+        )
+    }
+
+    /// Puts colours worked out by `colours` in place: the shell's, the prompt process's (kept
+    /// in state), the portal's, and the apps' when kestrel themes them.
+    pub fn apply_colours(&mut self, used: Seed, scheme: Scheme) -> Task<Message> {
+        self.scheme = scheme;
         // Kept for the prompt process, so its window has the shell's colours.
         crate::state::update(|s| {
             s.look = crate::state::Look {
-                hue: seed.hue,
-                chroma: seed.chroma,
-                coverage: seed.coverage,
-                source: seed.source,
+                hue: used.hue,
+                chroma: used.chroma,
+                coverage: used.coverage,
+                source: used.source,
             };
         });
         self.tell_appearance();
-        if !self.config.theme_apps {
-            return Task::none();
-        }
-        let scheme = self.scheme;
-        let path = self
-            .config
-            .wallpaper
-            .as_deref()
-            .map(|p| config::expand(p).to_string_lossy().into_owned());
-        Task::future(async move {
-            let _ = tokio::task::spawn_blocking(move || crate::apptheme::apply(scheme, path)).await;
-            crate::apptheme::notify_qt().await;
-        })
-        .discard()
+        // The apps' theme by its own actor: one apply at a time, the newest request next.
+        crate::apptheme::request(crate::apptheme::Request {
+            scheme,
+            wallpaper: self
+                .config
+                .wallpaper
+                .as_deref()
+                .map(|p| config::expand(p).to_string_lossy().into_owned()),
+            icons: self.config.look.icons.clone(),
+            themed: self.config.theme_apps,
+        });
+        Task::none()
     }
 
     /// The night light schedule: on from sunset to sunrise (today's times from the weather).
@@ -197,6 +199,19 @@ impl App {
     }
 
     pub(crate) fn audio_changed(&mut self, mut s: audio::State) {
+        // A level just set here stands over the server's older readings until it settles
+        // (`App::level_set`): the server answers each step of a drag in turn.
+        if let Some((name, v, at)) = self.level_set.clone() {
+            if at.elapsed() < LEVEL_SETTLE {
+                for d in s.sinks.iter_mut().chain(s.sources.iter_mut()) {
+                    if d.name == name {
+                        d.volume = v;
+                    }
+                }
+            } else {
+                self.level_set = None;
+            }
+        }
         // Switching a Bluetooth card's mode removes its output and makes a new one: for a
         // moment the speaker is the only output, and the page drew exactly that (the device
         // list, the modes, balance and volume all jumping to the speaker's and back, under the user's
@@ -220,10 +235,42 @@ impl App {
                 return;
             }
         }
+        // Where sound goes, in the journal as it changes: with the Bluetooth lines, how long a
+        // pair of headphones takes from connecting to playing.
+        if s.default_sink != self.audio.default_sink {
+            log::info!("sound: plays on {}", s.default_sink);
+        }
+        for d in &s.sinks {
+            if !self.audio.sinks.iter().any(|o| o.name == d.name) {
+                log::info!("sound: output {} appeared", d.name);
+            }
+        }
+        for d in &self.audio.sinks {
+            if !s.sinks.iter().any(|o| o.name == d.name) {
+                log::info!("sound: output {} gone", d.name);
+            }
+        }
+        // Sound moved to another output (headphones connected, a screen plugged in): the pop-up
+        // says where it plays now. Not on the first reading, and not while a panel is open
+        // (switched there, it already shows).
+        let moved_to = (!self.audio.default_sink.is_empty()
+            && s.default_sink != self.audio.default_sink
+            && !self.panel.as_ref().is_some_and(|p| p.open))
+        .then(|| s.sink().cloned())
+        .flatten();
         let old = self.audio.sink().map(|d| (d.volume, d.muted));
         let new = s.sink().map(|d| (d.volume, d.muted));
         let same_device = self.audio.default_sink == s.default_sink;
         self.audio = s;
+        if let Some(d) = moved_to {
+            let icon = if d.headphones {
+                Icon::Headphones
+            } else {
+                Icon::Speaker
+            };
+            let name = panels::control::sound::device_name(&d.description).to_string();
+            self.show_event(PopUp::Output, icon, name, "Sound output".into());
+        }
         if same_device
             && old.is_some()
             && let (Some(o), Some(n)) = (old, new)
@@ -232,7 +279,32 @@ impl App {
             let d = self.audio.sink().cloned();
             let v = if n.1 { 0.0 } else { n.0 };
             // The real level (above 100 % with boost); the bar fills to its end at most.
-            self.show_osd(panels::control::volume_icon(d.as_ref()), v);
+            // Where it plays, so the level is known to be the headphones' or the speakers'.
+            let of = d
+                .as_ref()
+                .map(|d| panels::control::sound::device_name(&d.description).to_string());
+            self.show_volume(
+                PopUp::Levels,
+                panels::control::volume_icon(d.as_ref()),
+                v,
+                of,
+            );
         }
     }
+}
+
+/// The shell's colours from the wallpaper's seed, or from the accent chosen in Settings (a
+/// chosen colour counts as a wallpaper made of it: Material builds the accent): the seed used
+/// and the scheme. Pure and slow-ish (Material's theme builder): call it off the UI thread.
+pub(crate) fn colours(seed: Seed, accent: Option<&str>) -> (Seed, Scheme) {
+    let used = match accent.and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok()) {
+        Some(rgb) => Seed {
+            source: Some(rgb),
+            chroma: 0.2,
+            coverage: 1.0,
+            ..seed
+        },
+        None => seed,
+    };
+    (used, Scheme::dark(used))
 }

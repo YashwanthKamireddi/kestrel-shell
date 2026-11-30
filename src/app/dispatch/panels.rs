@@ -53,20 +53,37 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 app,
                 panels::Message::Settings(panels::settings::Message::RuleOpen(Some(class))),
             );
-            // After the page's own scroll to its top: the rule is at the end.
-            Task::batch([close, opened, page, rule]).chain(panels::settings::to_end())
+            // The rule is at the page's end: Settings scrolls there once drawn.
+            app.settings_to_end = true;
+            Task::batch([close, opened, page, rule])
         }
         // Freed pictures go back to the system by themselves (main.rs, memory_policy).
         Message::Close => app.close(),
         // Esc in Settings' window is Settings' (a list to close, a drag to cancel), never the
         // open panel's.
-        Message::Escape(w) if panels::in_settings(app, w) => Task::none(),
-        Message::Escape(_) => handle(app, Message::Close),
         Message::Dispatch(a) => Task::future(async move {
             crate::services::compositor::run(a).await;
         })
         .discard(),
         Message::DeviceDone(path, r) => app.device_done(path, r),
+        Message::Shot(r) => app.shot_taken(r),
+        Message::Picked(r) => app.picked(r),
+        Message::ShareReady(r) => app.share_ready(r),
+        Message::ShootArea(monitor, area, screen, copy_only) => {
+            app.shoot_area(monitor, area, screen, copy_only)
+        }
+        Message::PickAt(f) => app.pick_at(f),
+        Message::ReadArea(monitor, area, screen) => app.read_area(monitor, area, screen),
+        Message::TextRead(r) => app.text_read(r),
+        Message::ColourSample(sample) => {
+            if let Some(crate::panels::picker::Choosing::Colour(c)) =
+                app.panels.picker.choosing.as_mut()
+            {
+                c.sampled(sample);
+            }
+            Task::none()
+        }
+        Message::CopyColour(rgb, text) => app.copy_colour(rgb, text),
         Message::Change(c) => app.change(c),
         Message::NetDone(ssid, r) => app.net_done(ssid, r),
         Message::StopRecording => {
@@ -101,7 +118,10 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 panels::action::perform(app, a, |m| Message::Panel(panels::Message::Tray(m)));
             let x = rect.unwrap_or_else(|| {
                 let w = app.output(output).map_or(1920.0, |o| o.size.width);
-                Rectangle::new(iced::Point::new(w - 160.0, 0.0), Size::new(0.0, tok::BAR))
+                Rectangle::new(
+                    kestrel_runtime::Point::new(w - 160.0, 0.0),
+                    Size::new(0.0, tok::BAR),
+                )
             });
             app.panels.tray.pending = None;
             // Re-opening the same menu closes it; another one switches in place: at once when

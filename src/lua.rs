@@ -24,7 +24,9 @@
 //! `kestrel.on(event, fn)` runs `fn(table)` when something happens:
 //! workspace {id}, window {class, title}, notification {app, summary, body},
 //! media {title, artist, playing}, device {name, connected}, power {charging, percent},
-//! battery {percent}.
+//! battery {percent}, wallpaper {state, reason, path} (state: playing, paused, failed, still).
+//! `kestrel.wallpaper.pause(true|false)`, `.play()`, `.toggle()` hold or play the live
+//! wallpaper, and `.status()` returns its {state, reason, path}.
 //!
 //! A widget's `icon` is a name from kestrel's icon set (src/ui/icon.rs), else an icon theme
 //! name ("drive-harddisk") or a file path.
@@ -93,6 +95,20 @@ pub enum Event {
     Exec(String),
     /// `kestrel.island{}`: a moment in the island (icon name, title, detail).
     Island(Option<String>, String, String),
+    /// `kestrel.wallpaper.play() / pause() / toggle()`: "play", "pause" or "toggle".
+    Wallpaper(&'static str),
+}
+
+/// The wallpaper's state as the shell last said it (`App::tell_wallpaper_state`): what
+/// `kestrel.wallpaper.status()` returns without asking the UI thread.
+static WALLPAPER: Mutex<(&'static str, String, String)> =
+    Mutex::new(("still", String::new(), String::new()));
+
+/// The wallpaper's state, reason and path, for `kestrel.wallpaper.status()`.
+pub fn set_wallpaper_status(state: &'static str, reason: &str, path: &str) {
+    if let Ok(mut w) = WALLPAPER.lock() {
+        *w = (state, reason.to_string(), path.to_string());
+    }
 }
 
 /// A value in an event's table.
@@ -194,13 +210,17 @@ struct Widget {
 fn run(rx: &mpsc::Receiver<Command>, emit: &(impl Fn(Event) + Clone + 'static)) {
     let mut session = Session::load(emit);
     loop {
+        // The next widget due; with none, nothing to wake for until asked (it woke hourly).
         let wait = session
             .widgets
             .iter()
             .map(|w| w.due.saturating_duration_since(Instant::now()))
-            .min()
-            .unwrap_or(Duration::from_secs(3600));
-        match rx.recv_timeout(wait) {
+            .min();
+        let got = match wait {
+            Some(wait) => rx.recv_timeout(wait),
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match got {
             Ok(Command::Reload) => {
                 // Clear the old widgets' chips before the new script takes over.
                 for w in &session.widgets {
@@ -336,9 +356,10 @@ impl Session {
                     None => b.style,
                     Some("full") => Some(BarStyle::Full),
                     Some("pills") => Some(BarStyle::Pills),
+                    Some("bubbles") => Some(BarStyle::Bubbles),
                     Some(other) => {
                         return Err(mlua::Error::runtime(format!(
-                            "bar style {other:?}: use \"full\" or \"pills\""
+                            "bar style {other:?}: use \"full\", \"pills\" or \"bubbles\""
                         )));
                     }
                 };
@@ -390,6 +411,7 @@ impl Session {
                     "device",
                     "power",
                     "battery",
+                    "wallpaper",
                 ];
                 if !EVENTS.contains(&name.as_str()) {
                     return Err(mlua::Error::runtime(format!(
@@ -444,6 +466,48 @@ impl Session {
                 Ok(())
             })?,
         )?;
+
+        // The live wallpaper, as `kestrel wallpaper …`: pause(true|false) (no value: true),
+        // play(), toggle(), and status() (a table: state, reason, path).
+        let w = lua.create_table()?;
+        let e = emit.clone();
+        w.set(
+            "pause",
+            lua.create_function(move |_, on: Option<bool>| {
+                e(Event::Wallpaper(if on.unwrap_or(true) {
+                    "pause"
+                } else {
+                    "play"
+                }));
+                Ok(())
+            })?,
+        )?;
+        for (name, what) in [("play", "play"), ("toggle", "toggle")] {
+            let e = emit.clone();
+            w.set(
+                name,
+                lua.create_function(move |_, ()| {
+                    e(Event::Wallpaper(what));
+                    Ok(())
+                })?,
+            )?;
+        }
+        w.set(
+            "status",
+            lua.create_function(|lua, ()| {
+                let (state, reason, path) = WALLPAPER.lock().map(|w| w.clone()).unwrap_or((
+                    "still",
+                    String::new(),
+                    String::new(),
+                ));
+                let t = lua.create_table()?;
+                t.set("state", state)?;
+                t.set("reason", reason)?;
+                t.set("path", path)?;
+                Ok(t)
+            })?,
+        )?;
+        k.set("wallpaper", w)?;
 
         lua.globals().set("kestrel", k)
     }
@@ -891,6 +955,54 @@ mod tests {
             s.widgets[1].interval,
             Duration::from_secs(10),
             "the default"
+        );
+    }
+
+    #[test]
+    fn scripts_hold_play_and_hear_the_wallpaper() {
+        set_wallpaper_status("paused", "game mode", "/w/rain.mp4");
+        let (mut s, seen) = session(
+            r#"kestrel.wallpaper.pause()
+               kestrel.wallpaper.pause(false)
+               kestrel.wallpaper.toggle()
+               kestrel.wallpaper.play()
+               local st = kestrel.wallpaper.status()
+               kestrel.notify(st.state, st.reason .. " " .. st.path)
+               kestrel.on("wallpaper", function(e) kestrel.notify("heard", e.state .. ":" .. e.reason) end)"#,
+        );
+        let said: Vec<String> = seen
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Wallpaper(w) => Some(w.to_string()),
+                Event::Notify(t, b) => Some(format!("{t} {b}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "pause",
+                "play",
+                "toggle",
+                "play",
+                "paused game mode /w/rain.mp4"
+            ]
+        );
+        assert!(errors(&seen).is_empty(), "{:?}", errors(&seen));
+        s.dispatch(
+            "wallpaper",
+            &[
+                ("state", Val::Str("failed".into())),
+                ("reason", Val::Str("no VA-API".into())),
+                ("path", Val::Str("/w/rain.mp4".into())),
+            ],
+            &emitter(&seen),
+        );
+        assert!(
+            seen.borrow().iter().any(
+                |e| matches!(e, Event::Notify(t, b) if t == "heard" && b == "failed:no VA-API")
+            )
         );
     }
 

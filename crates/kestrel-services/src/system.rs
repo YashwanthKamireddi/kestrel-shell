@@ -271,18 +271,58 @@ const FIRST: Duration = Duration::from_millis(100);
 /// Then a reading every so often while it is open.
 const STEP: Duration = Duration::from_millis(1500);
 
-/// A reading now, over the last `FIRST`: what the monitor opens with.
-pub async fn first_detail() -> Detail {
-    let (c, p) = tokio::task::spawn_blocking(|| (core_times(), processes()))
+/// A first reading's starting point: every core's and process's time when it was taken. The
+/// monitor takes one when the pointer reaches its pill (a browser prefetches a link on hover
+/// the same way), so a click finds its first reading's span already passed.
+#[derive(Clone, Debug)]
+pub struct Sample {
+    at: std::time::Instant,
+    cores: Cores,
+    procs: Procs,
+}
+
+/// A sample older than this is taken again: a CPU share over many seconds is not "now".
+const SAMPLE_FRESH: Duration = Duration::from_secs(5);
+
+impl Sample {
+    /// Still good as a starting point (`SAMPLE_FRESH`).
+    pub fn fresh(&self) -> bool {
+        self.at.elapsed() <= SAMPLE_FRESH
+    }
+}
+
+/// A starting point now (`Sample`).
+pub async fn sample() -> Sample {
+    let at = std::time::Instant::now();
+    let (cores, procs) = tokio::task::spawn_blocking(|| (core_times(), processes()))
         .await
         .unwrap_or_default();
-    tokio::time::sleep(FIRST).await;
+    Sample { at, cores, procs }
+}
+
+/// A reading now, over the span since `from` (taken when its pill was aimed at), or over a
+/// fresh `FIRST` without one: what the monitor opens with. A span already `FIRST` long costs
+/// no wait.
+pub async fn detail_since(from: Option<Sample>) -> Detail {
+    let from = match from {
+        Some(s) if s.at.elapsed() <= SAMPLE_FRESH => s,
+        _ => sample().await,
+    };
+    if let Some(left) = FIRST.checked_sub(from.at.elapsed()) {
+        tokio::time::sleep(left).await;
+    }
     tokio::task::spawn_blocking(move || {
         let (c2, p2) = (core_times(), processes());
-        between(&c, &p, &c2, &p2, FIRST.as_secs_f32())
+        let secs = from.at.elapsed().as_secs_f32().max(0.001);
+        between(&from.cores, &from.procs, &c2, &p2, secs)
     })
     .await
     .unwrap_or_default()
+}
+
+/// A reading now, over the last `FIRST` (no sample taken before).
+pub async fn first_detail() -> Detail {
+    detail_since(None).await
 }
 
 /// Readings every `STEP` while polled.

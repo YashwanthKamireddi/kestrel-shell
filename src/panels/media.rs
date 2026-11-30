@@ -4,11 +4,11 @@
 use super::action::Action;
 use super::cx::Cx;
 use crate::services::mpris::{self, Player};
+use crate::theme::Color;
 use crate::theme::tok;
-use crate::theme::{self, Scheme, text};
-use crate::ui::{self, Icon, control, icon, label, label_w};
-use iced::widget::{Space, column, container, image, row};
-use iced::{Alignment, Color, Element, Length, Task};
+use crate::theme::{self, text};
+use crate::ui::{self, Icon};
+use kestrel_runtime::Task;
 
 #[derive(Default)]
 pub struct State {
@@ -20,6 +20,16 @@ pub struct State {
     /// the player says so itself or for at most `WANT`. The player's own state is never
     /// written ahead of it (it is the truth; this is only what was asked).
     want: Option<(String, bool, std::time::Instant)>,
+    /// The song whose synced lyrics were asked for ("artist\ttitle") and the answer, once it
+    /// came (`services::lyrics`; kept there for the session, so a reopen has them at once).
+    lyrics: Option<(String, Option<Option<Lyrics>>)>,
+}
+
+type Lyrics = std::sync::Arc<crate::services::lyrics::Lines>;
+
+/// What a song is known by for its lyrics.
+fn song(p: &Player) -> String {
+    format!("{}\t{}", p.artist, p.title)
 }
 
 const WANT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -40,10 +50,25 @@ pub enum Message {
     Previous(String),
     Seek(String, f32),
     Position(Option<i64>),
+    /// A song's synced lyrics came (none: it has none).
+    Lyrics(String, Option<Lyrics>),
     Poll,
     /// Redraw the moving progress between position reads.
     Tick,
+    /// The "Lyrics" switch: lyrics shown (and asked for) or not, kept across restarts.
+    ShowLyrics(bool),
 }
+
+/// Whether lyrics are on (the panel's "Lyrics" switch, kept in state.toml).
+fn lyrics_on() -> bool {
+    !crate::state::get(|s| s.toggles.lyrics_off)
+}
+
+/// How far a read position may be from where the panel's clock has the song before it is
+/// taken as a jump (a seek elsewhere): players answer a little late, and taking every read
+/// as it came moved the song back and forth by a fraction of a second, so a lyric line could
+/// come, go and come again.
+const DRIFT_US: i64 = 400_000;
 
 /// The player shown: the one picked in the panel, else the main one.
 pub fn current<'a>(st: &State, media: &'a mpris::State) -> Option<&'a Player> {
@@ -82,19 +107,84 @@ pub fn update(st: &mut State, m: Message, cx: &Cx) -> Action<Message> {
             }
         }
         Message::Position(p) => {
-            st.position = p.map(|p| (p, std::time::Instant::now()));
+            let now = std::time::Instant::now();
+            let playing = current(st, cx.media).is_some_and(|q| playing(st, q));
+            let ours = st.position.map(|(pos, at)| {
+                if playing {
+                    pos + at.elapsed().as_micros() as i64
+                } else {
+                    pos
+                }
+            });
+            st.position = match (p, ours) {
+                // Close to the panel's own clock: the clock goes on unbroken.
+                (Some(read), Some(ours)) if (read - ours).abs() < DRIFT_US => st.position,
+                (read, _) => read.map(|r| (r, now)),
+            };
         }
         Message::Tick => {}
+        Message::ShowLyrics(on) => {
+            crate::state::update(|s| s.toggles.lyrics_off = !on);
+            if on && let Some(p) = current(st, cx.media) {
+                // Asked for now that they are wanted.
+                let p = p.clone();
+                st.lyrics = None;
+                if let Some(ask) = lyrics_for(st, &p) {
+                    return Action::Run(ask);
+                }
+            }
+        }
+        Message::Lyrics(key, lines) => {
+            if st.lyrics.as_ref().is_some_and(|(k, _)| *k == key) {
+                st.lyrics = Some((key, Some(lines)));
+            }
+        }
         Message::Poll => {
             if let Some(p) = current(st, cx.media) {
-                return Action::Run(Task::perform(
-                    mpris::position(p.bus.clone()),
-                    Message::Position,
-                ));
+                let position = Task::perform(mpris::position(p.bus.clone()), Message::Position);
+                return Action::Run(match lyrics_for(st, p) {
+                    Some(ask) => Task::batch([position, ask]),
+                    None => position,
+                });
             }
         }
     }
     Action::None
+}
+
+/// Synced lyrics asked for `p`'s song, unless they are asked already: from memory when known
+/// this session, else from LRCLIB (`services::lyrics`).
+fn lyrics_for(st: &mut State, p: &Player) -> Option<Task<Message>> {
+    use crate::services::lyrics;
+    let key = song(p);
+    if !lyrics_on()
+        || p.title.is_empty()
+        || p.artist.is_empty()
+        || st.lyrics.as_ref().is_some_and(|(k, _)| *k == key)
+    {
+        return None;
+    }
+    if let Some(kept) = lyrics::kept(&p.artist, &p.title) {
+        st.lyrics = Some((key, Some(kept.map(std::sync::Arc::new))));
+        return None;
+    }
+    st.lyrics = Some((key.clone(), None));
+    let ask = lyrics::fetch(
+        p.artist.clone(),
+        p.title.clone(),
+        p.album.clone(),
+        (p.length / 1_000_000).max(0) as u64,
+    );
+    Some(Task::perform(ask, move |l| {
+        Message::Lyrics(key.clone(), l.map(std::sync::Arc::new))
+    }))
+}
+
+/// A new song playing: its lyrics are asked for now, so the media panel opens with them on
+/// its first frame (asked when it opened, they came a moment later and the panel grew).
+pub fn prefetch(st: &mut State, media: &mpris::State) -> Option<Task<Message>> {
+    let p = current(st, media).filter(|p| p.playing)?;
+    lyrics_for(st, p)
 }
 
 fn clock(us: i64) -> String {
@@ -106,70 +196,39 @@ fn clock(us: i64) -> String {
     }
 }
 
-pub fn art<'a, M: Clone + 'static>(
-    s: Scheme,
-    p: &Player,
-    size: f32,
-    radius: f32,
-) -> Element<'a, M> {
-    crate::ui::snap::snap(art_plain(s, p, size, radius)).into()
-}
-
-/// `art` without snapping to whole pixels, for use inside something snapped as a whole.
-pub fn art_plain<'a, M: Clone + 'static>(
-    s: Scheme,
-    p: &Player,
-    size: f32,
-    radius: f32,
-) -> Element<'a, M> {
-    match &p.art {
-        // Only a picture that decoded is drawn: a file the renderer cannot read would abort it.
-        Some(path)
-            if std::path::Path::new(path).is_file() && art_at(path, size, radius).is_some() =>
-        {
-            let h = art_at(path, size, radius)
-                .unwrap_or_else(|| image::Handle::from_rgba(1, 1, vec![0; 4]));
-            iced::widget::image(h)
-                .width(size)
-                .height(size)
-                .opacity(s.opacity)
-                .into()
-        }
-        _ => container(icon(Icon::Music, size * 0.4, s.ink_faint))
-            .center(size)
-            .style(move |_| container::Style {
-                background: Some(s.raised.into()),
-                border: iced::Border::default().rounded(radius),
-                ..container::Style::default()
-            })
-            .into(),
-    }
-}
-
 /// Artwork with flat bars cut away: video thumbnails (Shorts, portrait clips) often come as a
 /// 16:9 frame with filled sides, which a square crop shows as a picture cut off at the edges.
 /// Decoded once per file, downscaled, and kept.
 /// The artwork at one display size: trimmed, square, corners rounded. Kept per size.
-fn art_at(path: &str, size: f32, radius: f32) -> Option<image::Handle> {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
-    type Key = (String, u32, u32);
-    static SIZED: LazyLock<Mutex<HashMap<Key, Option<image::Handle>>>> =
-        LazyLock::new(Default::default);
+/// Covers rounded and sized (`art_at`), by bytes, least used first (`ui::Kept`): 64 at the
+/// panel's size were ~20 MB.
+static SIZED: std::sync::LazyLock<std::sync::Mutex<crate::ui::Kept<(String, u32, u32)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(crate::ui::Kept::new(6 << 20)));
+
+/// Memory is short (`services::pressure`): the sized covers keep only the last used.
+pub fn shrink_caches() {
+    if let Ok(mut c) = SIZED.lock() {
+        c.shrink();
+    }
+}
+
+pub(crate) fn art_at(path: &str, size: f32, radius: f32) -> Option<crate::ui::Picture> {
     let key = (path.to_string(), size as u32, radius as u32);
     if let Some(hit) = SIZED.lock().ok()?.get(&key) {
-        return hit.clone();
+        return hit;
     }
-    let made = art_pixels(path).map(|img| {
+    let made = art_pixels(path).and_then(|img| {
         let r = crate::ui::rounded_cover(&img, size, size, radius);
-        image::Handle::from_rgba(r.width(), r.height(), r.into_raw())
+        crate::ui::picture_rgba(r.width(), r.height(), r.into_raw())
     });
-    let mut cache = SIZED.lock().ok()?;
-    if cache.len() > 64 {
-        cache.clear();
-    }
-    cache.insert(key, made.clone());
+    SIZED.lock().ok()?.put(key, made.clone());
     made
+}
+
+/// `art_at` for kestrel's own core: the same cover, rounded and sized, as a scene picture.
+pub(crate) fn art_pixmap(p: &Player, size: f32, radius: f32) -> Option<crate::ui::Picture> {
+    let path = p.art.as_deref()?;
+    art_at(path, size, radius)
 }
 
 /// The artwork's pixels with flat bars cut away (cached by `art_data`).
@@ -254,14 +313,28 @@ fn is_browser_logo(img: &::image::RgbaImage) -> bool {
     })
 }
 
-fn art_data(path: &str) -> Option<(::image::RgbaImage, Color)> {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
-    type Entry = Option<(::image::RgbaImage, Color)>;
-    static CACHE: LazyLock<Mutex<HashMap<String, Entry>>> = LazyLock::new(Default::default);
-    if let Some(hit) = CACHE.lock().ok()?.get(path) {
+type ArtEntry = Option<(::image::RgbaImage, Color)>;
+
+/// Decoded artwork by file, oldest first: the current covers and the last few.
+static ART: std::sync::LazyLock<std::sync::Mutex<Vec<(String, ArtEntry)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether `path`'s artwork is decoded already (drawing it is then only a look-up).
+pub fn art_ready(path: &str) -> bool {
+    ART.lock().is_ok_and(|c| c.iter().any(|(p, _)| p == path))
+}
+
+/// Decodes `path`'s artwork ahead of time, off the UI thread (a cover's decode took 11-21 ms
+/// there, from the journal's slow-update lines).
+pub fn warm_art(path: &str) {
+    let _ = art_data(path);
+}
+
+fn art_data(path: &str) -> ArtEntry {
+    if let Some((_, hit)) = ART.lock().ok()?.iter().find(|(p, _)| p == path) {
         return hit.clone();
     }
+    crate::ui::read_on_ui_thread(path);
     let made = (|| {
         // By content, not by name (a file can be named anything).
         let img = ::image::ImageReader::open(path)
@@ -293,12 +366,15 @@ fn art_data(path: &str) -> Option<(::image::RgbaImage, Color)> {
         let avg = Color::from_rgb8((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8);
         Some((cut, avg))
     })();
-    let mut cache = CACHE.lock().ok()?;
-    // Each entry is up to 512 × 512 pixels (~1 MB): the current track and the last two.
-    if cache.len() > 3 {
-        cache.clear();
+    let mut cache = ART.lock().ok()?;
+    // Each entry is up to 512 × 512 pixels (~1 MB): the newest four. The oldest goes first
+    // (clearing them all dropped the covers on screen too, decoded again while drawing).
+    if !cache.iter().any(|(p, _)| p == path) {
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((path.to_string(), made.clone()));
     }
-    cache.insert(path.to_string(), made.clone());
     made
 }
 
@@ -344,210 +420,6 @@ pub const WIDTH: f32 = crate::theme::tok::PANEL_M;
 /// The panel's width with nothing playing.
 pub const EMPTY_WIDTH: f32 = 240.0;
 
-pub fn view<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
-    let s = cx.scheme;
-    let Some(p) = current(st, cx.media) else {
-        // Says why it is empty in the panel itself (a pop-up saying it read as noise).
-        return container(crate::ui::empty_reason(
-            s,
-            "Nothing is playing".into(),
-            96.0,
-        ))
-        .padding(tok::L)
-        .into();
-    };
-    let bus = p.bus.clone();
-
-    let mut top = column![].spacing(tok::L);
-    if cx.media.players.len() > 1 {
-        // Named by app, unless two come from the same app: then by what they play.
-        let same_app = |q: &Player| {
-            cx.media
-                .players
-                .iter()
-                .filter(|o| o.identity == q.identity)
-                .count()
-                > 1
-        };
-        let chips = row(cx.media.players.iter().map(|q| {
-            let on = q.bus == p.bus;
-            control(label(
-                ui::ellipsize(
-                    if q.identity.is_empty() || same_app(q) {
-                        &q.title
-                    } else {
-                        &q.identity
-                    },
-                    22,
-                ),
-                text::SMALL,
-                if on { s.on_accent } else { s.ink_dim },
-            ))
-            .padding([tok::XS, tok::L])
-            .radius(tok::FULL)
-            .kind(
-                s,
-                if on {
-                    crate::ui::control::Kind::Primary
-                } else {
-                    crate::ui::control::Kind::Tonal
-                },
-            )
-            .on_press(Message::Select(q.bus.clone()))
-            .into()
-        }))
-        .spacing(tok::S);
-        top = top.push(chips);
-    }
-
-    // Right of the artwork: where it plays, what it is, how far along, and the controls.
-    const ART: f32 = 136.0;
-    let text_w = WIDTH - 2.0 * 16.0 - ART - 16.0;
-    let mut meta = column![].spacing(tok::XS);
-    // Where it plays (no visualiser here: the bar's pill already shows one).
-    let mut source = row![].align_y(Alignment::Center);
-    if !p.identity.is_empty() {
-        source = source.push(
-            container(label(p.identity.clone(), text::CAPTION, s.ink_dim))
-                .padding([tok::XXS, tok::M])
-                .style(move |_| container::Style {
-                    background: Some(s.ink.scale_alpha(tok::FILL).into()),
-                    border: iced::Border::default().rounded(tok::R_CONTROL()),
-                    ..container::Style::default()
-                }),
-        );
-    }
-    meta = meta.push(source);
-    meta = meta.push(label_w(
-        ui::two_lines(&p.title, text::TITLE, text_w),
-        text::TITLE,
-        s.ink,
-        theme::SEMIBOLD,
-    ));
-    if !p.artist.is_empty() {
-        meta = meta.push(label(
-            ui::fit(&p.artist, text::SMALL, text_w),
-            text::SMALL,
-            s.ink_dim,
-        ));
-    }
-
-    // Progress, when the player reports a length.
-    if p.length > 0 && !cx.length_unreliable.contains(&p.bus) {
-        let pos = st
-            .position
-            .map(|(pos, at)| {
-                if playing(st, p) {
-                    pos + at.elapsed().as_micros() as i64
-                } else {
-                    pos
-                }
-            })
-            .unwrap_or(0)
-            .min(p.length);
-        let frac = pos as f32 / p.length as f32;
-        let b2 = bus.clone();
-        let bar = crate::ui::slider::slider(
-            Space::new(),
-            frac,
-            6.0,
-            (s.ink.scale_alpha(tok::SELECTED), s.accent),
-            move |f| Message::Seek(b2.clone(), f),
-        );
-        meta = meta.push(Space::new().height(tok::XS));
-        meta = meta.push(
-            column![
-                bar,
-                row![
-                    label(clock(pos), text::CAPTION, s.ink_faint),
-                    Space::new().width(Length::Fill),
-                    label(clock(p.length), text::CAPTION, s.ink_faint),
-                ]
-            ]
-            .spacing(tok::XS),
-        );
-    }
-
-    let side = |i: Icon, m: Option<Message>| {
-        control(
-            container(icon(
-                i,
-                tok::ICON_M,
-                if m.is_some() { s.ink } else { s.ink_faint },
-            ))
-            .center(36),
-        )
-        .radius(tok::FULL)
-        .kind(s, crate::ui::control::Kind::Ghost)
-        .on_press_maybe(m)
-    };
-    let play = control(
-        container(icon(
-            if playing(st, p) {
-                Icon::Pause
-            } else {
-                Icon::Play
-            },
-            20.0,
-            s.on_accent,
-        ))
-        .center(48),
-    )
-    .radius(tok::FULL)
-    .kind(s, crate::ui::control::Kind::Primary)
-    .on_press(Message::PlayPause(bus.clone()));
-    let transport = row![
-        side(
-            Icon::SkipBack,
-            p.can_prev.then(|| Message::Previous(bus.clone()))
-        ),
-        play,
-        side(
-            Icon::SkipForward,
-            p.can_next.then(|| Message::Next(bus.clone()))
-        ),
-    ]
-    .spacing(tok::L)
-    .align_y(Alignment::Center);
-    meta = meta.push(container(transport).center_x(Length::Fill));
-
-    top = top.push(
-        row![art(s, p, ART, 16.0), container(meta).width(Length::Fill)]
-            .spacing(tok::XL)
-            .align_y(Alignment::Center),
-    );
-
-    // The panel takes a deep tint of the artwork's own colour; frosted, it sits on the frost
-    // like every other panel.
-    // On the frosted look the artwork's colour is a soft wash over the real blur.
-    let tint = art_colour(p).map(|c| {
-        if crate::theme::glass() {
-            s.fade(c.scale_alpha(0.32))
-        } else {
-            s.fade(mix(c, s.base, 0.72))
-        }
-    });
-    // Both ends fade with the panel (the bottom at full strength stayed behind on close).
-    let base = if crate::theme::glass() {
-        Color::TRANSPARENT
-    } else {
-        s.fade(s.base)
-    };
-    container(top)
-        .padding(crate::theme::tok::PANEL_PAD)
-        .style(move |_| container::Style {
-            background: tint.map(|deep| {
-                iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2 * 3.0))
-                    .add_stop(0.0, deep)
-                    .add_stop(1.0, base)
-                    .into()
-            }),
-            border: iced::Border::default().rounded(crate::theme::tok::R_PANEL()),
-            ..container::Style::default()
-        })
-        .into()
-}
-
 /// `a` mixed toward `b` by `t` (0 = a, 1 = b).
 fn mix(a: Color, b: Color, t: f32) -> Color {
     Color::from_rgb(
@@ -555,18 +427,6 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
         a.g + (b.g - a.g) * t,
         a.b + (b.b - a.b) * t,
     )
-}
-
-/// The bar chip: a small cover and the title.
-pub fn chip<'a, M: Clone + 'static>(s: Scheme, p: &Player, active: bool) -> Element<'a, M> {
-    let fg = if active { s.accent } else { s.ink };
-    row![
-        art(s, p, 18.0, 5.0),
-        label(ui::ellipsize(&p.title, 32), text::SMALL, fg),
-    ]
-    .spacing(tok::M)
-    .align_y(Alignment::Center)
-    .into()
 }
 
 #[cfg(test)]
@@ -624,4 +484,351 @@ pub fn key(st: &mut State, k: super::Key, cx: &Cx) -> Action<Message> {
         _ => return Action::None,
     };
     update(st, m, cx)
+}
+
+/// The media panel on kestrel's own core: the same chips, artwork, words, progress and
+/// controls on the artwork's tint, arriving in turn.
+pub fn core_view(app: &crate::app::App) -> crate::ui::core::View {
+    use crate::app::Message as App;
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, rgba, section, send};
+    use kestrel_ui::{col, el, row};
+    let (panels, cx) = super::cx::of(app);
+    let st = &panels.media;
+    let s = cx.scheme;
+    let msg = |m: Message| App::Panel(super::Message::Media(m));
+    let Some(p) = current(st, cx.media) else {
+        // Says why it is empty in the panel itself (`ui::empty_reason`).
+        return col()
+            .w_full()
+            .h(96.0)
+            .padding(tok::L, tok::NONE)
+            .center_cross()
+            .child(el().h(2.0 * tok::XXXL))
+            .child(k::label("Nothing is playing", text::BODY, s.ink_dim));
+    };
+    let bus = p.bus.clone();
+    let mut parts = Vec::new();
+    if cx.media.players.len() > 1 {
+        // Named by app, unless two come from the same app: then by what they play.
+        let same_app = |q: &Player| {
+            cx.media
+                .players
+                .iter()
+                .filter(|o| o.identity == q.identity)
+                .count()
+                > 1
+        };
+        let chips = row().gap(tok::S).children(cx.media.players.iter().map(|q| {
+            let on = q.bus == p.bus;
+            k::kind(
+                row()
+                    .key(q.bus.clone())
+                    .padding(tok::L, tok::XS)
+                    .radius(tok::FULL)
+                    .child(k::label(
+                        ui::ellipsize(
+                            if q.identity.is_empty() || same_app(q) {
+                                &q.title
+                            } else {
+                                &q.identity
+                            },
+                            22,
+                        ),
+                        text::SMALL,
+                        if on { s.on_accent } else { s.ink_dim },
+                    )),
+                s,
+                if on { Kind::Primary } else { Kind::Tonal },
+            )
+            .on_press(send(msg(Message::Select(q.bus.clone()))))
+        }));
+        parts.push(("chips", chips));
+    }
+    const ART: f32 = 136.0;
+    const ART_ROUND: f32 = 16.0;
+    // The column beside the artwork, as laid out below (the panel's padding, the artwork and
+    // the gap after it): the words and the progress bar fill it. The words were cut 8 px short
+    // of it (an older padding).
+    let meta_w = WIDTH - 2.0 * tok::PANEL_PAD - ART - tok::XL;
+    let text_w = meta_w;
+    let mut meta = col().grow().gap(tok::XS);
+    // The player's name, and the "Lyrics" switch at the row's end: shown while lyrics are off
+    // (to turn them on) or when this song has some (as Apple Music's lyrics button).
+    let lyrics = lyrics_on();
+    let has_lyrics = st
+        .lyrics
+        .as_ref()
+        .is_some_and(|(key, l)| *key == song(p) && matches!(l, Some(Some(_))));
+    let mut tags = row().w_full().center_cross();
+    if !p.identity.is_empty() {
+        tags = tags.child(
+            el().padding(tok::M, tok::XXS)
+                .radius(tok::R_CONTROL())
+                .fill(rgba(s.ink.scale_alpha(tok::FILL)))
+                .child(k::label(p.identity.clone(), text::CAPTION, s.ink_dim)),
+        );
+    }
+    if !lyrics || has_lyrics {
+        tags = tags.child(el().grow()).child(
+            k::kind(
+                el().padding(tok::M, tok::XXS)
+                    .radius(tok::R_CONTROL())
+                    .child(k::label(
+                        "Lyrics",
+                        text::CAPTION,
+                        if lyrics { s.on_accent } else { s.ink_dim },
+                    )),
+                s,
+                if lyrics { Kind::Primary } else { Kind::Tonal },
+            )
+            .key("lyrics-switch")
+            .on_press(send(msg(Message::ShowLyrics(!lyrics)))),
+        );
+    }
+    if !p.identity.is_empty() || !lyrics || has_lyrics {
+        meta = meta.child(tags);
+    }
+    meta = meta.children(
+        ui::two_lines(&p.title, text::BODY, text_w)
+            .lines()
+            .map(|l| k::label_w(l.to_string(), text::BODY, s.ink, theme::SEMIBOLD))
+            .collect::<Vec<_>>(),
+    );
+    if !p.artist.is_empty() {
+        meta = meta.child(k::label(
+            ui::fit(&p.artist, text::SMALL, text_w),
+            text::SMALL,
+            s.ink_dim,
+        ));
+    }
+    // Where the song is: the last read position, moved on by the time since while it plays.
+    let pos = st
+        .position
+        .map(|(pos, at)| {
+            if playing(st, p) {
+                pos + at.elapsed().as_micros() as i64
+            } else {
+                pos
+            }
+        })
+        .unwrap_or(0);
+    // Progress, when the player reports a length.
+    if p.length > 0 && !cx.length_unreliable.contains(&p.bus) {
+        let pos = pos.min(p.length);
+        let frac = pos as f32 / p.length as f32;
+        let b2 = bus.clone();
+        meta = meta.child(el().h(tok::XS)).child(
+            col()
+                .w_full()
+                .gap(tok::XS)
+                .child(k::slider(
+                    frac,
+                    meta_w,
+                    6.0,
+                    (s.ink.scale_alpha(tok::SELECTED), s.accent),
+                    move |o, f| o.messages.push(msg(Message::Seek(b2.clone(), f))),
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .child(k::figures(
+                            clock(pos),
+                            text::CAPTION,
+                            s.ink_faint,
+                            theme::MEDIUM,
+                        ))
+                        .child(el().grow())
+                        .child(k::figures(
+                            clock(p.length),
+                            text::CAPTION,
+                            s.ink_faint,
+                            theme::MEDIUM,
+                        )),
+                ),
+        );
+    }
+    let side = |i: Icon, m: Option<Message>| {
+        let b = k::kind(
+            el().size(36.0, 36.0)
+                .center()
+                .radius(tok::FULL)
+                .child(k::icon(
+                    i,
+                    tok::ICON_M,
+                    if m.is_some() { s.ink } else { s.ink_faint },
+                )),
+            s,
+            Kind::Ghost,
+        );
+        match m {
+            Some(m) => b.on_press(send(msg(m))),
+            None => b,
+        }
+    };
+    let play = k::kind(
+        el().size(48.0, 48.0)
+            .center()
+            .radius(tok::FULL)
+            .child(k::icon(
+                if playing(st, p) {
+                    Icon::Pause
+                } else {
+                    Icon::Play
+                },
+                tok::ICON_L,
+                s.on_accent,
+            )),
+        s,
+        Kind::Primary,
+    )
+    .on_press(send(msg(Message::PlayPause(bus.clone()))));
+    meta = meta.child(
+        row()
+            .w_full()
+            .gap(tok::L)
+            .center()
+            .child(side(
+                Icon::SkipBack,
+                p.can_prev.then(|| Message::Previous(bus.clone())),
+            ))
+            .child(play)
+            .child(side(
+                Icon::SkipForward,
+                p.can_next.then(|| Message::Next(bus.clone())),
+            )),
+    );
+    let art = art_pixmap(p, ART, ART_ROUND).map_or_else(
+        || {
+            // No cover: a quiet square with the music glyph (an empty grey square read as a
+            // picture that failed to load).
+            el().size(ART, ART)
+                .radius(ART_ROUND)
+                .fill(rgba(s.ink.scale_alpha(tok::FILL)))
+                .center()
+                .child(k::icon(Icon::Music, tok::ICON_HERO, s.ink_faint))
+        },
+        kestrel_ui::image,
+    );
+    parts.push((
+        "now",
+        row()
+            .w_full()
+            .gap(tok::XL)
+            .center_cross()
+            .child(art)
+            .child(meta),
+    ));
+    if let Some(block) = lyrics.then(|| lyrics_view(st, p, pos, s)).flatten() {
+        parts.push(("lyrics", block));
+    }
+    // The panel takes a deep tint of the artwork's own colour (right) into the panel's base
+    // (left); frosted, a soft wash over the real blur.
+    let tint = art_colour(p).map(|c| {
+        if crate::theme::glass() {
+            s.fade(c.scale_alpha(0.32))
+        } else {
+            s.fade(mix(c, s.base, 0.72))
+        }
+    });
+    let base = if crate::theme::glass() {
+        Color::TRANSPARENT
+    } else {
+        s.fade(s.base)
+    };
+    let mut root = col()
+        .w_full()
+        .padding(tok::PANEL_PAD, tok::PANEL_PAD)
+        .gap(tok::L)
+        .radius(tok::R_PANEL());
+    if let Some(deep) = tint {
+        root = root.fill(rgba(base)).gradient_across(rgba(deep));
+    }
+    root.children(parts.into_iter().map(|(key, e)| section(e, key)))
+}
+
+/// The synced lyrics under the song (Apple Music's and Spotify's): the line being sung, bright,
+/// and the next one, faint, in two fixed rows; when a line ends, the old one fades away
+/// upwards as the new one rises into its place (each row a whole: a row that changed its
+/// words in place had its wrapped lines slide over each other), so the words scroll as the
+/// song goes. Only for a
+/// song that has synced lyrics, once the position is known.
+fn lyrics_view(
+    st: &State,
+    p: &Player,
+    pos_us: i64,
+    s: crate::theme::Scheme,
+) -> Option<crate::ui::core::View> {
+    use crate::modules::kit::spring;
+    use crate::ui::core::{self as k};
+    use kestrel_ui::{Motion, col};
+    let (key, Some(Some(lines))) = st.lyrics.as_ref()? else {
+        return None;
+    };
+    if *key != song(p) || st.position.is_none() {
+        return None;
+    }
+    let ms = (pos_us / 1000).max(0) as u64;
+    let now = crate::services::lyrics::at(lines, ms);
+    // Before the first line, the first waits in the second row.
+    let first = now.unwrap_or(0);
+    let width = WIDTH - 2.0 * tok::PANEL_PAD;
+    // One line of words' height.
+    const LINE: f32 = text::BODY * 1.45;
+    let line = |i: usize, current: bool| {
+        // A pause in the song shows as a quiet dot, not an empty row; after the last line,
+        // nothing.
+        let words = lines.get(i).map_or(
+            "",
+            |(_, w)| {
+                if w.is_empty() { "\u{2022}" } else { w.as_str() }
+            },
+        );
+        // The line being sung wraps onto a second line rather than being cut; the next one
+        // shows how it starts.
+        let shown: Vec<String> = if current {
+            ui::two_lines(words, text::BODY, width)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        } else {
+            vec![ui::fit(words, text::BODY, width)]
+        };
+        let mut e = col()
+            // Keyed by its line alone: as the song goes on, the next line rises into the
+            // sung line's place and brightens (one element, gliding), instead of vanishing
+            // and coming back a moment later in the other row.
+            .key(format!("line-{i}"))
+            .w_full()
+            .h(if current { 2.0 * LINE } else { LINE })
+            .center()
+            .children(shown.into_iter().map(|t| {
+                k::label_w(
+                    t,
+                    text::BODY,
+                    if current { s.ink } else { s.ink_faint },
+                    theme::SEMIBOLD,
+                )
+            }))
+            .away(kestrel_ui::Away::FADE.rise(tok::S))
+            .exit(kestrel_ui::Away::FADE.rise(-tok::S));
+        if let Some(m) = spring(tok::SPRING_SNAP) {
+            let secs = |t: f32| std::time::Duration::from_secs_f32(crate::motion::secs(t));
+            e = e
+                .motion(m)
+                .tones(Motion::EaseOut(secs(tok::MORPH_IN)))
+                // The new next line waits until the risen one has left its row.
+                .enter(Motion::EaseOut(secs(tok::MORPH_IN)).after(secs(tok::MORPH_WAIT)))
+                .leave(Motion::EaseOut(secs(tok::MORPH_OUT)));
+        }
+        e
+    };
+    let rows: Vec<_> = match now {
+        Some(i) => vec![line(i, true), line(i + 1, false)],
+        None => vec![
+            col().key("before").w_full().h(text::BODY * 1.6),
+            line(first, false),
+        ],
+    };
+    Some(col().w_full().gap(tok::XXS).children(rows))
 }

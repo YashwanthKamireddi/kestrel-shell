@@ -74,11 +74,35 @@ async fn pacman_changed() {
     let _ = events.next().await;
 }
 
-/// The service's state stream: a snapshot on start and after every change.
+/// When this process started (the first look-up waits out its first minute).
+static STARTED: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+/// The last count, kept when nothing listens (the module taken off the bar): shown at once
+/// when it is put back.
+static KEPT: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
+
+/// Marks this process's start (call early: `stream`'s first wait counts from it).
+pub fn started() {
+    std::sync::LazyLock::force(&STARTED);
+}
+
+/// The service's state stream: a snapshot on start and after every change. The first look-up
+/// stays out of the shell's first minute (it asks the mirrors); started later (the module put
+/// on the bar), it looks at once, the last count shown meanwhile. It waited a minute every
+/// time it started, so the module came long after it was turned on (a report 2026-11-28).
 pub fn stream() -> impl Stream<Item = State> {
     crate::stream::channel(1, async |mut out| {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        let mut last: Option<State> = None;
+        let kept = KEPT.lock().ok().and_then(|k| *k);
+        if let Some(k) = kept
+            && out.send(k).await.is_err()
+        {
+            return;
+        }
+        let quiet = Duration::from_secs(60).saturating_sub(STARTED.elapsed());
+        if !quiet.is_zero() {
+            tokio::time::sleep(quiet).await;
+        }
+        let mut last: Option<State> = kept;
         loop {
             // Offline (or the mirrors unreachable) the count is unknown, not zero: the last one
             // stays and it is tried again in ten minutes.
@@ -92,6 +116,9 @@ pub fn stream() -> impl Stream<Item = State> {
             };
             if last != Some(s) {
                 last = Some(s);
+                if let Ok(mut k) = KEPT.lock() {
+                    *k = Some(s);
+                }
                 if out.send(s).await.is_err() {
                     return;
                 }
@@ -134,7 +161,7 @@ pub async fn firmware() -> Vec<Firmware> {
     const REQUIRE_AC: u64 = 1 << 3;
     const NEEDS_REBOOT: u64 = 1 << 8;
     type Dict = HashMap<String, OwnedValue>;
-    let Ok(c) = zbus::Connection::system().await else {
+    let Ok(c) = crate::dbus::connect(crate::dbus::Bus::System).await else {
         return Vec::new();
     };
     let Ok(fwupd) =

@@ -1,7 +1,52 @@
 //! OKLCH colour maths. OKLCH keeps lightness perceptually even, so every role in the scheme can
 //! be defined by a fixed lightness and a chroma, whatever hue the wallpaper brings.
 
-use iced::Color;
+/// A colour: straight (not premultiplied) sRGB components and alpha, each 0..1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Color {
+    pub const BLACK: Self = Self::from_rgb(0.0, 0.0, 0.0);
+    pub const TRANSPARENT: Self = Self::from_rgba(0.0, 0.0, 0.0, 0.0);
+    /// Night light's warm (a candle's ~1900 K), the one colour its controls show it in.
+    pub const WARM: Self = Self::from_rgb8(0xFF, 0xA8, 0x55);
+
+    #[must_use]
+    pub const fn from_rgb(r: f32, g: f32, b: f32) -> Self {
+        Self::from_rgba(r, g, b, 1.0)
+    }
+
+    #[must_use]
+    pub const fn from_rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+
+    #[must_use]
+    pub const fn from_rgb8(r: u8, g: u8, b: u8) -> Self {
+        Self::from_rgb(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0)
+    }
+
+    /// The same colour with its alpha multiplied by `k`.
+    #[must_use]
+    pub const fn scale_alpha(self, k: f32) -> Self {
+        Self {
+            a: self.a * k,
+            ..self
+        }
+    }
+
+    /// Its components as bytes, rounded.
+    #[must_use]
+    pub fn into_rgba8(self) -> [u8; 4] {
+        let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        [b(self.r), b(self.g), b(self.b), b(self.a)]
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Oklch {

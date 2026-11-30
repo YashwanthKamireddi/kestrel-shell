@@ -1,17 +1,17 @@
-//! Capture: a screenshot or a recording of a region, a window or the whole screen, now or
-//! after a few seconds. Opened with `kestrel toggle capture` (and the camera in the control
-//! centre). The panel closes first, so it is never in the picture; the tools are the same as
-//! the keyboard shortcuts' (hyprshot, wf-recorder), so kestrel's own "Screenshot copied" and
-//! recording pill follow as usual. A timer counts down where you can see it (the pop-up
+//! Capture: a screenshot or a recording of a region, a window or the whole screen, or the text
+//! in a part of the screen (Windows' Snipping Tool's text actions), now or after a few seconds.
+//! A recording can show the shortcuts pressed on screen (as macOS's screenshot options show
+//! mouse clicks: `shell::keys`). Opened with `kestrel toggle capture` (and the camera in the control
+//! centre). The panel closes first, so it is never in the picture; the captures are the same
+//! as the keyboard shortcuts' (`kestrel screenshot …`, `kestrel record …`), so kestrel's own
+//! "Screenshot copied" and recording pill follow as usual. A timer counts down where you can see it (the pop-up
 //! under the bar: 3, 2, 1, gone before the capture). Recordings take sound from nothing, the
 //! computer (what is playing) or the microphone, the same for a region, a window or the screen.
 
-use super::cx::Cx;
 use crate::theme::tok;
-use crate::theme::{self, Scheme, text};
-use crate::ui::{Icon, control, icon, label, label_w};
-use iced::widget::{Space, column, container, row};
-use iced::{Alignment, Element, Length, Task};
+use crate::theme::{self, text};
+use crate::ui::Icon;
+use kestrel_runtime::Task;
 
 pub const WIDTH: f32 = crate::theme::tok::PANEL_M;
 
@@ -33,10 +33,20 @@ pub enum Sound {
     Microphone,
 }
 
+/// What it takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Screenshot,
+    Record,
+    /// The text in a part of the screen, read and copied (`kestrel pick text`).
+    Text,
+}
+
 #[derive(Default)]
 pub struct State {
     pub what: What,
-    pub record: bool,
+    pub mode: Mode,
     /// Seconds to wait first.
     pub delay: u32,
     pub sound: Sound,
@@ -51,7 +61,7 @@ pub struct State {
 #[derive(Clone, Debug)]
 pub enum Message {
     What(What),
-    Record(bool),
+    Mode(Mode),
     Delay(u32),
     Sound(Sound),
     Go,
@@ -61,47 +71,29 @@ pub enum Message {
 
 type Act = super::action::Action<Message>;
 
-/// The shell command for a capture.
-fn command(st: &State) -> String {
-    let shots = "\"$(xdg-user-dir PICTURES)/Screenshots\"";
-    let videos = "\"$(xdg-user-dir VIDEOS)/Recordings\"";
-    let monitor = "\"$(hyprctl activeworkspace -j | jq -r '.monitor')\"";
-    let file = "Recording_$(date '+%Y-%m-%d_%H.%M.%S').mp4";
-    // The same sound for every kind (a whole-screen recording used to take the microphone and
-    // the others none).
-    let audio = match st.sound {
-        Sound::None => "",
-        Sound::Computer => " --audio=\"$(pactl get-default-sink).monitor\"",
-        Sound::Microphone => " --audio=\"$(pactl get-default-source)\"",
-    };
-    let run = if st.record {
-        match st.what {
-            What::Region => format!(
-                "mkdir -p {videos} && g=\"$(slurp)\" && wf-recorder{audio} -g \"$g\" -f {videos}/{file}"
-            ),
-            // The window under the pointer when it starts (slurp's window picking).
-            What::Window => format!(
-                "mkdir -p {videos} && g=\"$(hyprctl clients -j | jq -r '.[] | select(.workspace.id != -1) | \"\\(.at[0]),\\(.at[1]) \\(.size[0])x\\(.size[1])\"' | slurp -r)\" && wf-recorder{audio} -g \"$g\" -f {videos}/{file}"
-            ),
-            What::Screen => {
-                format!("mkdir -p {videos} && wf-recorder{audio} -o {monitor} -f {videos}/{file}")
-            }
-        }
-    } else {
-        let mode = match st.what {
-            What::Region => "region",
-            What::Window => "window",
-            What::Screen => "output -m active",
-        };
-        // Saved in Pictures/Screenshots and copied.
-        format!("mkdir -p {shots} && hyprshot -m {mode} -o {shots} --silent")
-    };
-    // A moment for the panel (or the countdown) to be gone from the screen.
-    format!("sleep 0.3 && {run}")
-}
-
+/// Takes the capture once Hyprland shows no kestrel panel any more (`Act::CloseThenCommand`:
+/// the capture panel, or the countdown's card where the bar has no island), so it is never in
+/// the picture. Kestrel's own (app/capture.rs): the whole screen at once, a region or a window
+/// chosen on the screen's frozen picture (`panels::picker`).
 fn run(st: &State) -> Act {
-    Act::Dispatch(crate::services::compositor::Action::Exec(command(st)))
+    let what = match st.what {
+        What::Region => "region",
+        What::Window => "window",
+        What::Screen => "screen",
+    };
+    let cmd = match st.mode {
+        Mode::Record => {
+            let sound = match st.sound {
+                Sound::None => "",
+                Sound::Computer => " sound",
+                Sound::Microphone => " mic",
+            };
+            format!("record {what}{sound}")
+        }
+        Mode::Screenshot => format!("screenshot {what}"),
+        Mode::Text => "pick text".to_string(),
+    };
+    Act::CloseThenCommand(cmd)
 }
 
 fn second(n: u32) -> Act {
@@ -113,20 +105,24 @@ fn second(n: u32) -> Act {
 
 /// The countdown's number, where the OSD shows.
 fn show_left(st: &State) -> Act {
-    let what = if st.record { "Recording" } else { "Screenshot" };
+    let what = match st.mode {
+        Mode::Record => "Recording",
+        Mode::Screenshot => "Screenshot",
+        Mode::Text => "Text",
+    };
     Act::Notice(Icon::Timer, format!("{what} in {}", st.left))
 }
 
 pub fn update(st: &mut State, m: Message) -> Act {
     match m {
         Message::What(w) => st.what = w,
-        Message::Record(r) => st.record = r,
+        Message::Mode(m) => st.mode = m,
         Message::Delay(d) => st.delay = d,
         Message::Sound(v) => st.sound = v,
         Message::Go => {
             st.countdown = st.countdown.wrapping_add(1);
             if st.delay == 0 {
-                return Act::Close.and(run(st));
+                return run(st);
             }
             st.left = st.delay;
             // The panel goes first (its closing must not hide the first number).
@@ -146,159 +142,175 @@ pub fn update(st: &mut State, m: Message) -> Act {
     Act::None
 }
 
-/// A big choice: icon over its name, the chosen one filled.
-fn choice<'a>(s: Scheme, i: Icon, name: &'a str, on: bool, m: Message) -> Element<'a, Message> {
-    control(
-        container(
-            column![
-                icon(i, tok::ICON_XL, if on { s.on_accent } else { s.ink }),
-                label(name, text::SMALL, if on { s.on_accent } else { s.ink }),
-            ]
-            .spacing(tok::S)
-            .align_x(Alignment::Center),
-        )
-        .center_x(Length::Fill),
-    )
-    .padding([tok::L, tok::NONE])
-    .width(Length::Fill)
-    .radius(tok::R_CARD())
-    .kind(
-        s,
-        if on {
-            crate::ui::control::Kind::Primary
-        } else {
-            crate::ui::control::Kind::Tonal
-        },
-    )
-    .no_press_scale()
-    .on_press(m)
-    .into()
-}
-
-/// A small choice in a row (the kind, the delay).
-fn chip<'a>(s: Scheme, name: String, on: bool, m: Message) -> Element<'a, Message> {
-    control(
-        container(label(
-            name,
-            text::SMALL,
-            if on { s.on_accent } else { s.ink },
-        ))
-        .center_x(Length::Fill),
-    )
-    .padding([tok::S, tok::NONE])
-    .width(Length::Fill)
-    .radius(tok::FULL)
-    .kind(
-        s,
-        if on {
-            crate::ui::control::Kind::Primary
-        } else {
-            crate::ui::control::Kind::Ghost
-        },
-    )
-    .no_press_scale()
-    .on_press(m)
-    .into()
-}
-
-pub fn view<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
-    let s = cx.scheme;
-    let kind = container(
-        row![
-            chip(s, "Screenshot".into(), !st.record, Message::Record(false)),
-            chip(s, "Record".into(), st.record, Message::Record(true)),
-        ]
-        .spacing(tok::XXS),
-    )
-    .padding(tok::XXS)
-    .style(move |_| container::Style {
-        background: Some(s.ink.scale_alpha(tok::TONAL * s.opacity).into()),
-        border: iced::Border::default().rounded(tok::FULL),
-        ..container::Style::default()
-    });
-    let what = row![
-        choice(
+/// The capture panel on kestrel's own core: the same kind, what, delay, sound and go, arriving
+/// in turn; Enter takes it (`key`, as the core passes on keys it does not use).
+pub fn core_view(app: &crate::app::App) -> crate::ui::core::View {
+    use crate::app::Message as App;
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, rgba, section, send};
+    use kestrel_ui::{col, el, row};
+    let st = &app.panels.capture;
+    let s = app.scheme;
+    let msg = |m: Message| App::Panel(super::Message::Capture(m));
+    let chip = |name: String, on: bool, m: Message| {
+        k::kind(
+            row()
+                .key(name.clone())
+                .grow()
+                .padding(tok::NONE, tok::S)
+                .center()
+                .radius(tok::FULL)
+                .child(k::label(name, text::SMALL, s.ink)),
             s,
+            if on { Kind::Chosen } else { Kind::Ghost },
+        )
+        .on_press(send(msg(m)))
+    };
+    let choice = |i: Icon, name: &str, on: bool, m: Message| {
+        k::kind(
+            col()
+                .key(name)
+                .grow()
+                .padding(tok::NONE, tok::L)
+                .gap(tok::S)
+                .center()
+                .radius(tok::R_CARD())
+                .child(k::icon(i, tok::ICON_XL, s.ink))
+                .child(k::label(name.to_string(), text::SMALL, s.ink)),
+            s,
+            if on { Kind::Chosen } else { Kind::Tonal },
+        )
+        .on_press(send(msg(m)))
+    };
+    let kind = row()
+        .w_full()
+        .padding(tok::XXS, tok::XXS)
+        .gap(tok::XXS)
+        .radius(tok::FULL)
+        .fill(rgba(s.ink.scale_alpha(tok::TONAL * s.opacity)))
+        .children(
+            [
+                (Mode::Screenshot, "Screenshot"),
+                (Mode::Record, "Record"),
+                (Mode::Text, "Text"),
+            ]
+            .map(|(m, name)| chip(name.into(), st.mode == m, Message::Mode(m))),
+        );
+    let what = row()
+        .w_full()
+        .gap(tok::M)
+        .child(choice(
             Icon::Crop,
             "Region",
             st.what == What::Region,
-            Message::What(What::Region)
-        ),
-        choice(
-            s,
+            Message::What(What::Region),
+        ))
+        .child(choice(
             Icon::AppWindow,
             "Window",
             st.what == What::Window,
-            Message::What(What::Window)
-        ),
-        choice(
-            s,
+            Message::What(What::Window),
+        ))
+        .child(choice(
             Icon::Monitor,
             "Screen",
             st.what == What::Screen,
-            Message::What(What::Screen)
-        ),
-    ]
-    .spacing(tok::M);
-    let mut delays = row![
-        icon(Icon::Timer, tok::ICON, s.ink_dim),
-        Space::new().width(tok::XS)
-    ]
-    .spacing(tok::XXS)
-    .align_y(Alignment::Center);
-    for d in [0u32, 3, 5, 10] {
-        delays = delays.push(chip(
-            s,
-            if d == 0 {
-                "Now".into()
-            } else {
-                format!("{d} s")
-            },
-            st.delay == d,
-            Message::Delay(d),
+            Message::What(What::Screen),
+        ));
+    let lead = |i: Icon| {
+        row()
+            .gap(tok::XXS)
+            .center_cross()
+            .child(k::icon(i, tok::ICON, s.ink_dim))
+            .child(el().w(tok::XS))
+    };
+    let delays = row()
+        .w_full()
+        .gap(tok::XXS)
+        .center_cross()
+        .child(lead(Icon::Timer))
+        .children([0u32, 3, 5, 10].map(|d| {
+            chip(
+                if d == 0 {
+                    "Now".into()
+                } else {
+                    format!("{d} s")
+                },
+                st.delay == d,
+                Message::Delay(d),
+            )
+        }));
+    // Text is read from a part of the screen, drawn over it next: no choice of what.
+    let mut parts = vec![("kind", kind)];
+    if st.mode != Mode::Text {
+        parts.push(("what", what));
+    }
+    parts.push(("delay", delays));
+    if st.mode == Mode::Record {
+        parts.push((
+            "sound",
+            row()
+                .w_full()
+                .gap(tok::XXS)
+                .center_cross()
+                .child(lead(Icon::Volume2))
+                .children(
+                    [
+                        (Sound::None, "No sound"),
+                        (Sound::Computer, "Computer"),
+                        (Sound::Microphone, "Microphone"),
+                    ]
+                    .map(|(v, name)| chip(name.into(), st.sound == v, Message::Sound(v))),
+                ),
         ));
     }
-    // Recording: where its sound comes from.
-    let sound = st.record.then(|| {
-        let mut r = row![
-            icon(Icon::Volume2, tok::ICON, s.ink_dim),
-            Space::new().width(tok::XS)
-        ]
-        .spacing(tok::XXS)
-        .align_y(Alignment::Center);
-        for (v, name) in [
-            (Sound::None, "No sound"),
-            (Sound::Computer, "Computer"),
-            (Sound::Microphone, "Microphone"),
-        ] {
-            r = r.push(chip(s, name.into(), st.sound == v, Message::Sound(v)));
-        }
-        r
-    });
-    let go = control(
-        container(label_w(
-            if st.record {
-                "Start recording"
-            } else {
-                "Take screenshot"
+    // A recording can show the shortcuts pressed (`shell::keys`), as macOS's screenshot
+    // options show mouse clicks; on until turned off here (or `kestrel keys`).
+    if st.mode == Mode::Record {
+        let on = app.keys_on;
+        parts.push((
+            "keys",
+            row()
+                .w_full()
+                .gap(tok::S)
+                .center_cross()
+                .child(lead(Icon::Keyboard))
+                .child(k::label(
+                    "Show shortcuts pressed".to_string(),
+                    text::SMALL,
+                    s.ink,
+                ))
+                .child(el().grow())
+                .child(k::switch(
+                    s,
+                    on,
+                    "keys-switch",
+                    send(App::Ipc("keys".into())),
+                )),
+        ));
+    }
+    let go = k::pill(
+        s,
+        row().grow().center().child(k::label_w(
+            match st.mode {
+                Mode::Record => "Start recording",
+                Mode::Screenshot => "Take screenshot",
+                Mode::Text => "Copy text",
             },
             text::BODY,
             s.on_accent,
             theme::SEMIBOLD,
-        ))
-        .center_x(Length::Fill),
+        )),
+        Kind::Primary,
     )
-    .pill(s, crate::ui::control::Pill::Primary)
-    .width(Length::Fill)
-    .on_press(Message::Go);
-    let mut body = column![kind, what, delays].spacing(tok::L);
-    if let Some(r) = sound {
-        body = body.push(r);
-    }
-    container(body.push(go).spacing(tok::L))
-        .padding(tok::PANEL_PAD)
-        .width(Length::Fill)
-        .into()
+    .w_full()
+    .on_press(send(msg(Message::Go)));
+    parts.push(("go", go));
+    col()
+        .w_full()
+        .padding(tok::PANEL_PAD, tok::PANEL_PAD)
+        .gap(tok::L)
+        .children(parts.into_iter().map(|(key, e)| section(e, key)))
 }
 
 /// Enter takes it; the rest is by pointer.
@@ -316,7 +328,7 @@ mod tests {
     /// How many captures an action starts, and whether it waits for another second.
     fn outcome(a: &Act) -> (usize, bool) {
         match a {
-            Act::Dispatch(_) => (1, false),
+            Act::Dispatch(_) | Act::CloseThen(_) | Act::CloseThenCommand(_) => (1, false),
             Act::Run(_) => (0, true),
             Act::Many(v) => v
                 .iter()

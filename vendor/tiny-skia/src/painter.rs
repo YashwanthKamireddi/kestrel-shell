@@ -375,7 +375,12 @@ impl PixmapMut<'_> {
             path
         };
 
-        if let Some(coverage) = treat_as_hairline(paint, stroke, transform) {
+        // kestrel patch: a rectangle-hinted mask (patch 21) has no pixels of its own, and the
+        // hairline stroker reads the mask's pixels: every stroke 1 px or thinner was masked away
+        // whole. With such a mask the stroke goes through the stroker and `fill_path`, which
+        // clips to the hint.
+        let hinted = mask.is_some_and(|m| m.rect_hint().is_some());
+        if let Some(coverage) = treat_as_hairline(paint, stroke, transform).filter(|_| !hinted) {
             let mut paint = paint.clone();
             if coverage == 1.0 {
                 // No changes to the `paint`.

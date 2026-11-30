@@ -3,17 +3,22 @@
 //! Along the bottom, the categories (as on macOS and Windows): a click jumps to one, and the
 //! one in view is marked as you scroll.
 
-use super::cx::Cx;
 use crate::theme::tok;
 use crate::theme::{self, text};
-use crate::ui::{self, control, label, label_w};
-use iced::widget::{column, container, mouse_area, row};
-use iced::{Alignment, Element, Length, Task};
+use crate::ui::{self};
+use kestrel_runtime::Task;
 
 const COLUMNS: usize = 10;
 const ROWS: usize = 6;
 const CELL: f32 = 50.0;
-pub const WIDTH: f32 = COLUMNS as f32 * (CELL + 4.0) + 24.0;
+/// Between cells, and the panel's sides: the sizes below are made of exactly what the view
+/// lays out (counted a gap after the last column and row too, so the grid sat 4 px left of
+/// the panel's middle with 4 px spare under it).
+const CELL_GAP: f32 = tok::XS;
+const SIDE: f32 = tok::L;
+pub const WIDTH: f32 = COLUMNS as f32 * CELL + (COLUMNS - 1) as f32 * CELL_GAP + 2.0 * SIDE;
+/// The grid's height: `ROWS` whole rows.
+const GRID_H: f32 = ROWS as f32 * CELL + (ROWS - 1) as f32 * CELL_GAP;
 const RECENT_MAX: usize = 30;
 
 const EMOJI: &str = include_str!("../../assets/emoji.txt");
@@ -72,20 +77,17 @@ pub enum Message {
 
 type Act = super::action::Action<Message>;
 
-pub(super) static INPUT_ID: std::sync::LazyLock<iced::widget::Id> =
-    std::sync::LazyLock::new(|| iced::widget::Id::new("emoji-input"));
-
 pub fn open(st: &mut State) -> Act {
     st.query.clear();
     st.selected = 0;
     st.top = 0;
     st.recent = crate::state::get(|s| s.emoji.recent.clone());
-    Act::Run(Task::Iced(iced::widget::focus(INPUT_ID.clone())))
+    Act::None
 }
 
 /// Reads the emoji font in the background (done at start: the first open read it on the UI
 /// thread, ~40 ms).
-pub fn warm<M: Send + 'static>() -> iced::Task<M> {
+pub fn warm<M: Send + 'static>() -> kestrel_runtime::Task<M> {
     Task::future(async {
         let _ = tokio::task::spawn_blocking(|| drawable().len()).await;
     })
@@ -200,8 +202,8 @@ pub fn update(st: &mut State, m: Message) -> Act {
                 st.selected = i;
                 st.scroll = 0.0;
             }
-            // The keyboard back on the search (a click on a tab left it on nothing).
-            return Act::Run(Task::Iced(iced::widget::focus(INPUT_ID.clone())));
+            // The keyboard stays in the search (a click elsewhere never takes it).
+            return Act::None;
         }
         Message::Pick(i) => {
             let Some((e, _)) = shown(st).get(i).copied() else {
@@ -244,112 +246,121 @@ pub fn key(st: &mut State, k: super::Key) -> Act {
     Act::None
 }
 
-pub fn view<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
-    let s = cx.scheme;
+/// The emoji picker on kestrel's own core: the search field (typing filters at once), the grid
+/// a page at a time (the wheel and the keys move it, as `view`), the name of the marked one and
+/// the categories.
+pub fn core_view(app: &crate::app::App) -> crate::ui::core::View {
+    use crate::app::Message as App;
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, section, send};
+    use kestrel_ui::{TextRun, col, el, row};
+    let st = &app.panels.emoji;
+    let s = app.scheme;
+    let msg = |m: Message| App::Panel(super::Message::Emoji(m));
     let list = shown(st);
-    let field = ui::search_field(
+    let twemoji = |e: &str, px: f32| {
+        let mut run = TextRun::new(e.to_string(), px, 400);
+        run.family = Some("Twemoji".into());
+        kestrel_ui::text(run, k::rgba(s.ink))
+    };
+    let field = k::search_field(
         s,
         "Search emoji",
         &st.query,
-        INPUT_ID.clone(),
-        Message::Query,
-        Some(Message::Pick(st.selected)),
+        move |o, q| o.messages.push(msg(Message::Query(q))),
+        Some(msg(Message::Pick(st.selected))),
     );
-
-    let grid_h = ROWS as f32 * (CELL + 4.0);
-    let mut grid = column![].spacing(tok::XS);
-    for r in st.top..st.top + ROWS {
-        let mut line = row![].spacing(tok::XS);
-        for c in 0..COLUMNS {
-            let i = r * COLUMNS + c;
-            let Some((e, _)) = list.get(i) else {
-                break;
-            };
-            let selected = i == st.selected;
-            line = line.push(
-                control(
-                    container(
-                        label(e.to_string(), 26.0, s.ink).font(iced::Font::with_name("Twemoji")),
-                    )
-                    .center(CELL),
-                )
-                .radius(tok::R_ROW())
-                .kind(
-                    s,
-                    if selected {
-                        crate::ui::control::Kind::Chosen
-                    } else {
-                        crate::ui::control::Kind::Ghost
-                    },
-                )
-                .on_enter(Message::Hover(i))
-                .on_press(Message::Pick(i)),
-            );
-        }
-        grid = grid.push(line);
-    }
-    let body: Element<'_, Message> = if list.is_empty() {
+    let body = if list.is_empty() {
         // Nothing found: said where the grid would be.
-        crate::ui::empty_reason(s, format!("No emoji for “{}”", st.query.trim()), grid_h)
+        col()
+            .w_full()
+            .h(GRID_H)
+            .center_cross()
+            .child(el().h(2.0 * tok::XXXL))
+            .child(k::label(
+                format!("No emoji for “{}”", st.query.trim()),
+                text::BODY,
+                s.ink_dim,
+            ))
     } else {
-        mouse_area(container(grid).height(grid_h))
-            .on_scroll(|d| {
-                Message::Scroll(match d {
-                    iced::mouse::ScrollDelta::Lines { y, .. } => y,
-                    iced::mouse::ScrollDelta::Pixels { y, .. } => y / CELL,
-                })
+        col()
+            .w_full()
+            .h(GRID_H)
+            .gap(CELL_GAP)
+            .children((st.top..st.top + ROWS).map(|r| {
+                row().gap(CELL_GAP).children((0..COLUMNS).filter_map(|c| {
+                    let i = r * COLUMNS + c;
+                    let (e, _) = list.get(i)?;
+                    Some(
+                        k::kind(
+                            el().size(CELL, CELL)
+                                .center()
+                                .radius(tok::R_ROW())
+                                .child(twemoji(e, 26.0)),
+                            s,
+                            if i == st.selected {
+                                Kind::Chosen
+                            } else {
+                                Kind::Ghost
+                            },
+                        )
+                        .on_hover(send(msg(Message::Hover(i))))
+                        .on_press(send(msg(Message::Pick(i)))),
+                    )
+                }))
+            }))
+            .on_scroll(move |o, w| {
+                let rows = match w {
+                    kestrel_ui::Wheel::Lines(y) => y,
+                    kestrel_ui::Wheel::Pixels(y) => y / CELL,
+                };
+                o.messages.push(msg(Message::Scroll(rows)));
             })
-            .into()
     };
     let name = list
         .get(st.selected)
         .map(|(_, n)| n.to_string())
         .unwrap_or_default();
-    let mut footer = row![
-        label_w(
+    let mut footer = row()
+        .w_full()
+        .padding(tok::S, tok::NONE)
+        .gap(tok::XXS)
+        .center_cross()
+        .child(el().grow().child(k::label_w(
             ui::fit(&name, text::SMALL, 190.0),
             text::SMALL,
             s.ink,
-            theme::MEDIUM
-        )
-        .width(Length::Fill)
-    ]
-    .spacing(tok::XXS)
-    .align_y(Alignment::Center);
-    // The categories, while browsing (a search shows only matches). The one in view is marked.
+            theme::MEDIUM,
+        )));
+    // The categories, while browsing; the one in view marked.
     if st.query.trim().is_empty() && !list.is_empty() {
         let recents = recent_count(st);
-        // The selection's (categories do not start on a new row, so the first emoji in view
-        // can still be the one before's).
         let here = if st.selected < recents {
             None
         } else {
             list.get(st.selected).map(|(e, _)| group_of(e))
         };
-        let tab = |glyph: &'static str, on: bool, m: Option<usize>| {
-            control(
-                container(label(glyph, 16.0, s.ink).font(iced::Font::with_name("Twemoji")))
-                    .center(30),
-            )
-            .radius(tok::R_CONTROL())
-            .kind(
+        let tab = |glyph: &str, on: bool, m: Option<usize>| {
+            k::kind(
+                el().size(30.0, 30.0)
+                    .center()
+                    .radius(tok::R_CONTROL())
+                    .child(twemoji(glyph, 16.0)),
                 s,
-                if on {
-                    crate::ui::control::Kind::Chosen
-                } else {
-                    crate::ui::control::Kind::Ghost
-                },
+                if on { Kind::Chosen } else { Kind::Ghost },
             )
-            .on_press(Message::Jump(m))
+            .on_press(send(msg(Message::Jump(m))))
         };
         if recents > 0 {
-            footer = footer.push(tab("🕘", here.is_none(), None));
+            footer = footer.child(tab("🕘", here.is_none(), None));
         }
         for (g, (_, glyph, _)) in GROUPS.iter().enumerate() {
-            footer = footer.push(tab(glyph, here == Some(g), Some(g)));
+            footer = footer.child(tab(glyph, here == Some(g), Some(g)));
         }
     }
-    container(column![field, body, container(footer).padding([tok::NONE, tok::S])].spacing(tok::L))
-        .padding(tok::L)
-        .into()
+    col().w_full().padding(SIDE, SIDE).gap(tok::L).children(
+        [("field", field), ("grid", body), ("footer", footer)]
+            .into_iter()
+            .map(|(key, e)| section(e, key)),
+    )
 }

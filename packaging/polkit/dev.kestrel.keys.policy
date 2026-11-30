@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- kestrel's shortcuts on screen (`kestrel keys`): its helper reads the keyboards, which only
+     root may (Wayland gives keys to the focused window alone), and passes on only shortcuts.
+     Only the user at the machine may start it, and only this one program with this one
+     argument. -->
+<policyconfig>
+  <vendor>kestrel</vendor>
+  <action id="dev.kestrel.keys">
+    <description>Show the shortcuts you press on screen</description>
+    <message>Showing your shortcuts on screen needs to read the keyboard</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/kestrel</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">keys-helper</annotate>
+  </action>
+</policyconfig>

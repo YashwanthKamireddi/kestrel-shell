@@ -66,16 +66,10 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn write_whole(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("kestrel-new");
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(tmp, path)
-}
-
 fn save(ix: &Index) {
     let r = std::fs::create_dir_all(dir()).and_then(|()| {
         let json = serde_json::to_vec(ix).map_err(std::io::Error::other)?;
-        write_whole(&dir().join("index.json"), &json)
+        crate::files::write_atomic(&dir().join("index.json"), &json)
     });
     if let Err(e) = r {
         log::warn!("clipboard history: {e}");
@@ -150,7 +144,9 @@ pub fn add(mime: &str, data: &[u8], size: Option<(u32, u32)>) -> Option<Entry> {
         let id = ix.next.max(1);
         ix.next = id + 1;
         let file = dir().join(id.to_string());
-        if let Err(e) = std::fs::create_dir_all(dir()).and_then(|()| write_whole(&file, data)) {
+        if let Err(e) =
+            std::fs::create_dir_all(dir()).and_then(|()| crate::files::write_atomic(&file, data))
+        {
             log::warn!("clipboard history: {e}");
             return None;
         }
@@ -186,6 +182,19 @@ pub fn list() -> Vec<Entry> {
 /// An entry's content.
 pub fn data(id: u64) -> Option<Vec<u8>> {
     std::fs::read(dir().join(id.to_string())).ok()
+}
+
+/// At most the first `max` bytes of an entry's content (a preview: a copied 100 MB log was
+/// read whole to show its first lines).
+pub fn head(id: u64, max: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    std::fs::File::open(dir().join(id.to_string()))
+        .ok()?
+        .take(max as u64)
+        .read_to_end(&mut out)
+        .ok()?;
+    Some(out)
 }
 
 /// The file holding an entry's content (an image, for drawing it).
@@ -302,7 +311,7 @@ pub fn import_cliphist(pins: &[String]) {
             }
             let id = ix.next.max(1);
             ix.next = id + 1;
-            if write_whole(&dir().join(id.to_string()), &data).is_err() {
+            if crate::files::write_atomic(&dir().join(id.to_string()), &data).is_err() {
                 continue;
             }
             let is_image = mime.starts_with("image/");

@@ -4,11 +4,10 @@
 //! Glyphs render like text, so they stay crisp and evenly sized. Kept under kestrel's own names
 //! (wifi, battery-frame-3, …) for code and Lua.
 
-use iced::Font;
-
 /// The embedded icon font.
 pub const BYTES: &[u8] = include_bytes!("../../assets/fonts/kestrel-icons.ttf");
-pub const FONT: Font = Font::with_name("kestrel Icons");
+/// Its family name (text asks for it by name).
+pub const FAMILY: &str = "kestrel Icons";
 
 macro_rules! icons {
     ($($variant:ident => $name:literal, $glyph:literal,)*) => {
@@ -21,6 +20,7 @@ macro_rules! icons {
 icons! {
     Activity => "activity", '\u{f190}',
     Air => "air", '\u{efd8}',
+    Alarm => "alarm", '\u{e855}',
     AppWindow => "app-window", '\u{e069}',
     ArrowDownToLine => "arrow-down-to-line", '\u{f090}',
     ArrowLeft => "arrow-left", '\u{e5c4}',
@@ -90,6 +90,7 @@ icons! {
     HardDrive => "hard-drive", '\u{f80e}',
     Headphones => "headphones", '\u{f01f}',
     House => "house", '\u{e9b2}',
+    Hourglass => "hourglass", '\u{ea5c}',
     Humidity => "humidity", '\u{f87e}',
     Image => "image", '\u{e3f4}',
     Keyboard => "keyboard", '\u{e312}',
@@ -110,6 +111,7 @@ icons! {
     Network => "network", '\u{eb2f}',
     Package => "package", '\u{f569}',
     Pause => "pause", '\u{e034}',
+    Pipette => "pipette", '\u{e3b8}',
     Pin => "pin", '\u{f027}',
     PinOff => "pin-off", '\u{e6f9}',
     Play => "play", '\u{e037}',
@@ -127,10 +129,15 @@ icons! {
     Info => "info", '\u{e88e}',
     Plus => "plus", '\u{e145}',
     Plane => "plane", '\u{e539}',
+    Upload => "upload", '\u{f09b}',
     Usb => "usb", '\u{e1e0}',
     Crop => "crop", '\u{f7d2}',
     Cube => "cube", '\u{f720}',
     Eject => "eject", '\u{e8fb}',
+    Trash => "trash", '\u{e92e}',
+    Pencil => "pencil", '\u{f097}',
+    Copy => "copy", '\u{e14d}',
+    List => "list", '\u{e8ef}',
     User => "user", '\u{f20b}',
     Accessibility => "accessibility", '\u{e92c}',
     Shield => "shield", '\u{e9e0}',
@@ -165,6 +172,11 @@ icons! {
     WifiLow => "wifi-low", '\u{ebe4}',
     WifiOff => "wifi-off", '\u{e648}',
     WifiZero => "wifi-zero", '\u{f0b0}',
+    Ban => "ban", '\u{f08c}',
+    Fullscreen => "fullscreen", '\u{e5d0}',
+    FullscreenExit => "fullscreen-exit", '\u{e5d1}',
+    Move => "move", '\u{f1ff}',
+    PictureInPicture => "picture-in-picture", '\u{e8aa}',
     X => "x", '\u{e5cd}',
     Zap => "zap", '\u{ea0b}',
 }

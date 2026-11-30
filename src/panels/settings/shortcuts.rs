@@ -3,23 +3,6 @@
 use super::*;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
-
-/// Keys ("SUPER + SHIFT + T") as chips.
-pub(super) fn key_chips<'a>(s: Scheme, keys: &str) -> Element<'a, Message> {
-    let mut r = row![].spacing(tok::XS).align_y(Alignment::Center);
-    for k in keys.split('+').map(str::trim) {
-        let shown = match k {
-            "SUPER" => "Super".to_string(),
-            "CTRL" => "Ctrl".to_string(),
-            "ALT" => "Alt".to_string(),
-            "SHIFT" => "Shift".to_string(),
-            k => k.to_string(),
-        };
-        r = r.push(crate::ui::keycap(s, shown));
-    }
-    r.into()
-}
 
 /// The bind using these keys already, if any ("Window: Close").
 pub(super) fn taken_by<'a>(st: &'a State, keys: &str) -> Option<&'a str> {
@@ -41,42 +24,43 @@ pub(super) fn taken_by<'a>(st: &'a State, keys: &str) -> Option<&'a str> {
     })
 }
 
-pub(super) fn shortcuts_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// The page on kestrel's own core.
+pub(super) fn shortcuts_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{
+        app, button, button_ink, button_maybe, group, key_chips, plain_row, remove_button, row_of,
+        send,
+    };
+    use crate::ui::control::Kind;
+    use crate::ui::core::{kind, label};
+    use kestrel_ui::{col, el, row};
     let s = cx.scheme;
-    let mut out: Vec<Element<'_, Message>> = Vec::new();
+    let mut out = Vec::new();
     // Making one: record the keys, name it, say what it runs.
-    let rec: Element<'_, Message> = if st.recording {
-        control(label("Press the keys…", text::SMALL, s.on_accent))
-            .pill(s, crate::ui::control::Pill::Primary)
-            .on_press(Message::Record(false))
-            .into()
+    let rec = if st.recording {
+        button(s, "Press the keys…", Kind::Primary, Message::Record(false))
     } else {
         match &st.new_keys {
-            Some(k) => control(key_chips(s, k))
-                .padding([tok::XS, tok::M])
-                .radius(tok::FULL)
-                .kind(s, crate::ui::control::Kind::Ghost)
-                .on_press(Message::Record(true))
-                .into(),
-            None => control(label("Record keys", text::SMALL, s.ink))
-                .pill(s, crate::ui::control::Pill::Plain)
-                .on_press(Message::Record(true))
-                .into(),
+            Some(k) => kind(
+                el().padding(tok::M, tok::XS)
+                    .radius(tok::FULL)
+                    .child(key_chips(s, k)),
+                s,
+                Kind::Ghost,
+            )
+            .on_press(send(Message::Record(true))),
+            None => button_ink(s, "Record keys", s.ink, Message::Record(true)),
         }
     };
-    let field = |id: &'static str, ph: &'static str, v: &str, on: fn(String) -> Message| {
-        container(
-            text_input(ph, v)
-                .id(iced::widget::Id::new(id))
-                .on_input(on)
-                .on_submit(Message::AddShortcut)
-                .padding([tok::S, tok::L])
-                .size(text::BODY)
-                .font(theme::FONT)
-                .width(320)
-                .style(crate::ui::input_style(s)),
-        )
-        .style(move |_| ui::field_style(s))
+    let field = |ph: &'static str, v: &str, on: fn(String) -> Message| {
+        el().w(320.0).child(crate::ui::core::input(
+            s,
+            ph,
+            v,
+            false,
+            move |o, t| o.messages.push(app(on(t))),
+            Some(app(Message::AddShortcut)),
+            false,
+        ))
     };
     let conflict = st.new_keys.as_deref().and_then(|k| taken_by(st, k));
     let can_add = st.new_keys.is_some() && !st.new_command.trim().is_empty() && conflict.is_none();
@@ -86,68 +70,58 @@ pub(super) fn shortcuts_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, 
             s,
             "Name",
             None,
-            field("sc-name", "Name", &st.new_name, Message::NewName).into(),
+            field("Name", &st.new_name, Message::NewName),
         ),
         row_of(
             s,
             "Command",
             None,
-            field(
-                "sc-command",
-                "Command",
-                &st.new_command,
-                Message::NewCommand,
-            )
-            .into(),
+            field("Command", &st.new_command, Message::NewCommand),
         ),
     ];
     if let Some(c) = conflict {
-        make.push(Some(
-            container(label(format!("Used by {c}"), text::SMALL, s.bad))
-                .padding([tok::NONE, tok::XL])
-                .into(),
-        ));
+        make.push(Some(el().padding(tok::XL, tok::NONE).child(label(
+            format!("Used by {c}"),
+            text::SMALL,
+            s.bad,
+        ))));
     }
     make.push(row_of(
         s,
         "",
         None,
-        ui::button(
+        button_maybe(
             s,
             "Add",
-            crate::ui::control::Pill::Primary,
-            can_add.then(|| Message::AddShortcut),
-        )
-        .into(),
+            Kind::Primary,
+            can_add.then_some(Message::AddShortcut),
+        ),
     ));
     out.extend(group(s, Some("New shortcut"), make));
-    // Added here: each removable.
     let mine = st
         .custom
         .iter()
         .map(|c| {
             Some(
-                container(
-                    row![
-                        column![
-                            label(c.name.clone(), text::BODY, s.ink),
-                            label(c.command.clone(), text::CAPTION, s.ink_dim)
-                        ]
-                        .spacing(tok::HAIR)
-                        .width(Length::Fill),
-                        key_chips(s, &c.keys),
-                        crate::ui::remove_button(s, Message::RemoveShortcut(c.keys.clone())),
-                    ]
-                    .spacing(tok::L)
-                    .align_y(Alignment::Center),
-                )
-                .padding([tok::M, tok::XL])
-                .into(),
+                row()
+                    .key(c.keys.clone())
+                    .w_full()
+                    .padding(tok::XL, tok::M)
+                    .gap(tok::L)
+                    .center_cross()
+                    .child(
+                        col()
+                            .grow()
+                            .gap(tok::HAIR)
+                            .child(label(c.name.clone(), text::BODY, s.ink))
+                            .child(label(c.command.clone(), text::CAPTION, s.ink_dim)),
+                    )
+                    .child(key_chips(s, &c.keys))
+                    .child(remove_button(s, Message::RemoveShortcut(c.keys.clone()))),
             )
         })
         .collect();
     out.extend(group(s, Some("Yours"), mine));
-    // Every shortcut there is, by category.
     for (cat, binds) in &st.binds {
         if cat == "Custom" {
             continue;
@@ -157,33 +131,34 @@ pub(super) fn shortcuts_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, 
             .filter(|b| matches(&b.what) || matches(cat))
             .map(|b| {
                 let keys = b.keys.join(" + ");
-                // A click on the keys records new ones for it.
                 let waiting = st.recording && st.rebinding.as_deref() == Some(keys.as_str());
-                let keys_el: Element<'_, Message> = if waiting {
-                    control(label("Press the new keys…", text::SMALL, s.on_accent))
-                        .pill(s, crate::ui::control::Pill::Primary)
-                        .on_press(Message::Record(false))
-                        .into()
+                let keys_el = if waiting {
+                    button(
+                        s,
+                        "Press the new keys…",
+                        Kind::Primary,
+                        Message::Record(false),
+                    )
                 } else {
-                    control(key_chips(s, &keys))
-                        .padding([tok::XXS, tok::S])
-                        .radius(tok::FULL)
-                        .kind(s, crate::ui::control::Kind::Ghost)
-                        .on_press(Message::Rebind(keys.clone()))
-                        .into()
+                    kind(
+                        el().padding(tok::S, tok::XXS)
+                            .radius(tok::FULL)
+                            .child(key_chips(s, &keys)),
+                        s,
+                        Kind::Ghost,
+                    )
+                    .on_press(send(Message::Rebind(keys.clone())))
                 };
                 Some(
-                    container(
-                        row![
-                            label(b.what.clone(), text::BODY, s.ink).width(Length::Fill),
-                            keys_el,
-                        ]
-                        .align_y(Alignment::Center),
+                    plain_row(
+                        row()
+                            .w_full()
+                            .center_cross()
+                            .child(el().grow().child(label(b.what.clone(), text::BODY, s.ink)))
+                            .child(keys_el),
+                        40.0,
                     )
-                    .padding([tok::NONE, tok::XL])
-                    .height(40)
-                    .align_y(Alignment::Center)
-                    .into(),
+                    .key(format!("{cat}-{keys}")),
                 )
             })
             .collect();

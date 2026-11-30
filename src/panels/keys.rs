@@ -1,13 +1,10 @@
 //! Keybind cheatsheet, read live from Hyprland: every bind that has a description, grouped by
 //! the text before the first ":" in it.
 
-use super::cx::Cx;
 use crate::services::hyprland;
 use crate::theme::tok;
 use crate::theme::{self, text};
-use crate::ui::{label, label_w};
-use iced::widget::{column, container, row, scrollable};
-use iced::{Alignment, Element, Length, Task};
+use kestrel_runtime::Task;
 
 pub use crate::services::hyprland::Bind;
 
@@ -21,34 +18,7 @@ pub enum Message {
     Loaded(Vec<(String, Vec<Bind>)>),
 }
 
-static LIST_ID: std::sync::LazyLock<iced::widget::Id> =
-    std::sync::LazyLock::new(|| iced::widget::Id::new("keys-list"));
-
-/// The arrows and Page Up / Down scroll the sheet; Home and End go to its ends.
 type Act = super::action::Action<Message>;
-
-pub fn key(k: super::Key) -> Act {
-    use super::Key;
-    use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
-    let by = |y: f32| {
-        Task::Iced(iced::widget::scroll_by(
-            LIST_ID.clone(),
-            AbsoluteOffset { x: 0.0, y },
-        ))
-    };
-    match k {
-        Key::Down => Act::Run(by(60.0)),
-        Key::Up => Act::Run(by(-60.0)),
-        Key::PageDown | Key::Space => Act::Run(by(320.0)),
-        Key::PageUp => Act::Run(by(-320.0)),
-        Key::Home => Act::Run(Task::Iced(iced::widget::snap_to(
-            LIST_ID.clone(),
-            RelativeOffset { x: 0.0, y: 0.0 },
-        ))),
-        Key::End => Act::Run(Task::Iced(iced::widget::snap_to_end(LIST_ID.clone()))),
-        _ => Act::None,
-    }
-}
 
 pub fn open() -> Act {
     Act::Run(Task::perform(hyprland::binds(), Message::Loaded))
@@ -63,72 +33,81 @@ pub fn update(st: &mut State, m: Message) -> Act {
 /// The list's most height before it scrolls (a 1080 p screen less the bar and margins).
 const MAX_LIST_H: f32 = 900.0;
 
-pub fn view<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
-    let s = cx.scheme;
-    let header = label_w("Keyboard shortcuts", text::HEADING, s.ink, theme::SEMIBOLD);
-    // Not read yet, or no bindings found: says which (a box with a lone icon said nothing).
-    let Some(groups) = st.groups.as_ref().filter(|g| !g.is_empty()) else {
-        let why = if st.groups.is_none() {
-            "Reading your shortcuts…"
-        } else {
-            "No shortcuts found in the Hyprland configuration."
-        };
-        return container(
-            column![header, crate::ui::empty_reason(s, why.into(), 80.0)].spacing(tok::L),
-        )
-        .padding(tok::L)
-        .into();
-    };
-    // Two columns, filled group by group, balancing by row count.
-    let mut cols: [Vec<Element<'_, Message>>; 2] = [Vec::new(), Vec::new()];
-    let mut heights = [0usize; 2];
-    for (name, binds) in groups {
-        let c = usize::from(heights[1] < heights[0]);
-        heights[c] += binds.len() + 2;
-        let mut g =
-            column![label_w(name.clone(), text::SMALL, s.accent, theme::MEDIUM)].spacing(tok::S);
-        for b in binds {
-            let keys = row(b.keys.iter().map(|k| crate::ui::keycap(s, k.clone()))).spacing(tok::XS);
-            g = g.push(
-                row![
-                    label(crate::ui::ellipsize(&b.what, 44), text::SMALL, s.ink_dim)
-                        .width(Length::Fill),
-                    keys,
-                ]
-                .spacing(tok::M)
-                .align_y(Alignment::Center),
-            );
-        }
-        cols[c].push(g.into());
-    }
-    let [a, b] = cols;
-    let body = row![
-        column(a).spacing(tok::XL).width(Length::Fill),
-        column(b).spacing(tok::XL).width(Length::Fill),
-    ]
-    .spacing(tok::XXXL);
-    container(
-        column![
-            header,
-            // As tall as all the shortcuts (a fixed box hid the rest below with nothing to say
-            // so); it scrolls only when they don't fit on the screen.
-            container(crate::ui::smooth(
-                scrollable(body)
-                    .id(LIST_ID.clone())
-                    .height(Length::Shrink)
-                    .direction(scrollable::Direction::Vertical(
-                        scrollable::Scrollbar::new().width(0).scroller_width(0),
+/// The shortcuts sheet on kestrel's own core: the header, then the groups in two balanced
+/// columns in a list that scrolls (wheel, arrows, Page Up/Down, Home/End) when taller than the
+/// screen allows.
+pub fn core_view(app: &crate::app::App) -> crate::ui::core::View {
+    use crate::ui::core::{self as k, section};
+    use kestrel_ui::{col, el, row};
+    let st = &app.panels.keys;
+    let s = app.scheme;
+    let header = k::panel_header(s, "Keyboard shortcuts", tok::NONE, []);
+    let body = match st.groups.as_ref().filter(|g| !g.is_empty()) {
+        // Not read yet, or none found: says which.
+        // Read at start (`app::boot`), so not read yet is only a first moment: nothing shown
+        // then (no loading words); none found says why.
+        None if st.groups.is_none() => el().w_full().h(80.0),
+        None => col()
+            .w_full()
+            .h(80.0)
+            .center_cross()
+            .child(el().h(2.0 * tok::XXXL))
+            .child(k::label(
+                "No shortcuts found in the Hyprland configuration.",
+                text::BODY,
+                s.ink_dim,
+            )),
+        Some(groups) => {
+            // Two columns, filled group by group, balancing by row count.
+            let mut cols: [Vec<k::View>; 2] = [Vec::new(), Vec::new()];
+            let mut heights = [0usize; 2];
+            for (name, binds) in groups {
+                let c = usize::from(heights[1] < heights[0]);
+                heights[c] += binds.len() + 2;
+                let g = col()
+                    .w_full()
+                    .gap(tok::S)
+                    .child(k::label_w(
+                        name.clone(),
+                        text::SMALL,
+                        s.accent,
+                        theme::MEDIUM,
                     ))
-            ))
-            .max_height(MAX_LIST_H),
-        ]
-        .spacing(tok::L),
-    )
-    .padding(iced::Padding {
-        top: tok::L,
-        right: tok::XL,
-        bottom: tok::L,
-        left: tok::XL,
-    })
-    .into()
+                    .children(binds.iter().map(|b| {
+                        row()
+                            .w_full()
+                            .gap(tok::M)
+                            .center_cross()
+                            .child(el().grow().child(k::label(
+                                crate::ui::ellipsize(&b.what, 44),
+                                text::SMALL,
+                                s.ink_dim,
+                            )))
+                            .child(
+                                row()
+                                    .gap(tok::XS)
+                                    .children(b.keys.iter().map(|key| k::keycap(s, key.clone()))),
+                            )
+                    }));
+                cols[c].push(g);
+            }
+            let [a, b] = cols;
+            // The whole sheet's height, scrolling only when it doesn't fit on the screen.
+            el().w_full().scroll(MAX_LIST_H).child(
+                row()
+                    .key("sheet")
+                    .w_full()
+                    .gap(tok::XXXL)
+                    .glide(crate::ui::core::scroll_motion())
+                    .child(col().grow().gap(tok::XL).children(a))
+                    .child(col().grow().gap(tok::XL).children(b)),
+            )
+        }
+    };
+    col()
+        .w_full()
+        .padding(tok::PANEL_PAD, tok::PANEL_PAD)
+        .gap(tok::L)
+        .child(section(header, "header"))
+        .child(section(body, "body"))
 }

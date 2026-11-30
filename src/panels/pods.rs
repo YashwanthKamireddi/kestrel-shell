@@ -1,14 +1,12 @@
 //! AirPods, opened from their circle in the bar: each bud's and the case's charge, and a way
 //! to disconnect.
 
-use super::cx::Cx;
 use crate::services::airpods::Charge;
 use crate::services::bluetooth;
+use crate::theme::Color;
 use crate::theme::tok;
 use crate::theme::{self, Scheme, text};
-use crate::ui::{self, Icon, control, icon, label, label_w};
-use iced::widget::{Space, column, container, row, stack};
-use iced::{Alignment, Color, Element, Length};
+use crate::ui::{self, Icon};
 
 pub const WIDTH: f32 = crate::theme::tok::PANEL_S;
 
@@ -45,135 +43,158 @@ pub fn update(m: Message) -> super::action::Action<Message> {
     })
 }
 
-pub fn view<'a>(cx: &Cx<'a>) -> Element<'a, Message> {
+/// The AirPods panel on kestrel's own core: the header, then each part's charge, arriving in
+/// turn.
+pub fn core_view(app: &crate::app::App) -> crate::ui::core::View {
+    use crate::app::Message as App;
+    use crate::ui::core::{self as k, section, send};
+    use kestrel_ui::{col, el};
+    let (_, cx) = super::cx::of(app);
     let s = cx.scheme;
+    let pods_msg = |m: Message| App::Panel(super::Message::Pods(m));
     let name = device(cx.bt).map_or("AirPods", |d| d.name.as_str());
-    let disconnect = device(cx.bt).map(|d| Message::Disconnect(d.path.clone()));
-    let header = row![
-        column![
-            label_w(
-                ui::fit(name, text::TITLE, 200.0),
-                text::TITLE,
-                s.ink,
-                theme::SEMIBOLD
-            ),
-            {
-                // Why a disconnect failed, when it did (said, not left to guess).
-                let failed = device(cx.bt).and_then(|d| {
-                    cx.device_error
-                        .filter(|(p, _)| *p == d.path)
-                        .map(|(_, why)| why.clone())
-                });
-                match failed {
-                    Some(why) => label(why, text::CAPTION, s.bad),
-                    None => label(
-                        if device(cx.bt).is_some_and(|d| cx.in_progress(&d.path) == Some(false)) {
-                            "Disconnecting…"
-                        } else {
-                            "Connected"
-                        },
-                        text::CAPTION,
-                        s.ink_dim,
-                    ),
-                }
+    let failed = device(cx.bt).and_then(|d| {
+        cx.device_error
+            .filter(|(p, _)| *p == d.path)
+            .map(|(_, why)| why.clone())
+    });
+    let status = match failed {
+        // Why a disconnect failed, when it did (said, not left to guess).
+        Some(why) => k::label(why, text::CAPTION, s.bad),
+        None => k::label(
+            if device(cx.bt).is_some_and(|d| cx.in_progress(&d.path) == Some(false)) {
+                "Disconnecting…"
+            } else {
+                "Connected"
             },
-        ]
-        .spacing(tok::HAIR)
-        .width(Length::Fill),
-        control(label("Disconnect", text::CAPTION, s.ink))
-            .pill(s, crate::ui::control::Pill::Plain)
-            .on_press_maybe(disconnect),
-    ]
-    .spacing(tok::L)
-    .align_y(Alignment::Center);
-
+            text::CAPTION,
+            s.ink_dim,
+        ),
+    };
+    let mut button = k::pill(
+        s,
+        k::label("Disconnect", text::CAPTION, s.ink),
+        crate::ui::control::Kind::Tonal,
+    );
+    if let Some(d) = device(cx.bt) {
+        button = button.on_press(send(pods_msg(Message::Disconnect(d.path.clone()))));
+    }
+    let header = kestrel_ui::row()
+        .w_full()
+        .gap(tok::L)
+        .center_cross()
+        .child(
+            col()
+                .grow()
+                .gap(tok::HAIR)
+                .child(k::label_w(
+                    ui::fit(name, text::BODY, 200.0),
+                    text::BODY,
+                    s.ink,
+                    theme::SEMIBOLD,
+                ))
+                .child(status),
+        )
+        .child(button);
     let p = cx.pods.cloned().unwrap_or_default();
-    let mut list = column![].spacing(tok::L);
+    let mut parts = vec![("header", header)];
     let nothing = p.headset.is_none() && p.left.is_none() && p.right.is_none() && p.case.is_none();
     if nothing {
-        // No battery heard yet: say so, instead of empty bars.
-        // Wrapped: on one line it ran past the panel's edge.
-        list = list.push(
-            label(
-                "Battery not reported yet. Take a bud out or open the case near the laptop.",
-                text::SMALL,
-                s.ink_dim,
-            )
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        // No battery heard yet: said, on up to two lines (the core draws one line per run).
+        let hint = ui::two_lines(
+            "Battery not reported yet. Take a bud out or open the case near the laptop.",
+            text::SMALL,
+            WIDTH - 2.0 * tok::PANEL_PAD,
         );
+        parts.push((
+            "hint",
+            col().w_full().children(
+                hint.lines()
+                    .map(|l| k::label(l.to_string(), text::SMALL, s.ink_dim)),
+            ),
+        ));
     } else if let Some(h) = p.headset {
-        list = list.push(part(s, Icon::Headphones, "Headphones", Some(h)));
+        parts.push((
+            "headset",
+            part_core(s, Icon::Headphones, "Headphones", Some(h)),
+        ));
     } else {
-        // Left and right always; the case only while it reports (a bud inside).
-        list = list
-            .push(part(s, Icon::EarbudLeft, "Left", p.left))
-            .push(part(s, Icon::EarbudRight, "Right", p.right));
+        parts.push(("left", part_core(s, Icon::EarbudLeft, "Left", p.left)));
+        parts.push(("right", part_core(s, Icon::EarbudRight, "Right", p.right)));
         if p.case.is_some() {
-            list = list.push(part(s, Icon::EarbudCase, "Case", p.case));
+            parts.push(("case", part_core(s, Icon::EarbudCase, "Case", p.case)));
         }
     }
-    container(column![header, list].spacing(tok::XL).width(Length::Fill))
-        .padding(crate::theme::tok::PANEL_PAD)
-        .into()
+    // The header a little further from the parts than they are from each other (`view`).
+    let n = parts.len();
+    col()
+        .w_full()
+        .padding(tok::PANEL_PAD, tok::PANEL_PAD)
+        .gap(tok::L)
+        .children(parts.into_iter().enumerate().map(|(i, (key, e))| {
+            let e = if i == 0 && n > 1 {
+                el().w_full().child(e).child(el().h(tok::XL - tok::L))
+            } else {
+                e
+            };
+            section(e, key)
+        }))
 }
 
-/// One part on a line: its glyph and name, then a charge bar and the number.
-fn part<'a>(s: Scheme, glyph: Icon, name: &'a str, charge: Option<Charge>) -> Element<'a, Message> {
+/// `part` on the core.
+fn part_core(s: Scheme, glyph: Icon, name: &str, charge: Option<Charge>) -> crate::ui::core::View {
+    use crate::ui::core::{self as k, rgba};
+    use kestrel_ui::{el, row};
     const TRACK: f32 = 110.0;
+    const BAR: f32 = 6.0;
     let (fill, color) = match charge {
         Some(c) => (f32::from(c.level) / 100.0, tint(s, c)),
         None => (0.0, s.ink_faint),
     };
-    let bar = |w: f32, c: Color| {
-        container(Space::new())
-            .width(w)
-            .height(6)
-            .style(move |_| container::Style {
-                background: Some(c.into()),
-                border: iced::Border::default().rounded(tok::FULL),
-                ..container::Style::default()
-            })
-    };
-    let mut track = stack![bar(TRACK, s.ink.scale_alpha(tok::FILL_STRONG * s.opacity))];
+    let mut track = el()
+        .w(TRACK)
+        .h(BAR)
+        .radius(tok::FULL)
+        .fill(rgba(s.ink.scale_alpha(tok::FILL_STRONG * s.opacity)));
     if fill > 0.0 {
-        track = track.push(bar((TRACK * fill).round().max(6.0), s.fade(color)));
+        track = track.child(
+            el().w((TRACK * fill).round().max(BAR))
+                .h(BAR)
+                .radius(tok::FULL)
+                .fill(rgba(s.fade(color))),
+        );
     }
-    let number: Element<'a, Message> = match charge {
+    let number = match charge {
         Some(c) => {
-            let mut r = row![label_w(
+            let mut r = row().gap(tok::XXS).center_cross().child(k::label_w(
                 format!("{}%", c.level),
                 text::BODY,
                 s.ink,
-                theme::SEMIBOLD
-            )]
-            .spacing(tok::XXS)
-            .align_y(Alignment::Center);
+                theme::SEMIBOLD,
+            ));
             if c.charging {
-                r = r.push(icon(Icon::Zap, tok::ICON_XS, s.good));
+                r = r.child(k::icon(Icon::Zap, tok::ICON_XS, s.good));
             }
-            r.into()
+            r
         }
-        None => label("–", text::BODY, s.ink_faint).into(),
+        None => row().child(k::label("–", text::BODY, s.ink_faint)),
     };
     let on = charge.is_some();
-    row![
-        container(icon(
+    row()
+        .w_full()
+        .gap(tok::L)
+        .center_cross()
+        .child(el().size(26.0, 26.0).center().child(k::icon(
             glyph,
             tok::ICON_L,
-            if on { s.ink } else { s.ink_faint }
-        ))
-        .center(26),
-        label_w(
-            name,
+            if on { s.ink } else { s.ink_faint },
+        )))
+        .child(el().grow().child(k::label_w(
+            name.to_string(),
             text::BODY,
             if on { s.ink } else { s.ink_dim },
-            theme::MEDIUM
-        )
-        .width(Length::Fill),
-        track,
-        container(number).width(48).align_x(Alignment::End),
-    ]
-    .spacing(tok::L)
-    .align_y(Alignment::Center)
-    .into()
+            theme::MEDIUM,
+        )))
+        .child(track)
+        .child(row().w(48.0).end().child(number))
 }

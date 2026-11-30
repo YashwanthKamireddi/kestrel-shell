@@ -3,101 +3,9 @@
 use super::*;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
-pub(super) fn account_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
-    let s = cx.scheme;
-    let Some((login, full, admin)) = &st.account else {
-        return Vec::new();
-    };
-    let shown = if full.is_empty() {
-        login.clone()
-    } else {
-        full.clone()
-    };
-    let name_control: Element<'_, Message> = match &st.full_name {
-        Some(t) => container(
-            text_input("Full name", t)
-                .id(iced::widget::Id::new("full-name"))
-                .on_input(|t| Message::FullName(Some(t)))
-                .on_submit(Message::FullNameSubmit)
-                .padding([tok::S, tok::L])
-                .size(text::BODY)
-                .font(theme::FONT)
-                .width(220)
-                .style(crate::ui::input_style(s)),
-        )
-        .style(move |_| ui::field_style(s))
-        .into(),
-        None => control(label(shown.clone(), text::SMALL, s.ink))
-            .pill(s, crate::ui::control::Pill::Plain)
-            .on_press(Message::FullName(Some(full.clone())))
-            .into(),
-    };
-    let head = container(
-        row![
-            // The picture (round) or the person icon; a click chooses a new one.
-            control(
-                match face_path()
-                    .filter(|p| p.exists())
-                    .and_then(|p| ui::rounded_file(&p, 56.0, 56.0, 28.0))
-                {
-                    Some(h) => Element::from(iced::widget::image(h).width(56).height(56)),
-                    None => container(icon(Icon::User, tok::ICON_HERO, s.ink_dim))
-                        .center(56)
-                        .into(),
-                },
-            )
-            .radius(tok::FULL)
-            .kind(s, crate::ui::control::Kind::Ghost)
-            .on_press(Message::PickPicture),
-            column![
-                label_w(shown, text::TITLE, s.ink, theme::SEMIBOLD),
-                label(
-                    if *admin {
-                        "Administrator"
-                    } else {
-                        "Standard user"
-                    },
-                    text::SMALL,
-                    s.ink_dim
-                ),
-            ]
-            .spacing(tok::XXS),
-        ]
-        .spacing(tok::L)
-        .align_y(Alignment::Center),
-    )
-    .padding([tok::XS, tok::XS]);
-    let mut out: Vec<Element<'_, Message>> = vec![head.into()];
-    out.extend(group(
-        s,
-        None,
-        vec![
-            row_of(s, "Full name", None, name_control),
-            value_row(s, "User name", login.clone()),
-            row_of(
-                s,
-                "Password",
-                None,
-                control(label("Change…", text::SMALL, s.ink))
-                    .pill(s, crate::ui::control::Pill::Plain)
-                    .on_press(Message::Batch(vec![
-                        Message::InTerminal(
-                            "sh -c 'passwd; echo; read -p \"Press Enter to close.\" _'",
-                            "Password",
-                        ),
-                        Message::Close,
-                    ]))
-                    .into(),
-            ),
-        ],
-    ));
-    if let Some(e) = &st.error {
-        out.push(label(e.clone(), text::SMALL, s.bad).into());
-    }
-    out
-}
+/// The account picture's size on the page.
+pub(super) const FACE: f32 = 56.0;
 
 /// The account picture: `~/.face` (what login screens, lock screens and GTK read).
 pub(super) fn face_path() -> Option<std::path::PathBuf> {
@@ -116,9 +24,104 @@ pub(super) fn set_face(src: &std::path::Path) -> Result<(), String> {
     );
     let small = sq.resize_exact(256, 256, ::image::imageops::FilterType::Lanczos3);
     let out = face_path().ok_or("no home folder")?;
+    // Written whole: login and lock screens read it.
+    let mut png = std::io::Cursor::new(Vec::new());
     small
-        .save_with_format(&out, ::image::ImageFormat::Png)
+        .write_to(&mut png, ::image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
+    crate::services::files::write_atomic(&out, png.get_ref()).map_err(|e| e.to_string())?;
     ui::forget_picture(&out);
     Ok(())
+}
+
+/// The page on kestrel's own core.
+pub(super) fn account_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{button_ink, field_focus, group, rounded_picture, row_of, send, value_row};
+    use crate::ui::core::{icon, label, label_w};
+    use kestrel_ui::{col, el, row};
+    let s = cx.scheme;
+    let Some((login, full, admin)) = &st.account else {
+        return Vec::new();
+    };
+    let shown = if full.is_empty() {
+        login.clone()
+    } else {
+        full.clone()
+    };
+    let name_control = match &st.full_name {
+        Some(t) => field_focus(
+            s,
+            "Full name",
+            t,
+            |t| Message::FullName(Some(t)),
+            Some(Message::FullNameSubmit),
+            false,
+        ),
+        None => button_ink(s, &shown, s.ink, Message::FullName(Some(full.clone()))),
+    };
+    // The picture (round) or the person icon; a click chooses a new one.
+    let face = face_path()
+        .filter(|p| p.exists())
+        .and_then(|p| rounded_picture(&p, FACE, FACE, FACE / 2.0))
+        .unwrap_or_else(|| {
+            el().size(FACE, FACE)
+                .center()
+                .child(icon(Icon::User, tok::ICON_HERO, s.ink_dim))
+        });
+    let head = row()
+        .padding(tok::XS, tok::XS)
+        .gap(tok::L)
+        .center_cross()
+        .child(
+            crate::ui::core::kind(
+                el().radius(tok::FULL).child(face),
+                s,
+                crate::ui::control::Kind::Ghost,
+            )
+            .on_press(send(Message::PickPicture)),
+        )
+        .child(
+            col()
+                .gap(tok::XXS)
+                .child(label_w(shown.clone(), text::BODY, s.ink, theme::SEMIBOLD))
+                .child(label(
+                    if *admin {
+                        "Administrator"
+                    } else {
+                        "Standard user"
+                    },
+                    text::SMALL,
+                    s.ink_dim,
+                )),
+        );
+    let mut out = vec![head];
+    out.extend(group(
+        s,
+        None,
+        vec![
+            row_of(s, "Full name", None, name_control),
+            value_row(s, "User name", login.clone()),
+            row_of(
+                s,
+                "Password",
+                None,
+                button_ink(
+                    s,
+                    "Change…",
+                    s.ink,
+                    Message::Batch(vec![
+                        Message::InTerminal(
+                            "sh -c 'passwd; echo; read -p \"Press Enter to close.\" _'",
+                            "Password",
+                        ),
+                        Message::Close,
+                    ]),
+                ),
+            ),
+        ],
+    ));
+    if let Some(e) = &st.error {
+        out.push(label(e.clone(), text::SMALL, s.bad));
+    }
+    out
 }

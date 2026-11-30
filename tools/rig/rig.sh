@@ -24,10 +24,6 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${WORK:-$HOME/.cache/kestrel-rig}
 BIN=${BIN:-$HERE/../../target/release/kestrel}
-# The renderer the installed desktop uses (from its service file), so the rig draws what the desktop shows
-# (2026-11-17: it drew with the GPU renderer while the desktop used the CPU one, and every
-# picture shown that day came from the wrong renderer). ICED_BACKEND=… overrides it.
-ICED_BACKEND=${ICED_BACKEND:-$(sed -n 's/^Environment=ICED_BACKEND=//p' "$HERE/../../packaging/arch/kestrel.service")}
 mkdir -p "$WORK/home/.config/kestrel"
 
 sig() { cat "$WORK/sig"; }
@@ -201,7 +197,7 @@ run)
     kill_kestrel; sleep 0.3
     env -i HOME="$WORK/home" PATH=/usr/bin:/usr/sbin XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
         WAYLAND_DISPLAY="$(display)" HYPRLAND_INSTANCE_SIGNATURE="$(sig)" LANG=en_US.UTF-8 \
-        RUST_LOG="${RUST_LOG:-kestrel=info}" KESTREL_SOCKET="$WORK/kestrel.sock" KESTREL_NO_AIRPODS=1 KESTREL_NO_BT_AGENT=1 ${KESTREL_TRACE:+KESTREL_TRACE=1} ${ICED_BACKEND:+ICED_BACKEND=$ICED_BACKEND} \
+        RUST_LOG="${RUST_LOG:-kestrel=info}" KESTREL_SOCKET="$WORK/kestrel.sock" KESTREL_NO_AIRPODS=1 KESTREL_NO_BT_AGENT=1 ${KESTREL_TRACE:+KESTREL_TRACE=1} ${KESTREL_RENDER_THREAD:+KESTREL_RENDER_THREAD=$KESTREL_RENDER_THREAD} ${KESTREL_GPU_CHECK:+KESTREL_GPU_CHECK=1} ${WAYLAND_DEBUG:+WAYLAND_DEBUG=$WAYLAND_DEBUG} \
         setsid dbus-run-session -- "$BIN" >"$WORK/kestrel.log" 2>&1 </dev/null &
     sleep "${WAIT:-2}"
     tail -5 "$WORK/kestrel.log"
@@ -209,7 +205,7 @@ run)
 prompt) # the prompt process with a made-up question, no real agents (devtools builds)
     env -i HOME="$WORK/home" PATH=/usr/bin:/usr/sbin XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
         WAYLAND_DISPLAY="$(display)" LANG=en_US.UTF-8 RUST_LOG="${RUST_LOG:-kestrel=info}" \
-        KESTREL_PREVIEW="${2:?which question}" ${ICED_BACKEND:+ICED_BACKEND=$ICED_BACKEND} \
+        KESTREL_PREVIEW="${2:?which question}" \
         setsid "$BIN" prompt >"$WORK/prompt.log" 2>&1 </dev/null &
     sleep "${WAIT:-1}"
     tail -5 "$WORK/prompt.log"
@@ -224,10 +220,19 @@ lock) # the lock screen, locking only the nested compositor (never the desktop's
     fi
     preview=lock
     [ -n "${KESTREL_LOCK_PAM:-}" ] && preview=
+    # The rig's own session bus and Hyprland: without them its readers (music, layout) went to
+    # the desktop's ($XDG_RUNTIME_DIR/bus).
+    pid=$(rig_kestrels | head -1)
+    bus=$([ -n "$pid" ] && tr '\0' '\n' </proc/"$pid"/environ | grep ^DBUS_SESSION_BUS_ADDRESS= | cut -d= -f2-)
+    if [ -z "$bus" ]; then
+        echo "rig: no rig kestrel to take the private bus from (rig.sh run first)" >&2
+        exit 1
+    fi
     env -i HOME="$WORK/home" PATH=/usr/bin:/usr/sbin XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
         WAYLAND_DISPLAY="$d" LANG=en_US.UTF-8 RUST_LOG="${RUST_LOG:-kestrel=info}" \
+        DBUS_SESSION_BUS_ADDRESS="$bus" HYPRLAND_INSTANCE_SIGNATURE="$(sig)" \
         ${preview:+KESTREL_PREVIEW=$preview} ${KESTREL_TRACE:+KESTREL_TRACE=1} \
-        ${ICED_BACKEND:+ICED_BACKEND=$ICED_BACKEND} \
+        \
         setsid "$BIN" lock >"$WORK/lock.log" 2>&1 </dev/null &
     echo $! >"$WORK/lock.pid"
     sleep "${WAIT:-1}"

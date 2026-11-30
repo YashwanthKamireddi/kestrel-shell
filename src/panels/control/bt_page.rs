@@ -3,7 +3,6 @@
 use super::*;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
 pub fn device_icon(icon_name: &str) -> Icon {
     match icon_name {
@@ -19,22 +18,37 @@ pub fn device_icon(icon_name: &str) -> Icon {
     }
 }
 
-pub(super) fn bt_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
+/// `bt_page` on the core.
+pub(super) fn bt_core(st: &State, cx: &Cx<'_>) -> Vec<(String, crate::ui::core::View)> {
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, send};
+    use kestrel_ui::{el, row};
     let s = cx.scheme;
+    let to_app = |m: Message| crate::app::Message::Panel(crate::panels::Message::Control(m));
     let b = &cx.bt;
-    let header = subpage_header(
+    let header = k::subpage_header(
         s,
         "Bluetooth",
-        Message::Page(Page::Main),
-        switch(s, b.powered, Message::Bluetooth(!b.powered)),
+        to_app(Message::Page(Page::Main)),
+        k::switch(
+            s,
+            b.powered,
+            "bt",
+            send(to_app(Message::Bluetooth(!b.powered))),
+        ),
     );
-    let mut list = column![].spacing(tok::XXS);
+    let mut parts = vec![("header".to_string(), header)];
     if !b.powered {
-        list = list.push(empty(s, Icon::BluetoothOff));
-        return column![header, list].spacing(tok::M).into();
+        parts.push((
+            "off".into(),
+            el().w_full()
+                .padding(tok::NONE, tok::XXL)
+                .center()
+                .child(k::icon(Icon::BluetoothOff, tok::ICON_XL, s.ink_faint)),
+        ));
+        return parts;
     }
-    // Your devices: a click connects or disconnects; the trailing button forgets (asking
-    // once: "Forget?" in red, a second press removes it).
+    let mut list = kestrel_ui::col().w_full().gap(tok::XXS);
     for d in &b.devices {
         let busy = cx.in_progress(&d.path);
         let err = cx
@@ -57,61 +71,67 @@ pub(super) fn bt_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
             (false, _) => None,
         };
         let armed = st.forget.as_deref() == Some(d.path.as_str());
-        let forget: Element<'_, Message> = if armed {
-            crate::ui::control(label_w("Forget?", text::SMALL, s.base, theme::MEDIUM))
-                .padding([tok::XS, tok::L])
-                .radius(tok::FULL)
-                .kind(s, crate::ui::control::Kind::Danger)
-                .on_press(Message::Forget(d.path.clone()))
-                .into()
+        let forget = if armed {
+            k::kind(
+                el().padding(tok::L, tok::XS)
+                    .radius(tok::FULL)
+                    .child(k::label_w("Forget?", text::SMALL, s.base, theme::MEDIUM)),
+                s,
+                Kind::Danger,
+            )
+            .on_press(send(to_app(Message::Forget(d.path.clone()))))
         } else {
-            crate::ui::remove_button(s, Message::Forget(d.path.clone()))
+            k::kind(
+                el().padding(tok::S, tok::S)
+                    .radius(tok::FULL)
+                    .child(k::icon(Icon::X, tok::ICON, s.ink_dim)),
+                s,
+                Kind::Ghost,
+            )
+            .on_press(send(to_app(Message::Forget(d.path.clone()))))
         };
-        list = list.push(list_row(
-            s,
-            ui::breathe::icon_or(
-                device_icon(&d.icon),
-                tok::ICON,
-                if busy.is_some() || d.connected {
-                    s.accent
-                } else {
-                    s.ink
-                },
-                busy.is_some(),
-            ),
-            d.name.clone(),
-            sub,
-            forget,
-            d.connected,
-            Some(Message::Device(d.path.clone(), d.connected)),
-        ));
+        list = list.child(
+            k::list_row(
+                s,
+                k::icon(
+                    device_icon(&d.icon),
+                    tok::ICON,
+                    if busy.is_some() || d.connected {
+                        s.accent
+                    } else {
+                        s.ink
+                    },
+                ),
+                d.name.clone(),
+                sub,
+                forget,
+                d.connected,
+                Some(to_app(Message::Device(d.path.clone(), d.connected))),
+            )
+            .key(d.path.clone()),
+        );
     }
-    // Devices nearby (searched for while this page is open): a click pairs, trusts and
-    // connects. The search icon breathes while searching.
-    let searching = ui::breathe::icon_or(
-        Icon::Search,
-        14.0,
-        if b.discovering {
-            s.ink_dim
-        } else {
-            s.ink_faint
-        },
-        b.discovering,
-    );
-    list = list.push(
-        container(
-            row![
-                label_w("Nearby", text::SMALL, s.ink_dim, theme::SEMIBOLD).width(Length::Fill),
-                searching,
-            ]
-            .align_y(Alignment::Center),
-        )
-        .padding(iced::Padding {
-            top: tok::L,
-            right: tok::L,
-            bottom: tok::XS,
-            left: tok::L,
-        }),
+    // Devices nearby (searched for while this page is open).
+    list = list.child(
+        row()
+            .w_full()
+            .pad(tok::L, tok::L, tok::L, tok::XS)
+            .center_cross()
+            .child(el().grow().child(k::label_w(
+                "Nearby",
+                text::SMALL,
+                s.ink_dim,
+                theme::SEMIBOLD,
+            )))
+            .child(k::icon(
+                Icon::Search,
+                tok::ICON_S,
+                if b.discovering {
+                    s.ink_dim
+                } else {
+                    s.ink_faint
+                },
+            )),
     );
     for d in in_order(&b.nearby, &st.nearby_order, |d| &d.path) {
         let pairing = cx.pairing == Some(d.path.as_str());
@@ -123,20 +143,25 @@ pub(super) fn bt_page<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
                 .filter(|(p, _)| *p == d.path)
                 .map(|(_, w)| w.clone())
         };
-        list = list.push(list_row(
-            s,
-            ui::breathe::icon_or(
-                device_icon(&d.icon),
-                tok::ICON,
-                if pairing { s.accent } else { s.ink_dim },
-                pairing,
-            ),
-            d.name.clone(),
-            sub,
-            Space::new().into(),
-            false,
-            (cx.pairing.is_none()).then(|| Message::Pair(d.path.clone())),
-        ));
+        list = list.child(
+            k::list_row(
+                s,
+                k::icon(
+                    device_icon(&d.icon),
+                    tok::ICON,
+                    if pairing { s.accent } else { s.ink_dim },
+                ),
+                d.name.clone(),
+                sub,
+                el(),
+                false,
+                cx.pairing
+                    .is_none()
+                    .then(|| to_app(Message::Pair(d.path.clone()))),
+            )
+            .key(format!("near-{}", d.path)),
+        );
     }
-    column![header, list].spacing(tok::M).into()
+    parts.push(("list".into(), list));
+    parts
 }

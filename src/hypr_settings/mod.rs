@@ -20,41 +20,58 @@ use std::collections::HashMap;
 pub async fn apply_cursor(size: u32) {
     use crate::services::gsettings as g;
     const I: &str = "org.gnome.desktop.interface";
-    let theme = g::get_string(I, "cursor-theme")
+    // GTK's settings.ini and settings.lua changed by the disk writer, queued before the first
+    // wait: after the cursor_size change asked with this (Settings), and in the order made.
+    crate::disk::write(move || {
+        gtk_cursor_size(size);
+        write_lua_now();
+    });
+    // The schemas and dconf's database read on a blocking thread (a task runs on the UI
+    // thread until it first waits).
+    let theme = tokio::task::spawn_blocking(|| g::get_string(I, "cursor-theme"))
+        .await
+        .ok()
+        .flatten()
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "Adwaita".into());
     crate::services::hyprland::set_cursor(&theme, size).await;
     if let Err(e) = g::set(I, "cursor-size", g::Set::Int(i64::from(size))).await {
         log::warn!("{e}");
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        for v in ["gtk-3.0", "gtk-4.0"] {
-            let p = std::path::Path::new(&home)
-                .join(".config")
-                .join(v)
-                .join("settings.ini");
-            if let Ok(text) = std::fs::read_to_string(&p)
-                && text.contains("gtk-cursor-theme-size=")
+}
+
+/// `gtk-cursor-theme-size` in GTK 3's and 4's settings.ini, where it is set: on the disk writer.
+fn gtk_cursor_size(size: u32) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    for v in ["gtk-3.0", "gtk-4.0"] {
+        let p = std::path::Path::new(&home)
+            .join(".config")
+            .join(v)
+            .join("settings.ini");
+        if let Ok(text) = std::fs::read_to_string(&p)
+            && text.contains("gtk-cursor-theme-size=")
+        {
+            let new: String = text
+                .lines()
+                .map(|l| {
+                    if l.starts_with("gtk-cursor-theme-size=") {
+                        format!("gtk-cursor-theme-size={size}")
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            if new != text
+                && let Err(e) = crate::services::files::write_atomic(&p, new.as_bytes())
             {
-                let new: String = text
-                    .lines()
-                    .map(|l| {
-                        if l.starts_with("gtk-cursor-theme-size=") {
-                            format!("gtk-cursor-theme-size={size}")
-                        } else {
-                            l.to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    + "\n";
-                if new != text {
-                    let _ = std::fs::write(&p, new);
-                }
+                log::warn!("{}: {e}", p.display());
             }
         }
     }
-    write_lua();
 }
 
 /// Text size in apps (GTK's text scaling: 1.0 normal).
@@ -73,8 +90,13 @@ pub async fn set_text_scale(f: f32) {
 }
 
 pub async fn text_scale() -> f32 {
-    crate::services::gsettings::get_f64("org.gnome.desktop.interface", "text-scaling-factor")
-        .map_or(1.0, |f| f as f32)
+    tokio::task::spawn_blocking(|| {
+        crate::services::gsettings::get_f64("org.gnome.desktop.interface", "text-scaling-factor")
+    })
+    .await
+    .ok()
+    .flatten()
+    .map_or(1.0, |f| f as f32)
 }
 
 /// A value as Hyprland reports it (and as it is set).
@@ -184,13 +206,18 @@ pub async fn apply(o: Opt, v: Value) {
     crate::services::hyprland::eval(format!("hl.config({})", nest(o.path, &v.lua(o.kind)))).await;
 }
 
-/// Applies and keeps `v`: config.toml, then conf/settings.lua written from it.
-pub async fn save(o: Opt, v: Value) {
-    apply(o, v.clone()).await;
-    let mut tables = vec!["hyprland"];
-    tables.extend(o.tables());
-    crate::config::set(&tables, o.key(), v.toml(o.kind));
-    write_lua();
+/// Applies and keeps `v`: config.toml, then conf/settings.lua written from it. Kept by the
+/// disk writer, queued when this is called rather than once the live change is answered, so
+/// two quick choices land in the order they were made whichever eval answers first.
+pub fn save(o: Opt, v: Value) -> impl Future<Output = ()> + Send + 'static {
+    let item = v.toml(o.kind);
+    crate::disk::write(move || {
+        let mut tables = vec!["hyprland"];
+        tables.extend(o.tables());
+        crate::config::set(&tables, o.key(), item);
+        write_lua_now();
+    });
+    apply(o, v)
 }
 
 /// `["input", "touchpad", "x"]` and `true` as `{ input = { touchpad = { x = true } } }`.
@@ -200,8 +227,14 @@ fn nest(path: &[&str], value: &str) -> String {
         .fold(value.to_string(), |inner, k| format!("{{ {k} = {inner} }}"))
 }
 
-/// config.toml's `[hyprland]` table written out as conf/settings.lua.
+/// config.toml's `[hyprland]` table written out as conf/settings.lua, by the disk writer
+/// (after every config.toml change queued before it, so it never writes a stale file).
 pub fn write_lua() {
+    crate::disk::write(write_lua_now);
+}
+
+/// `write_lua`'s work, for a job already on the disk writer (after its own config.toml change).
+pub(super) fn write_lua_now() {
     let doc: toml::Table = std::fs::read_to_string(crate::config::path())
         .ok()
         .and_then(|t| t.parse().ok())
@@ -283,11 +316,9 @@ pub fn write_lua() {
     if !hypr.is_dir() {
         return;
     }
-    let _ = std::fs::create_dir_all(hypr.join("conf"));
+    // Whole: Hyprland reads it on every config reload, and a cut file is a config error.
     let path = hypr.join("conf/settings.lua");
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str())
-        && let Err(e) = std::fs::write(&path, body)
-    {
+    if let Err(e) = crate::services::files::write_if_changed(&path, body.as_bytes()) {
         log::warn!("settings.lua: {e}");
     }
 }

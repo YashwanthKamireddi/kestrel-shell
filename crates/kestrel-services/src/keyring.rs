@@ -576,7 +576,7 @@ fn apply(p: &mut Prompt, props: &HashMap<String, OwnedValue>) {
 pub fn stream() -> impl Stream<Item = Ask> {
     crate::stream::channel(8, async |mut out| {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let Ok(conn) = Connection::session().await else {
+        let Ok(conn) = crate::dbus::connect(crate::dbus::Bus::Session).await else {
             return;
         };
         let prompter = Prompter {
@@ -596,10 +596,18 @@ pub fn stream() -> impl Stream<Item = Ask> {
             log::warn!("keyring: {NAME} not taken ({e})");
             return;
         }
-        while let Some(a) = rx.recv().await {
-            if out.send(a).await.is_err() {
-                return;
+        // Until the bus goes: before, a closed connection was never noticed (the prompter
+        // keeps a sender itself), so the name was not taken again and no prompt came.
+        let forward = async {
+            while let Some(a) = rx.recv().await {
+                if out.send(a).await.is_err() {
+                    return;
+                }
             }
+        };
+        tokio::select! {
+            () = forward => {}
+            () = conn.closed() => {}
         }
     })
 }

@@ -1,32 +1,22 @@
 //! A Lua widget (`kestrel.widget` in init.lua): an optional icon and a label; a click runs its
 //! `click`.
 
-use crate::app::Message;
-use crate::services::icons;
-use crate::theme::tok;
-use crate::theme::{Scheme, text};
-use crate::ui::{self, Icon, icon, label};
-use iced::widget::row;
-use iced::{Alignment, Element};
+use super::kit::*;
 
-pub fn chip<'a>(name: &str, c: &'a crate::lua::Chip, s: Scheme) -> Element<'a, Message> {
-    let mut r = row![].spacing(tok::S).align_y(Alignment::Center);
+pub fn chip(name: &str, c: &crate::lua::Chip, s: Scheme) -> View {
+    let mut r = row().gap(tok::S).center_cross();
     // A name from kestrel's icon set, else an icon theme name or a path.
-    if let Some(name) = c.icon.as_deref() {
-        if let Some(i) = Icon::named(name) {
-            r = r.push(icon(i, tok::ICON, s.ink));
-        } else if let Some(p) = icons::lookup(name) {
-            r = r.push(ui::image_file(&p, tok::ICON));
+    if let Some(n) = c.icon.as_deref() {
+        if let Some(i) = Icon::named(n) {
+            r = r.child(icon(i, tok::ICON, s.ink));
+        } else if let Some(p) =
+            crate::services::icons::lookup(n).and_then(|p| crate::ui::sharp_file(&p, tok::ICON))
+        {
+            r = r.child(kestrel_ui::image(p).size(tok::ICON, tok::ICON));
         }
     }
     if !c.text.is_empty() {
-        r = r.push(label(
-            ui::fit(&c.text, text::SMALL, 220.0),
-            text::SMALL,
-            s.ink,
-        ));
+        r = r.child(line(&c.text, text::SMALL, theme::MEDIUM, s.ink, 220.0));
     }
-    super::chip(s, r, false)
-        .on_press(Message::LuaClick(name.to_string()))
-        .into()
+    super::kit::chip(s, r, false).on_press(send(Message::LuaClick(name.to_string())))
 }

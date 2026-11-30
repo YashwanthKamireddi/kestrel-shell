@@ -23,7 +23,7 @@ impl App {
                 .discard(),
             ]);
         }
-        let (id, task) = iced::new_window(iced::WindowSettings {
+        let (id, task) = kestrel_runtime::task::new_window(kestrel_runtime::WindowSettings {
             title: "Settings".into(),
             app_id: SETTINGS_CLASS.into(),
             size: (980, 660),
@@ -40,7 +40,7 @@ impl App {
         match self.settings_window {
             Some(id) => {
                 self.settings_gone();
-                iced::destroy_layer_surface(id)
+                kestrel_runtime::task::destroy_layer_surface(id)
             }
             None => Task::none(),
         }
@@ -68,7 +68,12 @@ impl App {
                 .as_ref()
                 .is_some_and(|p| p.open && p.kind == kind)
         {
-            self.show_event(Icon::Bell, "No notifications".into(), String::new());
+            self.show_event(
+                PopUp::Reply,
+                Icon::Bell,
+                "No notifications".into(),
+                String::new(),
+            );
             return Task::none();
         }
         if let Some(p) = &mut self.panel
@@ -118,16 +123,25 @@ impl App {
         let screen_w = o.size.width;
         let w = kind.width_for(self);
         let x = place(button.center_x(), w, screen_w, self.panel_edge());
-        let natural = kind
-            .height_for(self)
-            .or_else(|| self.natural.get(&kind).map(|s| s.height));
+        // A core panel's height, its view's, measured through the update's own `Measurer`:
+        // the commit after this handler finds the same layout kept (measured here and again
+        // there, opening laid the panel out twice).
+        let natural = if panels::on_core(kind) {
+            let view = panels::core_view(self, kind);
+            let h = self.measured.0.measure(&view, kind.width());
+            self.core_height = Some((kind, h));
+            Some(h)
+        } else {
+            kind.height_for(self)
+        }
+        .or_else(|| self.natural.get(&kind).map(|s| s.height));
         match &mut self.panel {
             // The same panel, reopened while it was closing: it grows back from where it is.
             Some(p) if p.output == output && p.kind == kind => {
                 p.open = true;
-                p.x.snap(x);
-                p.w.snap(w);
-                p.t.snap(1.0);
+                p.x = x;
+                p.w = w;
+                p.from = button;
             }
             // Anything else, a switch included: the panel appears in its own place under the
             // bar and reveals downward. Nothing slides or stretches across the bar; the old
@@ -135,16 +149,14 @@ impl App {
             _ => {
                 // A panel is simply there, at once: no fade in, no transition (design call
                 // 2026-11-14: under load any animation crawled and read as lag).
-                let t = Spring::new(1.0);
                 self.panel = Some(Panel {
                     kind,
                     output,
                     open: true,
-                    x: Spring::new(x),
-                    w: Spring::new(w),
-                    // Its last known height straight away; corrected when measured.
-                    h: Spring::new(natural.unwrap_or(0.0)),
-                    t,
+                    x,
+                    w,
+                    h: natural.unwrap_or(0.0),
+                    from: button,
                 });
             }
         }
@@ -154,7 +166,6 @@ impl App {
             self.toasts.clear();
             self.settle_toasts();
         }
-        self.clock.reset();
         let surface = self.sync_panel_surface();
         Task::batch([surface, panels::opened(self, kind)])
     }
@@ -202,7 +213,7 @@ mod tests {
 
         // Closed by its ✕ (the compositor).
         rebinding(&mut app);
-        let id = app.settings_window.map(iced::window::Id::from);
+        let id = app.settings_window;
         let _ = crate::app::update(&mut app, Message::WindowClosed(id.unwrap()));
         assert!(app.settings_window.is_none());
         assert!(!settings::recording(&app.panels.settings));
@@ -240,15 +251,12 @@ mod tests {
     fn keys_typed_in_settings_are_its_own() {
         // The open panel's keys (and Esc) ignore what is typed in Settings' window.
         let (mut app, _) = crate::app::boot();
-        let other = iced::window::Id::from(SurfaceId::unique());
+        let other = SurfaceId::unique();
         assert!(!panels::in_settings(&app, other));
         let _ = app.open_settings();
-        let settings = app.settings_window.map(iced::window::Id::from).unwrap();
+        let settings = app.settings_window.unwrap();
         assert!(panels::in_settings(&app, settings));
         assert!(!panels::in_settings(&app, other));
-        // Esc there leaves Settings and everything else as it was.
-        let _ = crate::app::update(&mut app, Message::Escape(settings));
-        assert!(app.settings_window.is_some());
     }
 
     /// A 1920×1080 monitor, as the compositor would announce it.
@@ -256,7 +264,7 @@ mod tests {
         let id = OutputId::for_tests(1);
         let _ = crate::app::update(
             app,
-            Message::Output(OutputEvent::Added(iced::OutputInfo {
+            Message::Output(OutputEvent::Added(kestrel_runtime::OutputInfo {
                 id,
                 name: "eDP-1".into(),
                 description: None,
@@ -280,11 +288,11 @@ mod tests {
         });
         let out = monitor(&mut app);
         let _ = app.open_settings();
-        let settings = app.settings_window.map(iced::window::Id::from).unwrap();
+        let settings = app.settings_window.unwrap();
         let _ = app.open_panel(
             PanelKind::Media,
             out,
-            Rectangle::new(iced::Point::ORIGIN, Size::ZERO),
+            Rectangle::new(kestrel_runtime::Point::ORIGIN, Size::ZERO),
         );
         assert!(app.panel.as_ref().is_some_and(|p| p.open));
 
@@ -292,7 +300,7 @@ mod tests {
         let _ = crate::app::update(&mut app, space(settings));
         assert!(!panels::media::asked(&app.panels.media));
         // Typed in the panel itself it plays or pauses.
-        let panel = iced::window::Id::from(SurfaceId::unique());
+        let panel = SurfaceId::unique();
         let _ = crate::app::update(&mut app, space(panel));
         assert!(panels::media::asked(&app.panels.media));
     }
@@ -302,7 +310,7 @@ mod tests {
         // Recording new keys; Shift+A typed into the launcher is not them.
         let (mut app, _) = crate::app::boot();
         let _ = app.open_settings();
-        let settings = app.settings_window.map(iced::window::Id::from).unwrap();
+        let settings = app.settings_window.unwrap();
         // Recording happens on the Shortcuts page.
         let _ = panels::update(
             &mut app,
@@ -316,7 +324,7 @@ mod tests {
             settings::recording(&app.panels.settings),
             "recording started"
         );
-        let launcher = iced::window::Id::from(SurfaceId::unique());
+        let launcher = SurfaceId::unique();
         let _ = panels::update(
             &mut app,
             panels::Message::Combo(launcher, "SHIFT + A".into()),

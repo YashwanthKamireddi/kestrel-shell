@@ -1,0 +1,22 @@
+[Unit]
+Description=kestrel tray (the StatusNotifierWatcher apps put their tray icons in)
+# Its own process, apart from the shell and the prompts, as KDE keeps it in kded: an app that
+# sits in the tray (Spotify, Discord) shows its window again whenever the watcher goes, so it
+# must outlive every restart of the shell and the prompts. `make install` starts it if it is not
+# running and never restarts it; a new one queues for the name and takes it over with no gap.
+# kestrel.service Wants= this unit.
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/kestrel tray
+Restart=always
+RestartSec=1
+Slice=session.slice
+MemoryLow=8M
+
+[Install]
+WantedBy=graphical-session.target

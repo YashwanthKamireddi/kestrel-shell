@@ -3,8 +3,10 @@
 
 use super::dbus;
 use futures::{SinkExt, Stream, StreamExt};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use zbus::Connection;
+use zbus::zvariant::OwnedValue;
 
 const UPOWER: &str = "org.freedesktop.UPower";
 const DISPLAY: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
@@ -12,7 +14,9 @@ const DEVICE: &str = "org.freedesktop.UPower.Device";
 const PPD: &str = "org.freedesktop.UPower.PowerProfiles";
 const PPD_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A power-profiles-daemon profile; in config.toml by the daemon's own name ("power-saver").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Profile {
     PowerSaver,
     #[default]
@@ -28,7 +32,8 @@ impl Profile {
             _ => Self::Balanced,
         }
     }
-    fn as_str(self) -> &'static str {
+    /// The daemon's name for it (config.toml's too).
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::PowerSaver => "power-saver",
             Self::Balanced => "balanced",
@@ -224,53 +229,42 @@ pub fn set_charging(c: Charging) -> Result<(), String> {
     }
 }
 
-async fn read(c: &Connection) -> State {
-    let present: bool = dbus::get(c, UPOWER, DISPLAY, DEVICE, "IsPresent")
-        .await
-        .unwrap_or(false);
-    let percent: f64 = dbus::get(c, UPOWER, DISPLAY, DEVICE, "Percentage")
-        .await
-        .unwrap_or(0.0);
-    let state: u32 = dbus::get(c, UPOWER, DISPLAY, DEVICE, "State")
-        .await
-        .unwrap_or(0);
-    // 1 charging; 5 pending charge (held below full by a limit), which is not charging.
-    let charging = state == 1;
-    let held = state == 5;
-    let time_left: i64 = dbus::get(
-        c,
-        UPOWER,
-        DISPLAY,
-        DEVICE,
-        if charging {
-            "TimeToFull"
-        } else {
-            "TimeToEmpty"
-        },
-    )
-    .await
-    .unwrap_or(0);
+/// The battery (UPower's display device, all its properties in one call), the charger and
+/// the power mode. An error when UPower did not answer; no power mode without
+/// power-profiles-daemon.
+async fn read(c: &Connection) -> zbus::Result<State> {
+    fn prop<T: TryFrom<OwnedValue>>(m: &HashMap<String, OwnedValue>, k: &str) -> Option<T> {
+        m.get(k).and_then(|v| T::try_from(v.clone()).ok())
+    }
+    let d = dbus::get_all(c, UPOWER, DISPLAY, DEVICE).await?;
+    let on_battery: bool =
+        dbus::get(c, UPOWER, "/org/freedesktop/UPower", UPOWER, "OnBattery").await?;
     let profile = dbus::get::<String>(c, PPD, PPD_PATH, PPD, "ActiveProfile")
         .await
         .ok()
         .map(|s| Profile::from_str(&s));
-    let on_battery: bool = dbus::get(c, UPOWER, "/org/freedesktop/UPower", UPOWER, "OnBattery")
-        .await
-        .unwrap_or(false);
-    let warning: u32 = dbus::get(c, UPOWER, DISPLAY, DEVICE, "WarningLevel")
-        .await
-        .unwrap_or(1);
-    State {
-        has_battery: present,
+    let state: u32 = prop(&d, "State").unwrap_or(0);
+    // 1 charging; 5 pending charge (held below full by a limit), which is not charging.
+    let charging = state == 1;
+    Ok(State {
+        has_battery: prop(&d, "IsPresent").unwrap_or(false),
         on_battery,
-        percent: percent as f32,
+        percent: prop::<f64>(&d, "Percentage").unwrap_or(0.0) as f32,
         charging,
-        held,
+        held: state == 5,
         full: state == 4,
-        time_left,
+        time_left: prop(
+            &d,
+            if charging {
+                "TimeToFull"
+            } else {
+                "TimeToEmpty"
+            },
+        )
+        .unwrap_or(0),
         profile,
-        warning,
-    }
+        warning: prop(&d, "WarningLevel").unwrap_or(1),
+    })
 }
 
 // --- Low battery -----------------------------------------------------------------------------
@@ -317,7 +311,7 @@ fn upower_conf_value(key: &str) -> Option<String> {
 
 /// The policy as UPower has it now.
 pub async fn low_battery() -> Option<LowBattery> {
-    let c = Connection::system().await.ok()?;
+    let c = dbus::system().await.ok()?;
     let action: String = dbus::proxy(&c, UPOWER, "/org/freedesktop/UPower", UPOWER)
         .await
         .ok()?
@@ -367,7 +361,7 @@ pub async fn set_low_battery(warn_at: u32, action: &str) -> Result<(), String> {
 
 pub async fn set_profile(p: Profile) {
     let r = async {
-        let c = Connection::system().await?;
+        let c = dbus::system().await?;
         dbus::set(&c, PPD, PPD_PATH, PPD, "ActiveProfile", p.as_str()).await
     }
     .await;
@@ -376,10 +370,13 @@ pub async fn set_profile(p: Profile) {
     }
 }
 
-/// The service's state stream: a snapshot on start and after every change.
+/// The service's state stream: a snapshot on start and after every change (`dbus::follow`:
+/// no battery while UPower is not on the bus, the last state kept through a passing failure).
+/// Before, every property that failed to read became its default, so a UPower restart (Settings'
+/// low battery change restarts it) or a slow answer read as "on the charger" for a moment.
 pub fn stream() -> impl Stream<Item = State> {
     crate::stream::channel(4, async |mut out| {
-        let Ok(c) = Connection::system().await else {
+        let Ok(c) = dbus::connect(dbus::Bus::System).await else {
             return;
         };
         let (Ok(a), Ok(b)) = (
@@ -389,14 +386,54 @@ pub fn stream() -> impl Stream<Item = State> {
             return;
         };
         let mut changes = futures::stream::select(a, b);
-        let mut last = None;
-        loop {
-            let s = read(&c).await;
-            if last.as_ref() != Some(&s) {
-                last = Some(s.clone());
-                let _ = out.send(s).await;
+        dbus::follow("power", &mut changes, || read(&c), &mut out).await;
+    })
+}
+
+// --- Keyboard backlight ------------------------------------------------------------------
+
+const KBD_PATH: &str = "/org/freedesktop/UPower/KbdBacklight";
+const KBD_IFACE: &str = "org.freedesktop.UPower.KbdBacklight";
+
+/// The keyboard's backlight, each time its own key changes it: UPower's
+/// `BrightnessChangedWithSource` with the source "internal" (a change made by the firmware or
+/// the hardware key, as GNOME shows its pop-up for). The level is read back from UPower, not
+/// taken from the signal: (level, top). Nothing on a machine without one.
+pub fn keyboard_light() -> impl Stream<Item = (i32, i32)> {
+    crate::stream::channel(4, async |mut out| {
+        let Ok(c) = dbus::connect(dbus::Bus::System).await else {
+            return;
+        };
+        let Ok(rule) = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(UPOWER)
+            .and_then(|r| r.interface(KBD_IFACE))
+            .and_then(|r| r.member("BrightnessChangedWithSource"))
+            .map(zbus::match_rule::Builder::build)
+        else {
+            return;
+        };
+        let Ok(mut signals) = zbus::MessageStream::for_match_rule(rule, &c, Some(16)).await else {
+            return;
+        };
+        while let Some(m) = signals.next().await {
+            let Ok(m) = m else { continue };
+            let by_key = m
+                .body()
+                .deserialize::<(i32, String)>()
+                .is_ok_and(|(_, source)| source == "internal");
+            if !by_key {
+                continue;
             }
-            if changes.next().await.is_none() {
+            let Ok(p) = dbus::proxy(&c, UPOWER, KBD_PATH, KBD_IFACE).await else {
+                continue;
+            };
+            let level: zbus::Result<i32> = p.call("GetBrightness", &()).await;
+            let top: zbus::Result<i32> = p.call("GetMaxBrightness", &()).await;
+            if let (Ok(level), Ok(top)) = (level, top)
+                && top > 0
+                && out.send((level, top)).await.is_err()
+            {
                 return;
             }
         }
@@ -439,7 +476,8 @@ pub async fn set_brightness(v: f32) {
         let max = read_num(&b.join("max_brightness")).unwrap_or(1.0);
         // Never fully dark: 1 % is the floor.
         let raw = (v.clamp(0.01, 1.0) * max).round() as u32;
-        let c = Connection::system().await?;
+        // The kept connection (a key press each step), made again if it closed.
+        let c = dbus::system().await?;
         let _: () = dbus::proxy(
             &c,
             "org.freedesktop.login1",
@@ -504,7 +542,7 @@ pub struct Lid {
 
 /// The actions as logind has them now.
 pub async fn lid() -> Option<Lid> {
-    let c = zbus::Connection::system().await.ok()?;
+    let c = dbus::system().await.ok()?;
     let get = |k: &'static str| {
         let c = c.clone();
         async move {

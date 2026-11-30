@@ -20,7 +20,7 @@ pub struct State {
 }
 
 pub async fn read() -> State {
-    let Ok(c) = Connection::system().await else {
+    let Ok(c) = dbus::connect(dbus::Bus::System).await else {
         return State::default();
     };
     let zones: Vec<String> = match dbus::proxy(&c, TD, PATH, TD).await {

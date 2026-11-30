@@ -92,7 +92,11 @@ pub fn play(sound: &Sound, volume: f32) {
         let mut last = LAST
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
+        if let Some(t) = last.filter(|t| t.elapsed() < Duration::from_millis(400)) {
+            log::info!(
+                "sound: skipped, one played {} ms ago",
+                t.elapsed().as_millis()
+            );
             return;
         }
         *last = Some(Instant::now());
@@ -105,7 +109,10 @@ pub fn play(sound: &Sound, volume: f32) {
             Sound::Named(n) => lookup(&n).or_else(|| lookup(MESSAGE)),
             Sound::Default => lookup(MESSAGE),
         };
-        let Some(file) = file else { return };
+        let Some(file) = file else {
+            log::warn!("sound: no file for it in the sound theme");
+            return;
+        };
         if let Some(pcm) = decoded(&file) {
             crate::audio::command(crate::audio::Command::Play(pcm, volume));
         }

@@ -156,10 +156,11 @@ fn session(fd: i32, out: &futures::channel::mpsc::UnboundedSender<Option<Pods>>)
             if !send(fd, NOTIFY) {
                 return;
             }
-        } else if d.starts_with(BATTERY) && d.len() >= 7 {
-            let count = d[6] as usize;
+        } else if let Some(parts) = battery_parts(d) {
+            // Each part: which (1 headset, 2 right, 4 left, 8 case), 01, level, status (1
+            // charging, 2 discharging, 4 not there), 01.
             let mut first = true;
-            for part in d[7..].as_chunks::<5>().0.iter().take(count) {
+            for part in parts {
                 let charge = (part[3] != 4).then_some(Charge {
                     level: part[2].min(100),
                     charging: part[3] == 1,
@@ -171,7 +172,9 @@ fn session(fd: i32, out: &futures::channel::mpsc::UnboundedSender<Option<Pods>>)
                     8 => pods.case = charge,
                     _ => {}
                 }
-                if first && matches!(part[0], 2 | 4) && charge.is_some() {
+                // The first bud listed is the primary, there or not (LibrePods' battery.hpp):
+                // ear packets name the primary first.
+                if first && matches!(part[0], 2 | 4) {
                     primary_left = part[0] == 4;
                     first = false;
                 }
@@ -190,6 +193,19 @@ fn session(fd: i32, out: &futures::channel::mpsc::UnboundedSender<Option<Pods>>)
     }
 }
 
+/// A battery packet's parts, if `d` is a whole one: exactly `count` parts of five bytes, each
+/// with its 01 marks (as LibrePods checks). Anything else is not read as charges.
+fn battery_parts(d: &[u8]) -> Option<&[[u8; 5]]> {
+    if !d.starts_with(BATTERY) || d.len() < 7 {
+        return None;
+    }
+    let count = d[6] as usize;
+    let (parts, rest) = d[7..].as_chunks::<5>();
+    (count <= 3 && parts.len() == count && rest.is_empty())
+        .then_some(parts)
+        .filter(|ps| ps.iter().all(|p| p[1] == 1 && p[4] == 1))
+}
+
 /// Shuts the socket when the stream is dropped, which ends the blocked read.
 struct Guard(Arc<AtomicI32>);
 impl Drop for Guard {
@@ -204,7 +220,7 @@ impl Drop for Guard {
 
 /// The AirPods at `address` (connected): their state on every change, `None` when it is lost.
 /// Retries quietly while they stay connected.
-#[allow(clippy::ptr_arg)] // iced's Subscription::run_with hands the builder `&String`.
+#[allow(clippy::ptr_arg)] // `Subscription::run_with` hands the builder `&String`.
 pub fn stream(address: &String) -> impl Stream<Item = Option<Pods>> + use<> {
     let address = address.clone();
     crate::stream::channel(4, async move |mut out| {
@@ -240,7 +256,9 @@ pub fn stream(address: &String) -> impl Stream<Item = Option<Pods>> + use<> {
                         wait = Duration::from_secs(2);
                     }
                     std::thread::sleep(wait);
-                    wait = (wait * 2).min(Duration::from_secs(15));
+                    // Not answered: asked again less and less often (each try reaches the
+                    // AirPods' radio), at most every two minutes while they stay connected.
+                    wait = (wait * 2).min(Duration::from_secs(120));
                     if tx.is_closed() {
                         return;
                     }

@@ -7,7 +7,7 @@
 //! (xdg-utils' `xdg-mime` skips the added associations; otherwise the same steps). The write
 //! follows xdg-mime's make_default_generic, so the file stays as every tool expects.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
@@ -40,6 +40,10 @@ pub fn config_dirs() -> Vec<PathBuf> {
 
 pub fn data_home() -> PathBuf {
     var_dir("XDG_DATA_HOME", || home().join(".local/share"))
+}
+
+pub fn cache_home() -> PathBuf {
+    var_dir("XDG_CACHE_HOME", || home().join(".cache"))
 }
 
 pub fn data_dirs() -> Vec<PathBuf> {
@@ -273,6 +277,7 @@ fn with_default(text: &str, mime: &str, app: &str) -> String {
 
 /// Makes `app` the default for each of `types` in the user's mimeapps.list (a link is followed
 /// to its file, as xdg-mime does). Written whole and renamed in, so a reader never sees half.
+/// Blocking: the shell runs it on its disk writer (read, changed and written in turn).
 pub fn set_default(types: &[&str], app: &str) -> std::io::Result<()> {
     let list = config_home().join("mimeapps.list");
     let file = std::fs::canonicalize(&list).unwrap_or(list);
@@ -280,16 +285,7 @@ pub fn set_default(types: &[&str], app: &str) -> std::io::Result<()> {
     for t in types {
         text = with_default(&text, t, app);
     }
-    write_whole(&file, &text)
-}
-
-fn write_whole(file: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(d) = file.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let tmp = file.with_extension("list.kestrel-new");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, file)
+    crate::files::write_atomic(&file, text.as_bytes())
 }
 
 #[cfg(test)]

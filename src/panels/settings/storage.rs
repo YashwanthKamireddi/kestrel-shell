@@ -3,7 +3,6 @@
 use super::*;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
 /// Opens a folder in the file manager and closes Settings.
 pub(super) fn open_folder(path: String) -> Act<Message> {
@@ -23,81 +22,78 @@ pub(super) fn bytes_text(b: u64) -> String {
     }
 }
 
-pub(super) fn storage_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// The page on kestrel's own core.
+pub(super) fn storage_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{button_ink, group, send, share_bar, waiting};
+    use crate::ui::control::Kind;
+    use crate::ui::core::{icon, kind, label};
+    use kestrel_ui::{col, el, row};
     let s = cx.scheme;
-    let volume = |v: &crate::services::disks::Volume| -> Option<Element<'_, Message>> {
+    let volume = |v: &crate::services::disks::Volume| -> Option<crate::ui::core::View> {
         let used = v.free.map(|f| v.size.saturating_sub(f));
         let share = used.map_or(0.0, |u| u as f32 / v.size.max(1) as f32);
         let line = match (used, v.free) {
             (Some(_), Some(f)) => format!("{} free of {}", bytes_text(f), bytes_text(v.size)),
             _ => bytes_text(v.size),
         };
-        let bar = row![
-            container(iced::widget::Space::new())
-                .width(Length::FillPortion(((share * 1000.0) as u16).max(1)))
-                .height(4)
-                .style(move |_| container::Style {
-                    background: Some((if share > 0.9 { s.bad } else { s.accent }).into()),
-                    border: iced::Border::default().rounded(tok::FULL),
-                    ..container::Style::default()
-                }),
-            container(iced::widget::Space::new())
-                .width(Length::FillPortion(
-                    (((1.0 - share) * 1000.0) as u16).max(1)
-                ))
-                .height(4)
-                .style(move |_| container::Style {
-                    background: Some(s.ink.scale_alpha(tok::FILL * s.opacity).into()),
-                    border: iced::Border::default().rounded(tok::FULL),
-                    ..container::Style::default()
-                }),
-        ];
-        let mut actions = row![].spacing(tok::S).align_y(Alignment::Center);
+        let mut actions = row().gap(tok::S).center_cross();
         if v.removable || v.mount.as_deref().is_some_and(|m| m != "/" && m != "/boot") {
-            actions = actions.push(
-                control(label_w("Open", text::SMALL, s.ink, theme::MEDIUM))
-                    .pill(s, crate::ui::control::Pill::Plain)
-                    .on_press(Message::VolumeOpen(v.path.clone(), v.mount.clone())),
-            );
+            actions = actions.child(button_ink(
+                s,
+                "Open",
+                s.ink,
+                Message::VolumeOpen(v.path.clone(), v.mount.clone()),
+            ));
         }
         if v.removable {
-            actions = actions.push(
-                control(icon(Icon::Eject, tok::ICON, s.ink))
-                    .padding(tok::S)
-                    .radius(tok::FULL)
-                    .kind(s, crate::ui::control::Kind::Ghost)
-                    .on_press(Message::VolumeEject(v.path.clone(), v.drive.clone())),
+            actions = actions.child(
+                kind(
+                    el().padding(tok::S, tok::S).radius(tok::FULL).child(icon(
+                        Icon::Eject,
+                        tok::ICON,
+                        s.ink,
+                    )),
+                    s,
+                    Kind::Ghost,
+                )
+                .on_press(send(Message::VolumeEject(v.path.clone(), v.drive.clone()))),
             );
         }
         Some(
-            container(
-                column![
-                    row![
-                        icon(
+            col()
+                .key(v.path.clone())
+                .w_full()
+                .padding(tok::XL, tok::L)
+                .gap(tok::M)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(tok::L)
+                        .center_cross()
+                        .child(icon(
                             if v.removable {
                                 Icon::Usb
                             } else {
                                 Icon::HardDrive
                             },
                             18.0,
-                            s.ink_dim
-                        ),
-                        column![
-                            label(v.name.clone(), text::BODY, s.ink),
-                            label(line, text::CAPTION, s.ink_dim)
-                        ]
-                        .spacing(tok::HAIR)
-                        .width(Length::Fill),
-                        actions,
-                    ]
-                    .spacing(tok::L)
-                    .align_y(Alignment::Center),
-                    bar,
-                ]
-                .spacing(tok::M),
-            )
-            .padding([tok::L, tok::XL])
-            .into(),
+                            s.ink_dim,
+                        ))
+                        .child(
+                            col()
+                                .grow()
+                                .gap(tok::HAIR)
+                                .child(label(v.name.clone(), text::BODY, s.ink))
+                                .child(label(line, text::CAPTION, s.ink_dim)),
+                        )
+                        .child(actions),
+                )
+                .child(share_bar(
+                    share,
+                    4.0,
+                    if share > 0.9 { s.bad } else { s.accent },
+                    s.ink.scale_alpha(tok::FILL * s.opacity),
+                )),
         )
     };
     let fixed: Vec<_> = st
@@ -112,16 +108,11 @@ pub(super) fn storage_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
         .filter(|v| v.removable)
         .map(volume)
         .collect();
-    let mut out: Vec<Element<'_, Message>> = Vec::new();
+    let mut out = Vec::new();
     out.extend(group(s, Some("This computer"), fixed));
     out.extend(group(s, Some("Drives"), plugged));
-    // The home folder: what fills it, biggest first; a click opens the folder.
     match &st.usage {
-        None => out.push(crate::ui::waiting(
-            s,
-            Icon::HardDrive,
-            "Measuring your home folder…",
-        )),
+        None => out.push(waiting(s, Icon::HardDrive, "Measuring your home folder…")),
         Some((total, items)) => {
             let rows = items
                 .iter()
@@ -131,44 +122,34 @@ pub(super) fn storage_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                     let share = *n as f32 / (*total).max(1) as f32;
                     Some(
-                        control(
-                            column![
-                                row![
-                                    icon(Icon::Folder, tok::ICON, s.ink_dim),
-                                    label(name, text::BODY, s.ink).width(Length::Fill),
-                                    label(bytes_text(*n), text::SMALL, s.ink_dim),
-                                ]
-                                .spacing(tok::L)
-                                .align_y(Alignment::Center),
-                                row![
-                                    container(iced::widget::Space::new())
-                                        .width(Length::FillPortion(
-                                            ((share * 1000.0) as u16).max(1)
-                                        ))
-                                        .height(3)
-                                        .style(move |_| container::Style {
-                                            background: Some(s.accent.into()),
-                                            border: iced::Border::default().rounded(tok::FULL),
-                                            ..container::Style::default()
-                                        }),
-                                    iced::widget::Space::new()
-                                        .width(Length::FillPortion(
-                                            (((1.0 - share) * 1000.0) as u16).max(1)
-                                        ))
-                                        .height(3),
-                                ],
-                            ]
-                            .spacing(tok::S),
+                        kind(
+                            col()
+                                .key(name.clone())
+                                .w_full()
+                                .padding(tok::XL, tok::L)
+                                .gap(tok::S)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .gap(tok::L)
+                                        .center_cross()
+                                        .child(icon(Icon::Folder, tok::ICON, s.ink_dim))
+                                        .child(el().grow().child(label(name, text::BODY, s.ink)))
+                                        .child(label(bytes_text(*n), text::SMALL, s.ink_dim)),
+                                )
+                                .child(share_bar(
+                                    share,
+                                    3.0,
+                                    s.accent,
+                                    crate::theme::Color::TRANSPARENT,
+                                )),
+                            s,
+                            Kind::Ghost,
                         )
-                        .padding([tok::L, tok::XL])
-                        .width(Length::Fill)
-                        .kind(s, crate::ui::control::Kind::Ghost)
-                        .no_press_scale()
-                        .on_press(Message::VolumeOpen(
+                        .on_press(send(Message::VolumeOpen(
                             String::new(),
                             Some(p.to_string_lossy().into_owned()),
-                        ))
-                        .into(),
+                        ))),
                     )
                 })
                 .collect();
@@ -176,7 +157,7 @@ pub(super) fn storage_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
         }
     }
     if let Some(e) = &st.error {
-        out.push(label(e.clone(), text::SMALL, s.bad).into());
+        out.push(label(e.clone(), text::SMALL, s.bad));
     }
     out
 }

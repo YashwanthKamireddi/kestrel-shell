@@ -39,9 +39,11 @@ pub fn icon_themes() -> Vec<String> {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let index = std::fs::read_to_string(e.path().join("index.theme")).unwrap_or_default();
-            // A theme with icon folders; "default" and hicolor are fallbacks, not choices.
+            // A theme with icon folders; "default" and hicolor are fallbacks, and kestrel's own
+            // (folders in the accent over the theme chosen) is not a choice of its own.
             if index.contains("Directories=")
                 && !matches!(name.as_str(), "default" | "hicolor")
+                && !crate::apptheme::is_own_icons(&name)
                 && !out.contains(&name)
             {
                 out.push(name);
@@ -143,10 +145,14 @@ fn set_gtk_ini(file: &Path, key: &str, value: &str) {
             .map_or(out.len(), |i| i + 1);
         out.insert(at, line);
     }
-    if let Some(d) = file.parent() {
-        let _ = std::fs::create_dir_all(d);
+    put(file, &(out.join("\n") + "\n"));
+}
+
+/// An app's settings file written whole (apps read it while it changes).
+fn put(file: &Path, text: &str) {
+    if let Err(e) = crate::services::files::write_if_changed(file, text.as_bytes()) {
+        log::warn!("{}: {e}", file.display());
     }
-    let _ = std::fs::write(file, out.join("\n") + "\n");
 }
 
 fn gtk_ini(key: &str, value: &str) {
@@ -187,35 +193,81 @@ fn set_ini(file: &Path, section: &str, key: &str, value: &str) {
         }
         out.push(format!("{key}={value}"));
     }
-    let _ = std::fs::write(file, out.join("\n") + "\n");
+    put(file, &(out.join("\n") + "\n"));
 }
 
 /// The app font and monospace font, everywhere (Qt follows at the next colour write, which
 /// this starts).
+/// The files are changed by the disk writer, queued before the first wait (so in the order the
+/// choices were made): each is read, changed and written back, and two at once on different
+/// threads (a font and an icon theme picked together, the colours' own kdeglobals write) could
+/// each write over the other.
 pub async fn apply_fonts(font: String, size: u32, mono: String, mono_size: u32) {
-    gsettings("font-name", &format!("{font} {size}")).await;
+    let name = format!("{font} {size}");
+    let ini = name.clone();
+    crate::disk::write(move || gtk_ini("gtk-font-name", &ini));
+    gsettings("font-name", &name).await;
     gsettings("monospace-font-name", &format!("{mono} {mono_size}")).await;
-    gtk_ini("gtk-font-name", &format!("{font} {size}"));
 }
 
-/// The icon theme, everywhere.
+/// The shell's fonts for every app, put back at each start and colour change (they were set
+/// only when chosen in Settings, so apps kept whatever was there before: GTK's Cantarell,
+/// GNOME's Geist, fontconfig's Noto Sans): GTK and GNOME's settings (`apply_fonts`), and
+/// fontconfig's `sans-serif` and `monospace`, which every other app asks for (Chromium and
+/// Electron apps, mpv's OSD, Java, Wine), as GNOME and KDE set them. Written only when changed.
+pub async fn fonts_everywhere() {
+    let look = crate::config::load().look;
+    let (font, size) = look.font();
+    let (mono, mono_size) = look.mono();
+    let (f, m) = (xml_escape(&font), xml_escape(&mono));
+    let conf = format!(
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n\
+         <!-- Written by kestrel: the shell's fonts as every app's sans-serif and monospace.\n\
+         \x20    Chosen in kestrel's Settings > Appearance; edits here are overwritten. -->\n\
+         <fontconfig>\n\
+         \x20 <alias binding=\"strong\"><family>sans-serif</family><prefer><family>{f}</family></prefer></alias>\n\
+         \x20 <alias binding=\"strong\"><family>system-ui</family><prefer><family>{f}</family></prefer></alias>\n\
+         \x20 <alias binding=\"strong\"><family>monospace</family><prefer><family>{m}</family></prefer></alias>\n\
+         </fontconfig>\n"
+    );
+    crate::disk::write(move || {
+        put(
+            &home().join(".config/fontconfig/conf.d/50-kestrel-fonts.conf"),
+            &conf,
+        );
+    });
+    apply_fonts(font, size, mono, mono_size).await;
+}
+
+fn xml_escape(t: &str) -> String {
+    t.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The icon theme, everywhere (its files by the disk writer, as `apply_fonts`'s).
 pub async fn apply_icons(theme: String) {
+    let t = theme.clone();
+    crate::disk::write(move || {
+        gtk_ini("gtk-icon-theme-name", &t);
+        set_ini(&home().join(".config/kdeglobals"), "Icons", "Theme", &t);
+    });
     gsettings("icon-theme", &theme).await;
-    gtk_ini("gtk-icon-theme-name", &theme);
-    set_ini(&home().join(".config/kdeglobals"), "Icons", "Theme", &theme);
 }
 
 /// The cursor theme, everywhere ("one cursor everywhere"): XCURSOR_THEME goes into
-/// settings.lua with the rest of the [hyprland] choices (written by the caller's save).
+/// settings.lua with the rest of the [hyprland] choices (written by the caller's save). Its
+/// files by the disk writer, as `apply_fonts`'s.
 pub async fn apply_cursor(theme: String, size: u32) {
+    let t = theme.clone();
+    crate::disk::write(move || {
+        gtk_ini("gtk-cursor-theme-name", &t);
+        put(
+            &home().join(".local/share/icons/default/index.theme"),
+            &format!("[Icon Theme]\nInherits={t}\n"),
+        );
+    });
     gsettings("cursor-theme", &theme).await;
-    gtk_ini("gtk-cursor-theme-name", &theme);
-    let default = home().join(".local/share/icons/default");
-    let _ = std::fs::create_dir_all(&default);
-    let _ = std::fs::write(
-        default.join("index.theme"),
-        format!("[Icon Theme]\nInherits={theme}\n"),
-    );
     crate::services::hyprland::set_cursor(&theme, size).await;
 }
 
@@ -286,3 +338,49 @@ mod live_fonts {
         assert_eq!(mono, fc(&[":spacing=100", "family"]));
     }
 }
+
+/// The installed font files (path, face index) that have `c`, from fontconfig's cache (no font
+/// is opened; Chrome and Pango find fallbacks the same way), kept per character. None when
+/// fontconfig cannot be asked. For text shaping's last fallback stage (`render::fonts`).
+pub fn coverage(c: char) -> Option<std::sync::Arc<Vec<(std::path::PathBuf, u32)>>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    type Found = Option<Arc<Vec<(std::path::PathBuf, u32)>>>;
+    static KNOWN: LazyLock<Mutex<HashMap<char, Found>>> = LazyLock::new(Default::default);
+    if let Some(hit) = KNOWN.lock().ok()?.get(&c) {
+        return hit.clone();
+    }
+    let found = (|| {
+        let fc = fontconfig::Fontconfig::new()?;
+        let mut pattern = fontconfig::Pattern::new(&fc).ok()?;
+        let mut set = fontconfig::CharSet::new(&fc).ok()?;
+        set.add_char(c).ok()?;
+        pattern.add_charset(set).ok()?;
+        let mut objects = fontconfig::ObjectSet::new(&fc).ok()?;
+        objects.add(c"file").ok()?;
+        objects.add(c"index").ok()?;
+        let fonts = fontconfig::list_fonts(&pattern, Some(&objects)).ok()?;
+        Some(Arc::new(
+            fonts
+                .iter()
+                .filter_map(|f| {
+                    let path = std::path::PathBuf::from(f.filename().ok()?);
+                    let index = u32::try_from(f.face_index().ok()?).ok()?;
+                    Some((path, index))
+                })
+                .collect(),
+        ))
+    })();
+    if let Ok(mut known) = KNOWN.lock() {
+        // Bounded: every character beyond Latin ever shaped (emoji, CJK in titles and
+        // messages) was kept with its list of font files, for the life of the shell.
+        if known.len() >= KNOWN_MAX {
+            known.clear();
+        }
+        known.insert(c, found.clone());
+    }
+    found
+}
+
+/// The most characters `coverage` keeps (a few hundred bytes each: the files that have it).
+const KNOWN_MAX: usize = 4096;

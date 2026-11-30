@@ -2,7 +2,9 @@
 
 use super::*;
 
-pub(super) fn plugins_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// The page on kestrel's own core.
+pub(super) fn plugins_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{button, group, row_of, switch};
     let s = cx.scheme;
     let rows = st
         .plugins
@@ -12,13 +14,12 @@ pub(super) fn plugins_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 s,
                 name,
                 (!about.is_empty()).then_some(about.as_str()),
-                ui::switch(s, *on, Message::Plugin(id.clone(), !on)),
+                switch(s, *on, id, Message::Plugin(id.clone(), !on)),
             )
         })
         .collect();
-    // Where plugins go (each a folder with plugin.toml and its Lua), always reachable.
     let folder = crate::config::path().with_file_name("plugins");
-    let mut out: Vec<Element<'_, Message>> = group(s, None, rows).into_iter().collect();
+    let mut out: Vec<crate::ui::core::View> = group(s, None, rows).into_iter().collect();
     out.extend(group(
         s,
         None,
@@ -26,10 +27,12 @@ pub(super) fn plugins_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
             s,
             "Plugins folder",
             None,
-            control(label("Open", text::SMALL, s.ink))
-                .pill(s, crate::ui::control::Pill::Plain)
-                .on_press(Message::OpenFile(folder))
-                .into(),
+            button(
+                s,
+                "Open",
+                crate::ui::control::Kind::Tonal,
+                Message::OpenFile(folder),
+            ),
         )],
     ));
     out

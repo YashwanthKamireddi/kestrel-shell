@@ -3,28 +3,20 @@
 use super::*;
 
 pub fn update(st: &mut State, m: Message) -> Act {
-    // A click on a button (Pin, Delete, Clear all, the scrollbar) leaves the keyboard on the
-    // search, so typing still filters (it went nowhere after a click).
-    let refocus = matches!(
-        m,
-        Message::Pin(_) | Message::Delete(_) | Message::Clear | Message::BarPress
-    );
-    let act = update_inner(st, m);
-    if refocus {
-        act.and(Act::Run(Task::Iced(iced::widget::focus(INPUT_ID.clone()))))
-    } else {
-        act
-    }
+    // A click on a button never takes the keyboard from the search (`kestrel_ui`): typing
+    // still filters.
+    update_inner(st, m)
 }
 
 pub(super) fn update_inner(st: &mut State, m: Message) -> Act {
     match m {
         Message::Loaded(c) => {
-            st.clips = Some(c);
+            st.set_clips(Some(c));
             return Act::Run(settle(st));
         }
         Message::PictureReady => {}
         Message::Thumbs(v) => {
+            // Only thumbnails change, which the filter does not look at: the rows shown stay.
             if let Some(clips) = &mut st.clips {
                 for (id, path) in v {
                     st.pending.remove(&id);
@@ -57,6 +49,10 @@ pub(super) fn update_inner(st: &mut State, m: Message) -> Act {
             st.selected = i;
             return Act::Run(preview_for(st));
         }
+        Message::Open(target) => {
+            return Act::Dispatch(crate::services::compositor::Action::Open(target))
+                .and(Act::Close);
+        }
         Message::Texts(v) => {
             if st.texts.len() > 200 {
                 st.texts.clear();
@@ -80,19 +76,10 @@ pub(super) fn update_inner(st: &mut State, m: Message) -> Act {
         Message::LeaveRows => {}
         Message::BarPress => {
             st.dragging = true;
-            st.anchor = None;
             return update(st, Message::BarMove(st.bar_at));
         }
         Message::BarRelease => {
             st.dragging = false;
-            st.anchor = None;
-        }
-        Message::DragMove(y) => {
-            if st.dragging {
-                let h = ROWS as f32 * (ROW_H + 2.0);
-                let (y0, f0) = *st.anchor.get_or_insert((y, st.bar_at));
-                return update(st, Message::BarMove(f0 + (y - y0) / h));
-            }
         }
         Message::BarMove(f) => {
             st.bar_at = f;
@@ -121,12 +108,16 @@ pub(super) fn update_inner(st: &mut State, m: Message) -> Act {
             let Some(k) = filtered(st).get(i).copied() else {
                 return Act::None;
             };
-            if let Some(clips) = &mut st.clips {
+            if let Some(clips) = st.clips_mut() {
                 let c = clips.remove(k);
-                if let Some(t) = &c.thumb {
-                    let _ = std::fs::remove_file(t);
-                }
+                let thumb = c.thumb.clone();
                 return Act::Run(Task::batch([
+                    Task::future(crate::disk::run(move || {
+                        if let Some(t) = thumb {
+                            let _ = std::fs::remove_file(t);
+                        }
+                    }))
+                    .discard(),
                     Task::future(clip_delete(c.id().to_string())).discard(),
                     settle(st),
                 ]));
@@ -139,23 +130,24 @@ pub(super) fn update_inner(st: &mut State, m: Message) -> Act {
             }
             st.confirm_clear = false;
             // Everything but the pinned entries.
-            let pins = pinned();
             let (keep, gone): (Vec<Clip>, Vec<Clip>) = st
                 .clips
                 .take()
                 .unwrap_or_default()
                 .into_iter()
-                .partition(|c| pins.iter().any(|p| p == c.id()));
-            st.clips = Some(keep);
-            for c in &gone {
-                if let Some(t) = &c.thumb {
-                    let _ = std::fs::remove_file(t);
-                }
-            }
+                .partition(|c| c.pin.is_some());
+            st.set_clips(Some(keep));
+            let thumbs: Vec<std::path::PathBuf> =
+                gone.into_iter().filter_map(|c| c.thumb).collect();
+            // The files go on the disk writer, in order with the pins (one writer, so a pin
+            // made just before is kept).
             return Act::Run(
-                Task::future(async {
-                    let _ = tokio::task::spawn_blocking(crate::services::clips::clear).await;
-                })
+                Task::future(crate::disk::run(move || {
+                    for t in thumbs {
+                        let _ = std::fs::remove_file(t);
+                    }
+                    crate::services::clips::clear();
+                }))
                 .discard(),
             );
         }
@@ -165,9 +157,23 @@ pub(super) fn update_inner(st: &mut State, m: Message) -> Act {
                 .and_then(|&k| st.clips.as_ref()?.get(k))
                 .map(|c| c.id().to_string())
             {
-                if let Ok(n) = id.parse::<u64>() {
-                    let on = !pinned().contains(&id);
-                    crate::services::clips::set_pinned(n, on);
+                let mut pin = None;
+                if let Ok(n) = id.parse::<u64>()
+                    && let Some(clips) = st.clips_mut()
+                {
+                    // Kept here (pinned last, after the others), and in the history by the
+                    // disk writer: saving it rewrites the whole index.
+                    let next = clips
+                        .iter()
+                        .filter_map(|c| c.pin)
+                        .max()
+                        .map_or(0, |m| m + 1);
+                    let mut on = false;
+                    if let Some(c) = clips.iter_mut().find(|c| c.id() == id) {
+                        c.pin = if c.pin.is_some() { None } else { Some(next) };
+                        on = c.pin.is_some();
+                    }
+                    pin = Some((n, on));
                 }
                 // The selection follows the entry to its new place (it stayed at the old
                 // position, so the buttons then acted on whatever moved into it).
@@ -179,8 +185,14 @@ pub(super) fn update_inner(st: &mut State, m: Message) -> Act {
                         .is_some_and(|c| c.id() == id)
                 }) {
                     st.selected = pos;
-                    return Act::Run(settle(st));
                 }
+                let save = pin.map(|(n, on)| {
+                    Task::future(crate::disk::run(move || {
+                        crate::services::clips::set_pinned(n, on);
+                    }))
+                    .discard()
+                });
+                return Act::Run(Task::batch(save.into_iter().chain([settle(st)])));
             }
         }
     }

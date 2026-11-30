@@ -1,86 +1,18 @@
 //! Shown only while something is in use: a screen recording (red dot and its time; a click
 //! stops it), the screen shared, a camera in use, or an app recording from a microphone.
 
-use crate::app::{App, Message, Output};
-use crate::panels::PanelKind;
-use crate::theme::tok;
-use crate::theme::{self, Scheme, text};
-use crate::ui::{Icon, icon, label_w};
-use iced::widget::{Space, row};
-use iced::{Alignment, Element};
+use super::kit::*;
 
-pub fn view<'a>(
-    app: &'a App,
-    o: &'a Output,
-    s: Scheme,
-    open: Option<PanelKind>,
-) -> Vec<Element<'a, Message>> {
-    let id = o.id;
-    let shown = open == Some(PanelKind::Privacy);
-    let mut items: Vec<Element<'a, Message>> = Vec::new();
-    // Recording (wf-recorder): its own pill, a red dot and the time it has run, like a
-    // phone's; a click stops it and the island says where it was saved.
-    if app.hypr.screencast && app.hypr.recording.is_some() {
-        let secs = app
-            .hypr
-            .recording_since
-            .and_then(|t| t.elapsed().ok())
-            .map_or(0, |d| d.as_secs());
-        let time = if secs >= 3600 {
-            format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-        } else {
-            format!("{}:{:02}", secs / 60, secs % 60)
-        };
-        let red = s.fade(iced::Color::from_rgb8(0xFF, 0x45, 0x3A));
-        let dot = iced::widget::container(Space::new())
-            .width(8)
-            .height(8)
-            .style(move |_| iced::widget::container::Style {
-                background: Some(red.into()),
-                border: iced::Border::default().rounded(tok::FULL),
-                ..iced::widget::container::Style::default()
-            });
-        // Digits keep their place as they count (a fixed width per length).
-        let digits = time.len() as f32 * 7.6;
-        items.push(
-            super::chip(
-                s,
-                row![
-                    dot,
-                    iced::widget::container(label_w(time, text::BODY, s.ink, theme::SEMIBOLD))
-                        .width(digits)
-                ]
-                .spacing(tok::M)
-                .align_y(Alignment::Center),
-                true,
-            )
-            // Only the recorder shown (pkill -x stopped every wf-recorder on the machine).
-            .on_press_maybe(app.hypr.recording_pid.map(|_| Message::StopRecording))
-            .into(),
-        );
-    }
-    // What is in use, together in one accent capsule (as iOS and macOS show it); when it all
-    // stops, the capsule fades and narrows away (app.privacy_fade) instead of vanishing.
-    let k = app.privacy_fade.value.clamp(0.0, 1.0);
-    if k > 0.02 && !app.privacy_glyphs.is_empty() {
-        items.push(capsule(
-            s,
-            &app.privacy_glyphs,
-            k,
-            app.privacy_w.value,
-            id,
-            shown,
-        ));
-    }
-
-    items
+pub fn view(app: &App, o: &Output, s: Scheme, open: Option<PanelKind>) -> Vec<View> {
+    privacy(app, o, s, open)
 }
 
 /// A privacy dot: an accent circle with what is in use. No hover text (design call 2026-11-13).
 /// What is in use now, as the capsule's icons: the screen shared, the camera, the microphone.
 pub fn glyphs(app: &App) -> Vec<Icon> {
     let mut g = Vec::new();
-    if app.hypr.screencast && app.hypr.recording.is_none() {
+    // Shared with an app (PipeWire: exactly while it has it). A recording shows its own timer.
+    if !app.screen_apps.is_empty() {
         g.push(Icon::ScreenShare);
     }
     if !app.camera_apps.is_empty() {
@@ -92,45 +24,95 @@ pub fn glyphs(app: &App) -> Vec<Icon> {
     g
 }
 
-/// The capsule's full width for `n` icons.
-pub fn capsule_width(n: usize) -> f32 {
-    let n = n.max(1) as f32;
-    n * 14.0 + (n - 1.0) * tok::S + 2.0 * tok::M
-}
-
-/// The in-use capsule: one accent pill with an icon for each thing in use, at strength `k`
-/// (1 shown; going to 0 it fades and narrows to nothing).
-fn capsule<'a>(
-    s: Scheme,
-    glyphs: &[Icon],
-    k: f32,
-    width: f32,
-    id: iced::OutputId,
-    open: bool,
-) -> Element<'a, Message> {
-    // Springs from nothing as it appears and back to nothing as it leaves.
-    let full = width.max(0.0);
-    let icons = row(glyphs
-        .iter()
-        .map(|g| icon(*g, tok::ICON_S, s.on_accent.scale_alpha(k)).into()))
-    .spacing(tok::S)
-    .align_y(Alignment::Center);
-    crate::ui::control(
-        iced::widget::container(icons)
-            .padding([tok::NONE, tok::M])
-            .width(full)
-            .height(22)
-            .center_y(22)
-            .clip(true)
-            .style(move |_| iced::widget::container::Style {
-                background: Some(s.accent.scale_alpha(k).into()),
-                border: iced::Border::default().rounded(tok::FULL),
-                ..iced::widget::container::Style::default()
-            }),
-    )
-    .padding(tok::XXS)
-    .radius(tok::FULL)
-    .bar(s, open)
-    .on_press_at(move |r| Message::Toggle(PanelKind::Privacy, id, r))
-    .into()
+/// The privacy indicator (`modules::privacy`): a recording's timer (a click stops it) and the
+/// capsule of what is in use, growing in and narrowing away on the render thread.
+fn privacy(app: &App, o: &Output, s: Scheme, open: Option<PanelKind>) -> Vec<View> {
+    let out = o.id;
+    let recording = app.hypr.screencast && app.hypr.recording.is_some();
+    let glyphs = app.privacy_on && !app.privacy_glyphs.is_empty();
+    if !recording && !glyphs {
+        return Vec::new();
+    }
+    // One row, the same air at both ends as above and below a glyph (a lone glyph is a
+    // circle, as every bar button), and every part on the island's own spring: a part joining
+    // or leaving makes room for itself while the bubble grows or shrinks with it, so nothing
+    // ever lies over anything (a glyph scaled in place while the bubble's width jumped: the
+    // camera drew over the microphone for a dozen frames, a recording 2026-11-27).
+    let morph = crate::modules::island::morph();
+    let pad = (tok::BAR_ITEM - tok::ICON) / 2.0;
+    let part = |e: View| -> View {
+        match morph {
+            Some(m) => e
+                .motion(m)
+                .tones(kestrel_ui::Motion::EaseOut(std::time::Duration::ZERO))
+                .away(kestrel_ui::Away::FADE.scale(0.5)),
+            None => e,
+        }
+    };
+    let mut parts: Vec<View> = Vec::new();
+    // A recording under way: a red dot and its time (a click stops it).
+    if recording {
+        let secs = app
+            .hypr
+            .recording_since
+            .and_then(|t| t.elapsed().ok())
+            .map_or(0, |d| d.as_secs());
+        let time = if secs >= 3600 {
+            format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+        } else {
+            format!("{}:{:02}", secs / 60, secs % 60)
+        };
+        let red = s.fade(theme::in_use::RECORDING);
+        // Digits keep their place as they count (a fixed width per length).
+        let digits = time.len() as f32 * 7.6;
+        let mut r = row()
+            .key("recording")
+            .gap(tok::S)
+            .center_cross()
+            // A stop square, not a dot: it says a click ends the recording (macOS's menu-bar
+            // stop button; a dot read as status only, a report 2026-11-28).
+            .child(el().size(9.0, 9.0).radius(tok::XXS).fill(rgba(red)))
+            .child(
+                row()
+                    .w(digits)
+                    .child(label_w(time, text::BODY, s.ink, theme::SEMIBOLD)),
+            );
+        // Only the recorder shown is stopped.
+        if app.hypr.recording_pid.is_some() {
+            r = r.on_press(send(Message::StopRecording));
+        }
+        parts.push(part(r));
+    }
+    // What is in use: each thing's glyph in its own colour (green camera, orange microphone,
+    // purple screen, as macOS, iOS and Android mark them).
+    if glyphs {
+        let colour = |g: Icon| {
+            s.fade(match g {
+                Icon::Video => theme::in_use::CAMERA,
+                Icon::Mic => theme::in_use::MIC,
+                _ => theme::in_use::SCREEN,
+            })
+        };
+        for g in &app.privacy_glyphs {
+            parts.push(part(el().key(format!("{g:?}")).child(icon(
+                *g,
+                tok::ICON,
+                colour(*g),
+            ))));
+        }
+    }
+    let content = with_motion(
+        row()
+            .key("in-use")
+            .h(tok::BAR_ITEM)
+            .padding(pad, 0.0)
+            .gap(tok::S)
+            .center_cross()
+            .children(parts),
+        morph,
+    );
+    vec![
+        states(s, content, open == Some(PanelKind::Privacy))
+            .on_press(toggle(PanelKind::Privacy, out)),
+    ]
 }

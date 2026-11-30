@@ -48,8 +48,14 @@ pub(super) fn shortcuts_in(doc: &toml::Table) -> Vec<Shortcut> {
         .unwrap_or_default()
 }
 
-/// The shortcuts added in Settings.
-pub fn shortcuts() -> Vec<Shortcut> {
+/// The shortcuts added in Settings, read by the disk writer after every change queued before
+/// (an add or a remove made just now is in it); None if the read did not run to its end.
+pub async fn kept_shortcuts() -> Option<Vec<Shortcut>> {
+    crate::disk::run(shortcuts).await
+}
+
+/// The shortcuts in config.toml now: only on the disk writer (`kept_shortcuts` elsewhere).
+pub(super) fn shortcuts() -> Vec<Shortcut> {
     let doc: toml::Table = std::fs::read_to_string(crate::config::path())
         .ok()
         .and_then(|t| t.parse().ok())
@@ -57,35 +63,41 @@ pub fn shortcuts() -> Vec<Shortcut> {
     shortcuts_in(&doc)
 }
 
-/// Keeps `list` in config.toml (`[[shortcuts]]`) and settings.lua.
-pub(super) fn keep_shortcuts(list: &[Shortcut]) {
-    let mut arr = toml_edit::ArrayOfTables::new();
-    for sc in list {
-        let mut t = toml_edit::Table::new();
-        t.insert("keys", toml_edit::value(sc.keys.clone()));
-        t.insert("name", toml_edit::value(sc.name.clone()));
-        t.insert("command", toml_edit::value(sc.command.clone()));
-        arr.push(t);
-    }
-    crate::config::set(&[], "shortcuts", toml_edit::Item::ArrayOfTables(arr));
-    write_lua();
+/// Changes the kept shortcuts (config.toml's `[[shortcuts]]`, then settings.lua) with `edit`,
+/// on the disk writer: read there, after every change queued before, so two quick edits
+/// compose instead of the later one writing over the earlier from a stale read.
+fn edit_shortcuts(edit: impl FnOnce(&mut Vec<Shortcut>) + Send + 'static) {
+    crate::disk::write(move || {
+        let mut list = shortcuts();
+        edit(&mut list);
+        let mut arr = toml_edit::ArrayOfTables::new();
+        for sc in &list {
+            let mut t = toml_edit::Table::new();
+            t.insert("keys", toml_edit::value(sc.keys.clone()));
+            t.insert("name", toml_edit::value(sc.name.clone()));
+            t.insert("command", toml_edit::value(sc.command.clone()));
+            arr.push(t);
+        }
+        crate::config::set(&[], "shortcuts", toml_edit::Item::ArrayOfTables(arr));
+        write_lua_now();
+    });
 }
 
-/// Adds a shortcut: live at once, and kept.
-pub async fn add_shortcut(sc: Shortcut) {
-    crate::services::hyprland::eval(sc.lua()).await;
-    let mut list = shortcuts();
-    list.retain(|o| o.keys != sc.keys);
-    list.push(sc);
-    keep_shortcuts(&list);
+/// Adds a shortcut: live at once, and kept (queued when called, in the order made).
+pub fn add_shortcut(sc: Shortcut) -> impl Future<Output = ()> + Send + 'static {
+    let lua = sc.lua();
+    edit_shortcuts(move |list| {
+        list.retain(|o| o.keys != sc.keys);
+        list.push(sc);
+    });
+    crate::services::hyprland::eval(lua)
 }
 
 /// Removes a shortcut (by its keys).
-pub async fn remove_shortcut(keys: String) {
-    crate::services::hyprland::eval(format!("hl.unbind({})", lua_str(&keys))).await;
-    let mut list = shortcuts();
-    list.retain(|o| o.keys != keys);
-    keep_shortcuts(&list);
+pub fn remove_shortcut(keys: String) -> impl Future<Output = ()> + Send + 'static {
+    let lua = format!("hl.unbind({})", lua_str(&keys));
+    edit_shortcuts(move |list| list.retain(|o| o.keys != keys));
+    crate::services::hyprland::eval(lua)
 }
 
 /// Keys as one comparable form: lower case, each key once, modifiers in a set order.
@@ -114,7 +126,9 @@ pub async fn rebind(old: String, new: String) -> Result<(), String> {
     let conf = std::env::var_os("HOME")
         .map(|h| std::path::Path::new(&h).join(".config/hypr/conf"))
         .ok_or("no home folder")?;
-    rebind_in(&conf, &old, &new)?;
+    // The config files read and written by the disk writer: two rebinds made quickly are
+    // each read and written in turn (on two threads, one could write over the other).
+    crate::disk::change(move || rebind_in(&conf, &old, &new)).await?;
     crate::services::hyprland::reload().await;
     Ok(())
 }
@@ -179,5 +193,5 @@ pub(super) fn rebind_in(conf: &std::path::Path, old: &str, new: &str) -> Result<
     if text.ends_with('\n') {
         body.push('\n');
     }
-    std::fs::write(&file, body).map_err(|e| e.to_string())
+    crate::services::files::write_atomic(&file, body.as_bytes()).map_err(|e| e.to_string())
 }

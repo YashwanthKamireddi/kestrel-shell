@@ -11,9 +11,8 @@ pub(super) fn entry_id(key: &str) -> Option<u64> {
 /// A text entry's whole text (up to 16 KiB).
 pub(super) async fn clip_text(key: String) -> String {
     tokio::task::spawn_blocking(move || {
-        let data = entry_id(&key).and_then(crate::services::clips::data)?;
-        let n = data.len().min(16 * 1024);
-        Some(String::from_utf8_lossy(&data[..n]).into_owned())
+        let data = crate::services::clips::head(entry_id(&key)?, 16 * 1024)?;
+        Some(String::from_utf8_lossy(&data).into_owned())
     })
     .await
     .ok()
@@ -37,8 +36,29 @@ fn thumb_path(entry: &crate::services::clips::Entry) -> PathBuf {
     thumbs_dir().join(format!("{:016x}.png", entry.hash))
 }
 
-/// A small thumbnail of an image entry (kept in memory-backed /run).
-pub(super) async fn thumbnail(key: &str) -> Option<PathBuf> {
+/// Of the files in the thumbnails' folder (`files`, by name), the thumbnails of pictures no
+/// longer in the history (`entries`): deleted or cleared there, they stayed in /run, which is
+/// memory, until logout.
+fn orphans<'a>(files: &'a [String], entries: &[crate::services::clips::Entry]) -> Vec<&'a str> {
+    let kept: std::collections::HashSet<String> = entries
+        .iter()
+        .filter(|e| e.is_image())
+        .map(|e| format!("{:016x}.png", e.hash))
+        .collect();
+    files
+        .iter()
+        .map(String::as_str)
+        .filter(|f| {
+            f.strip_suffix(".png")
+                .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                && !kept.contains(*f)
+        })
+        .collect()
+}
+
+/// A small thumbnail of an image entry (kept in memory-backed /run). Blocking: for a
+/// background thread.
+pub(super) fn thumbnail(key: &str) -> Option<PathBuf> {
     let id = entry_id(key)?;
     let entry = crate::services::clips::list()
         .into_iter()
@@ -47,22 +67,21 @@ pub(super) async fn thumbnail(key: &str) -> Option<PathBuf> {
     if path.is_file() {
         return Some(path);
     }
-    tokio::task::spawn_blocking(move || {
-        // The stored file has no extension: the format is read from its first bytes.
-        let img = ::image::ImageReader::open(crate::services::clips::file(id))
-            .ok()?
-            .with_guessed_format()
-            .ok()?
-            .decode()
-            .ok()?;
-        std::fs::create_dir_all(thumbs_dir()).ok()?;
-        // Big enough for the preview pane; the rows scale it down.
-        img.thumbnail(720, 440).save(&path).ok()?;
-        Some(path)
-    })
-    .await
-    .ok()
-    .flatten()
+    // The stored file has no extension: the format is read from its first bytes.
+    let img = ::image::ImageReader::open(crate::services::clips::file(id))
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    // Big enough for the preview pane; the rows scale it down. Encoded, then written whole (a
+    // thumbnail being written is already a file the check above would hand out).
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.thumbnail(720, 440)
+        .write_to(&mut png, ::image::ImageFormat::Png)
+        .ok()?;
+    crate::services::files::write_atomic(&path, png.get_ref()).ok()?;
+    Some(path)
 }
 
 /// Every entry, newest first. The first time, a history kept by cliphist is brought over (with
@@ -74,17 +93,27 @@ pub async fn clip_list() -> Vec<Clip> {
         if !old_pins.is_empty() {
             crate::state::update(|s| s.clipboard.pinned.clear());
         }
-        crate::services::clips::list()
+        let pins = crate::services::clips::pinned();
+        // The thumbnails there before the history is read: one made after it is of an entry
+        // in it, and is never taken for a deleted one's.
+        let made: Vec<String> = std::fs::read_dir(thumbs_dir())
+            .map(|d| {
+                d.flatten()
+                    .map(|f| f.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entries = crate::services::clips::list();
+        for name in orphans(&made, &entries) {
+            let _ = std::fs::remove_file(thumbs_dir().join(name));
+        }
+        entries
             .into_iter()
             .map(|entry| {
                 // Only a picture has a thumbnail.
                 let cached = entry.is_image().then(|| thumb_path(&entry));
-                Clip {
-                    key: entry.id.to_string(),
-                    preview: entry.preview.clone(),
-                    thumb: cached.filter(|p| p.is_file()),
-                    entry,
-                }
+                let pin = pins.iter().position(|p| *p == entry.id);
+                Clip::new(entry, cached.filter(|p| p.is_file()), pin)
             })
             .collect()
     })
@@ -175,9 +204,8 @@ pub fn sample_clips(n: u64) -> Vec<Clip> {
                 1 => format!("Copied text number {id}, long enough to be cut at the row's end."),
                 _ => "fn main() {\n    println!(\"hi\");\n}".to_string(),
             };
-            Clip {
-                key: id.to_string(),
-                entry: Entry {
+            Clip::new(
+                Entry {
                     id,
                     mime: if image {
                         "image/png"
@@ -194,9 +222,38 @@ pub fn sample_clips(n: u64) -> Vec<Clip> {
                     },
                     ..Entry::default()
                 },
-                preview: if image { String::new() } else { preview },
-                thumb: None,
-            }
+                None,
+                None,
+            )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::services::clips::Entry;
+
+    #[test]
+    fn only_thumbnails_of_pictures_gone_from_the_history_are_deleted() {
+        let entry = |hash: u64, mime: &str| Entry {
+            hash,
+            mime: mime.into(),
+            ..Default::default()
+        };
+        let entries = [entry(0xab, "image/png"), entry(0xcd, "text/plain")];
+        let files: Vec<String> = [
+            "00000000000000ab.png",
+            // A text entry has no thumbnail: one under its hash is a deleted picture's.
+            "00000000000000cd.png",
+            "00000000000000ef.png",
+            "notes.txt",
+            "00000000000000ef.png.tmp",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            super::orphans(&files, &entries),
+            ["00000000000000cd.png", "00000000000000ef.png"]
+        );
+    }
 }

@@ -27,6 +27,51 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
             setting(&["clock"], "week_starts_sunday", toml_edit::value(sunday))
         }
         Message::Profile(p) => Act::Change(Change::Profile(p)),
+        // The source the laptop is on is the live mode (kept for it when it is left:
+        // `app::power_source`); the other is written for its next time.
+        Message::SourceProfile(battery, p) if battery == cx.power.on_battery => {
+            Act::Change(Change::Profile(p))
+        }
+        Message::SourceProfile(battery, p) => setting(
+            &["power"],
+            config::PowerConfig::keys(battery).0,
+            toml_edit::value(p.as_str()),
+        ),
+        Message::SourceLight(battery, v, _) if battery == cx.power.on_battery => {
+            st.source_light = None;
+            Act::Change(Change::Brightness(v.clamp(0.01, 1.0)))
+        }
+        Message::SourceLight(battery, v, false) => {
+            st.source_light = Some((battery, v));
+            Act::None
+        }
+        Message::SourceLight(battery, _, true) => match st.source_light.take() {
+            Some((b, v)) if b == battery => setting(
+                &["power"],
+                config::PowerConfig::keys(battery).1,
+                toml_edit::value(i64::from((v * 100.0).round().clamp(1.0, 100.0) as u32)),
+            ),
+            _ => Act::None,
+        },
+        Message::SourceLights(on) => {
+            // Both start from the brightness now; off: brightness is left alone again.
+            let now = match cx.light {
+                crate::panels::cx::Light::Backlight(v) => (v * 100.0).round().clamp(1.0, 100.0),
+                _ => 100.0,
+            } as i64;
+            let value = || {
+                if on {
+                    toml_edit::value(now)
+                } else {
+                    toml_edit::Item::None
+                }
+            };
+            Act::Change(Change::Settings(vec![
+                config::Edit::new(&["power"], "plugged_in_brightness", value()),
+                config::Edit::new(&["power"], "on_battery_brightness", value()),
+            ]))
+        }
+        Message::SaverAt(pct) => setting(&["power"], "saver_at", toml_edit::value(i64::from(pct))),
         Message::Quiet(q) => {
             st.quiet_open = None;
             let (from, to) = q.unzip();
@@ -64,7 +109,26 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
                 config::Edit::new(&["notifications"], "quiet", config::list(&quiet)),
             ]))
         }
+        Message::Tiles(t) => Act::Change(Change::Settings(vec![config::Edit::new(
+            &["control"],
+            "tiles",
+            config::list(&t),
+        )])),
         Message::NotifyOpt(key, v) => setting(&["notifications"], key, toml_edit::Item::Value(v)),
+        Message::PopUp(id, show) => {
+            let mut off: Vec<String> = cx
+                .config
+                .notifications
+                .pop_ups_off
+                .iter()
+                .filter(|k| *k != id)
+                .cloned()
+                .collect();
+            if !show {
+                off.push(id.to_string());
+            }
+            setting(&["notifications"], "pop_ups_off", config::list(&off))
+        }
         Message::NotifySilent(name, sound) => {
             let mut silent: Vec<String> = cx
                 .config
@@ -91,7 +155,9 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
                 crate::services::filechooser::local("Choose a picture", Some(filter), pics);
             Act::Ask(req).and(run(Task::perform(rx, |a| {
                 Message::Picture(match a {
-                    Ok(crate::services::filechooser::Answer::Chosen(v)) => v.into_iter().next(),
+                    Ok(crate::services::filechooser::Answer::Chosen(c)) => {
+                        c.paths.into_iter().next()
+                    }
                     _ => None,
                 })
             })))
@@ -108,7 +174,11 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
                             if let Some(d) = path.parent() {
                                 let _ = std::fs::create_dir_all(d);
                             }
-                            let _ = std::fs::write(&path, "");
+                            // Never over a file made meanwhile (by an editor, say).
+                            let _ = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&path);
                         }
                     }
                     path
@@ -151,15 +221,15 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
                 async move {
                     if which == 0 {
                         // GTK keeps them in one file; it starts a new one when it is gone.
-                        let f = std::env::var_os("HOME")
-                            .map(std::path::PathBuf::from)
-                            .unwrap_or_default()
-                            .join(".local/share/recently-used.xbel");
-                        match std::fs::remove_file(f) {
+                        let f = crate::services::recent::file();
+                        // On a blocking thread: a task runs on the UI thread until it waits.
+                        tokio::task::spawn_blocking(move || match std::fs::remove_file(f) {
                             Ok(()) => Ok(()),
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                             Err(e) => Err(e.to_string()),
-                        }
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
                     } else {
                         // Pinned entries stay, as with the clipboard panel's "Clear all".
                         tokio::task::spawn_blocking(crate::services::clips::clear)
@@ -201,6 +271,7 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
                 }
             }
             let size = cx.config.cursor_size.unwrap_or(24);
+            let themed = cx.config.theme_apps;
             setting(&["look"], key, toml_edit::value(name.clone())).and(run(Task::future(
                 async move {
                     match which {
@@ -208,6 +279,9 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
                             let ((f, fs), (m, ms)) = (look.font(), look.mono());
                             crate::look::apply_fonts(f, fs, m, ms).await;
                         }
+                        // Themed apps: kestrel's folders in the accent, over the theme chosen
+                        // (by the theming actor, with the rest of the apps' theme).
+                        2 if themed => crate::apptheme::request_icons(name),
                         2 => crate::look::apply_icons(name).await,
                         _ => {
                             crate::look::apply_cursor(name, size).await;
@@ -261,10 +335,12 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
             toml_edit::value(match b {
                 BarStyle::Full => "full",
                 BarStyle::Pills => "pills",
+                BarStyle::Bubbles => "bubbles",
             }),
         ),
         Message::Workspaces(n) => setting(&[], "workspaces", toml_edit::value(n.clamp(1, 10))),
         Message::ThemeApps(on) => setting(&[], "theme_apps", toml_edit::value(on)),
+        Message::Gpu(on) => setting(&[], "gpu", toml_edit::value(on)),
         Message::Material(m) => setting(
             &[],
             "material",
@@ -354,10 +430,9 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
             if let Some(c) = Change::join(&n) {
                 return Act::Change(c);
             }
+            // Its field takes the keyboard as it appears (`network_core`).
             st.password = Some((n.ssid, n.ap, String::new()));
-            run(Task::Iced(iced::widget::focus(iced::widget::Id::new(
-                "net-password",
-            ))))
+            Act::None
         }
         Message::SubmitPassword => match st.password.take() {
             Some((ssid, ap, pw)) if !pw.is_empty() => Act::Change(Change::Join(

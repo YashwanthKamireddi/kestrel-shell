@@ -1,39 +1,27 @@
 //! Weather now: the condition's icon in its colour and the temperature; opens the weather
 //! panel.
 
-use crate::app::{App, Message, Output};
-use crate::panels::PanelKind;
-use crate::theme::tok;
-use crate::theme::{self, Scheme, text};
-use crate::ui::{icon, label_w};
-use iced::widget::row;
-use iced::{Alignment, Element};
+use super::kit::*;
 
-pub fn view<'a>(
-    app: &'a App,
-    o: &'a Output,
-    s: Scheme,
-    open: Option<PanelKind>,
-) -> Vec<Element<'a, Message>> {
-    let id = o.id;
+pub fn view(app: &App, o: &Output, s: Scheme, open: Option<PanelKind>) -> Vec<View> {
+    // In the island instead.
+    if !app.config.bar.stands_alone("weather") {
+        return Vec::new();
+    }
     let Some(w) = &app.weather else {
         return Vec::new();
     };
     let active = open == Some(PanelKind::Weather);
-    let content = row![
-        icon(
-            crate::ui::weather_icon(w),
-            tok::ICON,
-            // White like every other bar icon (a coloured one stood out).
-            s.ink
-        ),
-        label_w(app.temp(w.temp), text::BODY, s.ink, theme::SEMIBOLD),
-    ]
-    .spacing(tok::S)
-    .align_y(Alignment::Center);
-    vec![
-        super::chip(s, content, active)
-            .on_press_at(move |r| Message::Toggle(PanelKind::Weather, id, r))
-            .into(),
-    ]
+    let content = row()
+        .gap(tok::S)
+        .center_cross()
+        // The illustrated icon (design pick, 2026-11-22: Meteocons fill in the bar too).
+        .child(weather_glyph(w, s))
+        .child(label_w(
+            app.temp(w.temp),
+            text::BODY,
+            s.ink,
+            theme::SEMIBOLD,
+        ));
+    vec![chip(s, content, active).on_press(toggle(PanelKind::Weather, o.id))]
 }

@@ -145,7 +145,7 @@ pub fn set_enabled(id: &str, on: bool) -> Result<(), String> {
     if !done {
         out += &format!("Hidden={}\n", !on);
     }
-    std::fs::write(&up, out).map_err(|e| e.to_string())
+    crate::files::write_atomic(&up, out.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Adds an installed app (its desktop file) to start at login.
@@ -153,9 +153,8 @@ pub fn add(desktop_file: &Path) -> Result<(), String> {
     let dir = user_dir().ok_or("no home folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let name = desktop_file.file_name().ok_or("no file name")?;
-    std::fs::copy(desktop_file, dir.join(name))
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let entry = std::fs::read(desktop_file).map_err(|e| e.to_string())?;
+    crate::files::write_atomic(&dir.join(name), &entry).map_err(|e| e.to_string())
 }
 
 /// Removes an app added by the user.

@@ -45,7 +45,7 @@ fn free_at(mount: &str) -> Option<u64> {
 }
 
 pub async fn list() -> Vec<Volume> {
-    let Ok(c) = Connection::system().await else {
+    let Ok(c) = dbus::connect(dbus::Bus::System).await else {
         return Vec::new();
     };
     let objects: Objects = match dbus::proxy(
@@ -230,6 +230,100 @@ fn du(dir: &std::path::Path) -> (u64, Vec<(std::path::PathBuf, u64)>) {
     items.sort_by_key(|x| std::cmp::Reverse(x.1));
     items.truncate(10);
     (total, items)
+}
+
+/// Drives plugged in while the shell runs, as they come: each new filesystem on a drive you
+/// plug in (USB stick, SD card), heard from udisks2's object manager (`InterfacesAdded`), as
+/// GNOME's removable-drive notice hears it. Nothing is read until one appears.
+pub fn plugged() -> impl futures::Stream<Item = Volume> {
+    use futures::{SinkExt, StreamExt};
+    crate::stream::channel(4, async |mut out| {
+        let Ok(c) = dbus::connect(dbus::Bus::System).await else {
+            return std::future::pending::<()>().await;
+        };
+        let Ok(om) = zbus::fdo::ObjectManagerProxy::builder(&c)
+            .destination(UD)
+            .and_then(|b| b.path("/org/freedesktop/UDisks2"))
+        else {
+            return std::future::pending::<()>().await;
+        };
+        let Ok(om) = om.build().await else {
+            return std::future::pending::<()>().await;
+        };
+        let Ok(mut added) = om.receive_interfaces_added().await else {
+            return std::future::pending::<()>().await;
+        };
+        while let Some(sig) = added.next().await {
+            let Ok(a) = sig.args() else {
+                continue;
+            };
+            if !a
+                .interfaces_and_properties()
+                .keys()
+                .any(|k| k.as_str() == "org.freedesktop.UDisks2.Filesystem")
+            {
+                continue;
+            }
+            let path = a.object_path().to_string();
+            if let Some(v) = list()
+                .await
+                .into_iter()
+                .find(|v| v.path == path && v.removable)
+                && out.send(v).await.is_err()
+            {
+                return;
+            }
+        }
+    })
+}
+
+/// Any filesystem appearing or going (a drive plugged in or pulled out, a phone's storage),
+/// heard from udisks2's object manager: once per change, for a list of drives to be read
+/// again (`list`). Mounting and ejecting done by kestrel itself are followed where they are
+/// asked for.
+pub fn changed() -> impl futures::Stream<Item = ()> {
+    use futures::{SinkExt, StreamExt};
+    crate::stream::channel(4, async |mut out| {
+        let Ok(c) = dbus::connect(dbus::Bus::System).await else {
+            return std::future::pending::<()>().await;
+        };
+        let Ok(om) = zbus::fdo::ObjectManagerProxy::builder(&c)
+            .destination(UD)
+            .and_then(|b| b.path("/org/freedesktop/UDisks2"))
+        else {
+            return std::future::pending::<()>().await;
+        };
+        let Ok(om) = om.build().await else {
+            return std::future::pending::<()>().await;
+        };
+        let (Ok(added), Ok(removed)) = (
+            om.receive_interfaces_added().await,
+            om.receive_interfaces_removed().await,
+        ) else {
+            return std::future::pending::<()>().await;
+        };
+        const FS: &str = "org.freedesktop.UDisks2.Filesystem";
+        let added = added.filter_map(|sig| async move {
+            let a = sig.args().ok()?;
+            a.interfaces_and_properties()
+                .keys()
+                .any(|k| k.as_str() == FS)
+                .then_some(())
+        });
+        let removed = removed.filter_map(|sig| async move {
+            let a = sig.args().ok()?;
+            a.interfaces()
+                .iter()
+                .any(|k| k.as_str() == FS)
+                .then_some(())
+        });
+        let mut both = futures::stream::select(Box::pin(added), Box::pin(removed));
+        while both.next().await.is_some() {
+            if out.send(()).await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 #[cfg(test)]

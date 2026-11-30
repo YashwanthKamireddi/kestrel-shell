@@ -1,0 +1,32 @@
+[package]
+name = "kestrel-scene"
+description = "kestrel's retained scene and render thread (Phase 4 groundwork): no iced"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+# The vendored, patched tiny-skia (workspace [patch]): rectangle-hint masks make a damage clip
+# a plain scan clip, with no per-pixel mask stage.
+tiny-skia = "0.11"
+# The render thread's own Wayland target (src/wayland.rs): the versions the shell already uses.
+wayland-client = "0.31"
+# The system libwayland (C) under wayland-client, for the whole process: EGL draws into a
+# surface through its `wl_display` and `wl_surface` pointers, which only this backend has (as
+# winit and glutin do). The protocol, queues and prepare_read work as before.
+wayland-backend = { version = "0.3", features = ["client_system"] }
+# Frosted glass: the compositor blurs behind the shapes the render thread presents.
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+memmap2 = "0.9"
+# The frame trace (KESTREL_TRACE=1).
+log = "0.4"
+rustix = { version = "1", features = ["fs", "event", "time"] }
+# Text: the shaping and glyph rasterising iced uses (the version already in the shell).
+cosmic-text = "0.15"
+# GPU drawing (src/gpu): GL ES 3 through EGL on the surface, as Noctalia draws. libEGL is
+# loaded at run time (a machine without it draws on the CPU, as before).
+glow = "0.16"
+khronos-egl = { version = "6", features = ["dynamic"] }
+wayland-egl = "0.32"
+# Live wallpapers (src/live.rs): the clips' pictures, decoded by the GPU (VA-API).
+kestrel-video = { path = "../kestrel-video" }

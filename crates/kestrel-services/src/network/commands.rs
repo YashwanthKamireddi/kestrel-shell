@@ -214,6 +214,36 @@ pub(super) async fn run_command(cmd: Command) -> zbus::Result<()> {
     Ok(())
 }
 
+/// While someone signs in on a network's sign-in page: NetworkManager is asked to check again
+/// every few seconds (its `CheckConnectivity`) until it is past the page or a few minutes
+/// went by, so "Sign in" goes as soon as the page lets them through instead of at its next
+/// check (5 minutes on). GNOME Shell's portal handler asks the same once its window closes;
+/// here the page is in the browser, whose closing is not seen.
+pub async fn after_sign_in() {
+    const PORTAL: u32 = 2;
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+    const TRIES: u32 = 36;
+    for _ in 0..TRIES {
+        tokio::time::sleep(EVERY).await;
+        let state: zbus::Result<u32> = async {
+            let c = dbus::system().await?;
+            dbus::proxy(&c, NM, NM_PATH, NM)
+                .await?
+                .call("CheckConnectivity", &())
+                .await
+        }
+        .await;
+        match state {
+            Ok(PORTAL) => {}
+            Ok(_) => return,
+            Err(e) => {
+                log::warn!("network: connectivity check: {e}");
+                return;
+            }
+        }
+    }
+}
+
 /// Waits for an activation to end: connected, or why not (in words people use). A password
 /// being asked for counts as waiting, so this can take as long as the person types.
 pub(super) async fn outcome(c: &Connection, ac: &OwnedObjectPath) -> zbus::Result<()> {

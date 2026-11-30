@@ -139,7 +139,7 @@ impl SecretAgent {
 pub fn agent() -> impl Stream<Item = Ask> {
     crate::stream::channel(8, async |mut out| {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let Ok(c) = Connection::system().await else {
+        let Ok(c) = dbus::connect(dbus::Bus::System).await else {
             return;
         };
         if let Err(e) = c.object_server().at(AGENT_PATH, SecretAgent { tx }).await {
@@ -168,7 +168,8 @@ pub fn agent() -> impl Stream<Item = Ask> {
             }
         }
         // NetworkManager restarting drops every agent: registered again when its name comes
-        // back.
+        // back. The questions the old one asked die with it (it will never cancel them): each
+        // is closed, so no prompt is left open answering nobody.
         let owner = async {
             let Ok(dbus) = zbus::fdo::DBusProxy::new(&c).await else {
                 return std::future::pending::<()>().await;
@@ -178,6 +179,13 @@ pub fn agent() -> impl Stream<Item = Ask> {
                 return std::future::pending::<()>().await;
             };
             while let Some(ch) = changes.next().await {
+                let ids: Vec<u64> = WAITING
+                    .lock()
+                    .map(|w| w.keys().copied().collect())
+                    .unwrap_or_default();
+                for id in ids {
+                    answer(id, None);
+                }
                 if register
                     && let Ok(a) = ch.args()
                     && a.new_owner().is_some()

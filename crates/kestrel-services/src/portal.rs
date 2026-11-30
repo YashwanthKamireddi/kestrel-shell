@@ -150,8 +150,8 @@ impl Settings {
 /// What apps ask the shell through the portal.
 #[derive(Clone, Debug)]
 pub enum Event {
-    /// A file to open or save as.
-    File(filechooser::Request),
+    /// A file to open or save as, or a request the app took back.
+    File(filechooser::Event),
     /// Which app should open something ("Open with…").
     OpenWith(appchooser::Event),
 }
@@ -163,7 +163,7 @@ pub fn stream() -> impl Stream<Item = Event> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (atx, mut arx) = tokio::sync::mpsc::unbounded_channel();
         let conn = async {
-            zbus::connection::Builder::session()?
+            crate::dbus::builder(crate::dbus::Bus::Session, crate::dbus::CALL_TIMEOUT)?
                 .serve_at(PATH, filechooser::Chooser::new(tx))?
                 .serve_at(PATH, appchooser::Chooser::new(atx))?
                 .serve_at(PATH, Settings)?
@@ -183,9 +183,12 @@ pub fn stream() -> impl Stream<Item = Event> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
         loop {
+            // Until the bus goes (the choosers keep their senders, so nothing else would end
+            // this): then the name is taken again on a new connection.
             let e = tokio::select! {
                 Some(r) = rx.recv() => Event::File(r),
                 Some(a) = arx.recv() => Event::OpenWith(a),
+                () = conn.closed() => break,
                 else => break,
             };
             if out.send(e).await.is_err() {

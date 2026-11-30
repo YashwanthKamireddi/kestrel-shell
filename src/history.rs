@@ -49,6 +49,7 @@ pub fn load() -> Vec<Notification> {
         .into_iter()
         .enumerate()
         .map(|(k, s)| Notification {
+            desktop: String::new(),
             id: RESTORED + k as u32,
             app: s.app,
             app_icon: s.app_icon,
@@ -94,12 +95,8 @@ pub fn save(list: &[Notification]) {
     };
     // In order with the other writes: a thread per save could finish an older save last.
     crate::disk::write(move || {
-        if let Some(d) = f.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let tmp = f.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &f);
+        if let Err(e) = crate::services::files::write_atomic(&f, &bytes) {
+            log::warn!("notification history: {e}");
         }
     });
 }

@@ -1,33 +1,22 @@
 //! Bluetooth: on, connected, or off (dimmed, still there to turn it on); opens the control
 //! centre's Bluetooth page.
 
-use crate::app::{App, Message, Output};
-use crate::panels::{PanelKind, control};
-use crate::theme::Scheme;
-use crate::ui::Icon;
-use iced::Element;
+use super::kit::*;
 
-pub fn view<'a>(
-    app: &'a App,
-    o: &'a Output,
-    s: Scheme,
-    open: Option<PanelKind>,
-) -> Vec<Element<'a, Message>> {
+pub fn view(app: &App, o: &Output, s: Scheme, open: Option<PanelKind>) -> Vec<View> {
     if !app.bt.available {
         return Vec::new();
     }
-    let id = o.id;
-    let (i, color) = if !app.bt.powered {
-        (Icon::BluetoothOff, s.ink_dim)
+    let (state, i, color) = if !app.bt.powered {
+        ("off", Icon::BluetoothOff, s.ink_dim)
     } else if app.bt.connected().next().is_some() {
-        (Icon::BluetoothConnected, s.ink)
+        ("connected", Icon::BluetoothConnected, s.ink)
     } else {
-        (Icon::Bluetooth, s.ink)
+        ("on", Icon::Bluetooth, s.ink)
     };
     let active = super::control_on(app, open, control::Page::Main);
     vec![
-        super::icon_chip(s, i, color, active)
-            .on_press_at(move |r| Message::ControlAt(control::Page::Main, id, r))
-            .into(),
+        symbol_chip(app, s, state, i, color, active)
+            .on_press(control_at(control::Page::Main, o.id)),
     ]
 }

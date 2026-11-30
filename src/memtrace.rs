@@ -44,7 +44,7 @@ fn record(ptr: *mut u8, size: usize) {
         // Only kestrel's own frames (and the first foreign one under them) say where.
         let place: String = bt
             .lines()
-            .filter(|l| l.contains("kestrel") || l.contains("iced") || l.contains("cosmic_text"))
+            .filter(|l| l.contains("kestrel") || l.contains("cosmic_text"))
             .filter(|l| !l.contains("memtrace") && !l.contains(" at "))
             .take(8)
             .map(str::trim)

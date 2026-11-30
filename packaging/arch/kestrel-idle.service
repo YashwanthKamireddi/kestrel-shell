@@ -1,0 +1,27 @@
+[Unit]
+Description=kestrel idle (dims, locks, turns screens off and suspends when idle; lock before sleep)
+# Its own process, apart from the shell, as COSMIC runs cosmic-idle and KDE keeps idle in
+# PowerDevil: the lock and suspend triggers must never die with the shell (docs/IDLE.md). It
+# replaces hypridle and refuses to run beside it (exit 3, not restarted). `make install` never
+# starts or restarts it: enabling it is the switch from hypridle (docs/IDLE.md, Cutover).
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+# Up before the shell, so the shell finds it holding Caffeine at its start.
+Before=kestrel.service
+StartLimitIntervalSec=0
+
+[Service]
+# Ready once it owns its bus name (after org.freedesktop.ScreenSaver).
+Type=dbus
+BusName=dev.kestrel.Idle
+ExecStart=/usr/bin/kestrel idle
+Restart=always
+RestartSec=1
+# 3: another idle manager (hypridle) holds org.freedesktop.ScreenSaver; two must never run.
+RestartPreventExitStatus=3
+Slice=session.slice
+MemoryLow=8M
+
+[Install]
+WantedBy=graphical-session.target

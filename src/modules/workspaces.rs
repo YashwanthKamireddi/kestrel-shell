@@ -1,94 +1,95 @@
 //! Workspaces: a click goes there, scrolling steps through them.
 
-use crate::app::{App, Message, Output};
-use crate::panels::PanelKind;
-use crate::shell::bar::{SLOT, SLOT_GAP};
-use crate::theme::{self, Scheme, text};
-use crate::ui::{self, label_w};
-use iced::Element;
-use iced::widget::{Space, container, pin, row, stack};
+use super::kit::*;
 
-/// Workspaces: the one you are on is an accent circle that stretches toward the next as you
-/// move (its two edges are separate springs: the leading edge goes first, the trailing one
-/// follows) and settles round on it. Open workspaces show their app's icon, empty ones a quiet
-/// number. No shape behind occupied ones (design call 2026-11-16: the bar's pill already groups
-/// them; a second layer inside it was not needed).
-pub fn view<'a>(
-    app: &'a App,
-    o: &'a Output,
-    s: Scheme,
-    _open: Option<PanelKind>,
-) -> Vec<Element<'a, Message>> {
+/// A workspace's app icon (prepared off the UI thread when an app first shows: `Message::Hypr`).
+pub const ICON: f32 = 16.0;
+use crate::shell::bar::{SLOT, SLOT_GAP};
+
+pub fn view(app: &App, o: &Output, s: Scheme, _open: Option<PanelKind>) -> Vec<View> {
     vec![slots(app, o, s)]
 }
 
-fn slots<'a>(app: &'a App, o: &'a Output, s: Scheme) -> Element<'a, Message> {
+/// Workspaces (`modules::workspaces`): the one you are on is an accent circle that stretches
+/// toward the next as you move (its edges on springs of their own: the leading one goes first,
+/// the trailing one follows) and settles round on it. Open workspaces show their app's icon,
+/// empty ones a quiet number.
+fn slots(app: &App, o: &Output, s: Scheme) -> View {
     let active = app.hypr.active_on(&o.name).unwrap_or(1);
-    let (first, n) = crate::shell::bar::group(active, app.config.workspaces);
-    let prev = crate::shell::bar::scroll_target(&app.hypr, active, app.config.workspaces, -1);
-    let next = crate::shell::bar::scroll_target(&app.hypr, active, app.config.workspaces, 1);
+    let n_ws = app.config.workspaces;
+    let (first, n) = crate::shell::bar::group(active, n_ws);
+    let prev = crate::shell::bar::scroll_target(&app.hypr, active, n_ws, -1);
+    let next = crate::shell::bar::scroll_target(&app.hypr, active, n_ws, 1);
     let stride = SLOT + SLOT_GAP;
-    // The circle and the occupied shapes: a little smaller than a slot.
+    // The circle: a little smaller than a slot.
     const DOT: f32 = 22.0;
-    // The active circle's span (left and right edges, springing separately).
-    let (cap_l, cap_r) = (o.pill_x.value, o.pill_r.value.max(o.pill_x.value + SLOT));
-    let slots = row((first..first + n as i32).map(|id| {
-        let left = (id - first) as f32 * stride;
-        // How much of the active circle covers this slot: its content turns dark as it does.
-        let over = ((cap_r.min(left + SLOT) - cap_l.max(left)) / SLOT).clamp(0.0, 1.0);
-        let ws = app
-            .hypr
-            .workspaces
-            .iter()
-            .find(|w| w.id == id && w.windows > 0);
-        let icon_of = ws.filter(|w| !w.app.is_empty()).and_then(|w| {
-            crate::services::icons::lookup(&crate::services::apps::icon_for_class(&w.app))
-        });
-        // On the accent circle the number is in the accent's own dark ink, as on the toggles.
-        let ink = crate::theme::color::mix(
-            if ws.is_some() { s.ink_dim } else { s.ink_faint },
-            s.on_accent,
-            over,
-        );
-        let content: Element<'a, Message> = match icon_of {
-            Some(path) => ui::image_file(&path, 16.0),
-            None => label_w(id.to_string(), text::SMALL, ink, theme::SEMIBOLD).into(),
-        };
-        ui::control(container(content).center(SLOT))
-            .radius(SLOT / 2.0)
-            .on_press(Message::Dispatch(
-                crate::services::compositor::Action::FocusWorkspace(id),
-            ))
-            .on_scroll(move |lines| {
-                Message::Dispatch(crate::services::compositor::Action::FocusWorkspace(
-                    if lines > 0.0 { prev } else { next },
-                ))
-            })
-            .into()
-    }))
-    .spacing(SLOT_GAP);
     let width = n as f32 * stride - SLOT_GAP;
-    let layers = stack![].width(width).height(SLOT);
-    // Small and see-through (design call 2026-11-13: the full-size bright circle took over the
-    // workspace it marked): the accent at part strength, just behind the icon or number.
-    let active = container(Space::new())
-        .width(cap_r - cap_l - (SLOT - DOT))
-        .height(DOT)
-        .style(move |_| container::Style {
-            // The same solid accent as the control centre's toggles and sliders (a faded one
-            // looked dull and unlike them); small, so it marks without taking over.
-            background: Some(s.fade(s.accent).into()),
-            border: iced::Border::default().rounded(DOT / 2.0),
-            ..container::Style::default()
-        });
-    layers
-        .push(
-            pin(active)
-                .x(cap_l + (SLOT - DOT) / 2.0)
-                .y((SLOT - DOT) / 2.0)
-                .width(width)
-                .height(SLOT),
-        )
-        .push(slots)
-        .into()
+    let ease = Motion::EaseOut(std::time::Duration::from_secs_f32(crate::motion::secs(
+        tok::HOVER_IN,
+    )));
+    let slots = row()
+        .layer()
+        .gap(SLOT_GAP)
+        .children((first..first + n as i32).map(|id| {
+            let ws = app
+                .hypr
+                .workspaces
+                .iter()
+                .find(|w| w.id == id && w.windows > 0);
+            let picture = ws
+                .filter(|w| !w.app.is_empty())
+                .and_then(|w| {
+                    crate::services::icons::lookup(&crate::services::apps::icon_for_class(&w.app))
+                })
+                .and_then(|p| crate::ui::sharp_file(&p, ICON));
+            // On the accent circle the number is in the accent's own dark ink.
+            let ink = if id == active {
+                s.on_accent
+            } else if ws.is_some() {
+                s.ink_dim
+            } else {
+                s.ink_faint
+            };
+            let content = match picture {
+                Some(p) => kestrel_ui::image(p).size(16.0, 16.0),
+                None => label_w(id.to_string(), text::SMALL, ink, theme::SEMIBOLD).motion(ease),
+            };
+            el().key(format!("ws{id}"))
+                .size(SLOT, SLOT)
+                .center()
+                .radius(SLOT / 2.0)
+                .child(content)
+                .on_press(send(Message::Dispatch(
+                    crate::services::compositor::Action::FocusWorkspace(id),
+                )))
+                // Every workspace at once (p3dro's workspaces open the overview so).
+                .on_right_press(send(Message::Ipc("toggle overview".into())))
+                .on_scroll(move |b: &mut Outbox, w| {
+                    let l = lines(w);
+                    if l != 0.0 {
+                        b.messages.push(Message::Dispatch(
+                            crate::services::compositor::Action::FocusWorkspace(if l > 0.0 {
+                                prev
+                            } else {
+                                next
+                            }),
+                        ));
+                    }
+                })
+        }));
+    // The solid accent, small, just behind the icon or number.
+    let x = (active.max(1) - first) as f32 * stride + (SLOT - DOT) / 2.0;
+    let mut circle = el()
+        .key("active")
+        .size(DOT, DOT)
+        .at(x, (SLOT - DOT) / 2.0)
+        .radius(DOT / 2.0)
+        .fill(rgba(s.fade(s.accent)));
+    if let (Some(lead), Some(trail)) = (spring(tok::SPRING_LEAD), spring(tok::SPRING_TRAIL)) {
+        circle = circle.stretch(lead, trail);
+    }
+    el().key("workspaces")
+        .size(width, SLOT)
+        .child(circle)
+        .child(slots)
 }

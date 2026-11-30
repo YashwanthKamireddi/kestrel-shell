@@ -4,19 +4,11 @@
 //! Shown only while something asks, like the file picker.
 
 use super::action::Action;
-use super::cx::Cx;
 use crate::services::appchooser::{self, Ask};
 use crate::theme::{self, text, tok};
-use crate::ui::{self, Icon, control, label, label_w};
-use iced::widget::{column, container, row};
-use iced::{Alignment, Element, Length};
+use crate::ui::{self, Icon};
 
 pub const WIDTH: f32 = tok::PANEL_S;
-
-/// The first choice: it has the keyboard when the panel opens, so Enter opens with the app
-/// suggested (a list starts on its first item: Material 3, Raycast).
-pub static FIRST: std::sync::LazyLock<iced::widget::Id> =
-    std::sync::LazyLock::new(|| iced::widget::Id::new("open-with-first"));
 
 type Act = Action<Message>;
 
@@ -79,55 +71,82 @@ fn ordered(a: &Ask) -> Vec<&str> {
     v
 }
 
-pub fn view<'a>(st: &'a State, cx: &Cx<'a>) -> Element<'a, Message> {
-    let s = cx.scheme;
+/// "Open with" on kestrel's own core: the same title, Cancel and apps, arriving in turn; the
+/// keyboard starts on the first app (`panels::core_starts_focused`).
+pub fn core_view(app: &crate::app::App) -> crate::ui::core::View {
+    use crate::app::Message as App;
+    use crate::ui::control::Kind;
+    use crate::ui::core::{self as k, section, send};
+    use kestrel_ui::{col, el, row};
+    let st = &app.panels.open_with;
+    let s = app.scheme;
+    let msg = |m: Message| App::Panel(super::Message::OpenWith(m));
     let Some(a) = &st.ask else {
-        return iced::widget::Space::new().into();
+        return el();
     };
     let title = if a.what.is_empty() {
         "Open with".to_string()
     } else {
         format!("Open “{}” with", ui::ellipsize(&a.what, 32))
     };
-    let mut list = column![].spacing(tok::XXS);
+    let head = row()
+        .w_full()
+        .gap(tok::M)
+        .center_cross()
+        .child(
+            el().grow()
+                .child(k::label_w(title, text::BODY, s.ink, theme::SEMIBOLD)),
+        )
+        .child(
+            k::pill(s, k::label("Cancel", text::SMALL, s.ink), Kind::Tonal)
+                .on_press(send(msg(Message::Cancel))),
+        );
+    let mut parts = vec![("head".to_string(), head)];
+    if a.choices.is_empty() {
+        parts.push((
+            "none".into(),
+            col()
+                .w_full()
+                .h(tok::H_ROW2)
+                .center_cross()
+                .child(el().h(2.0 * tok::XXXL))
+                .child(k::label("No app here opens this", text::BODY, s.ink_dim)),
+        ));
+    }
     for (i, id) in ordered(a).into_iter().enumerate() {
         let name = crate::services::apps::name_for_class(id);
-        let mut words = column![label_w(name, text::BODY, s.ink, theme::MEDIUM)];
+        let mut words = col().child(k::label_w(name, text::BODY, s.ink, theme::MEDIUM));
         if i == 0 && a.last.as_deref() == Some(id) {
-            words = words.push(label("Used last time", text::CAPTION, s.ink_dim));
+            words = words.child(k::label("Used last time", text::CAPTION, s.ink_dim));
         }
-        let row = control(
-            row![ui::app_icon(s, id, tok::ICON_XXL, Icon::AppWindow), words]
-                .spacing(tok::L)
-                .align_y(Alignment::Center),
-        )
-        .padding([tok::S, tok::L])
-        .width(Length::Fill)
-        .radius(tok::R_ROW())
-        .kind(s, crate::ui::control::Kind::Ghost)
-        .on_press(Message::Choose(id.to_string()));
-        list = list.push(if i == 0 { row.id(FIRST.clone()) } else { row });
-    }
-    let body: Element<'a, Message> = if a.choices.is_empty() {
-        ui::empty_reason(s, "No app here opens this".into(), tok::H_ROW2)
-    } else {
-        list.into()
-    };
-    let head = row![
-        label_w(title, text::TITLE, s.ink, theme::SEMIBOLD).width(Length::Fill),
-        ui::button(
+        let r = k::kind(
+            row()
+                .w_full()
+                .padding(tok::L, tok::S)
+                .gap(tok::L)
+                .center_cross()
+                .radius(tok::R_ROW())
+                .child(k::app_icon(s, id, tok::ICON_XXL, Icon::AppWindow))
+                .child(words),
             s,
-            "Cancel",
-            crate::ui::control::Pill::Plain,
-            Some(Message::Cancel)
-        ),
-    ]
-    .spacing(tok::M)
-    .align_y(Alignment::Center);
-    container(column![head, body].spacing(tok::L))
-        .padding(tok::PANEL_PAD)
-        .width(Length::Fill)
-        .into()
+            Kind::Ghost,
+        )
+        .on_press(send(msg(Message::Choose(id.to_string()))));
+        parts.push((id.to_string(), r));
+    }
+    col()
+        .w_full()
+        .padding(tok::PANEL_PAD, tok::PANEL_PAD)
+        .gap(tok::XXS)
+        .children(parts.into_iter().enumerate().map(|(i, (key, e))| {
+            // The title a little further from the list than its rows are apart.
+            let e = if i == 0 {
+                col().w_full().child(e).child(el().h(tok::L - tok::XXS))
+            } else {
+                e
+            };
+            section(e, &key)
+        }))
 }
 
 #[cfg(test)]

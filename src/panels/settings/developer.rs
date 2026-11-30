@@ -3,7 +3,6 @@
 use super::*;
 use crate::theme::tok;
 // Explicit: the prelude has a `column!` of its own (the source line).
-use iced::widget::column;
 
 /// What `kestrel <command>` does (the IPC the keybinds use): (what, the command).
 pub(super) const COMMANDS: [(&str, &str); 11] = [
@@ -23,16 +22,14 @@ pub(super) const COMMANDS: [(&str, &str); 11] = [
 /// Panels `kestrel toggle` opens.
 pub(super) const PANELS: &str = "launcher overview control calendar power clipboard emoji wallpaper keys capture monitor weather files media privacy settings";
 
-pub(super) fn developer_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// The page on kestrel's own core.
+pub(super) fn developer_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{button_ink, copy_row, group, row_of};
+    use crate::ui::core::{label, paragraph};
     let s = cx.scheme;
     let cfg = crate::config::path();
     let lua = cfg.with_file_name("init.lua");
-    let open = |p: std::path::PathBuf| -> Element<'_, Message> {
-        control(label("Open", text::SMALL, s.ink))
-            .pill(s, crate::ui::control::Pill::Plain)
-            .on_press(Message::OpenFile(p))
-            .into()
-    };
+    let open = |p: std::path::PathBuf| button_ink(s, "Open", s.ink, Message::OpenFile(p));
     let mut out = Vec::new();
     out.extend(group(
         s,
@@ -42,55 +39,51 @@ pub(super) fn developer_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, 
             row_of(s, "Lua (bar, widgets, events)", None, open(lua)),
             row_of(
                 s,
+                "Draw on the GPU",
+                None,
+                super::kit::switch(s, cx.config.gpu, "gpu", Message::Gpu(!cx.config.gpu)),
+            ),
+            row_of(
+                s,
                 "Log",
                 None,
-                control(label("Show", text::SMALL, s.ink))
-                    .pill(s, crate::ui::control::Pill::Plain)
-                    .on_press(Message::InTerminal(
-                        "journalctl --user -u kestrel -f -n 200",
-                        "kestrel log",
-                    ))
-                    .into(),
+                button_ink(
+                    s,
+                    "Show",
+                    s.ink,
+                    Message::InTerminal("journalctl --user -u kestrel -f -n 200", "kestrel log"),
+                ),
             ),
             row_of(
                 s,
                 "Restart the shell",
                 None,
-                control(label(
+                button_ink(
+                    s,
                     if st.restart_armed {
                         "Restart?"
                     } else {
                         "Restart"
                     },
-                    text::SMALL,
                     if st.restart_armed { s.bad } else { s.ink },
-                ))
-                .pill(s, crate::ui::control::Pill::Plain)
-                .on_press(Message::Restart)
-                .into(),
+                    Message::Restart,
+                ),
             ),
         ],
     ));
-    let mut rows: Vec<Option<Element<'_, Message>>> = COMMANDS
+    let mut rows: Vec<Option<crate::ui::core::View>> = COMMANDS
         .iter()
         .map(|(what, cmd)| copy_row(s, what, (*cmd).to_string()))
         .collect();
     // The panels' names, wrapped under their title (too long for one row).
+    let width = super::READING_W - 2.0 * tok::XL;
     rows.push(Some(
-        container(
-            column![
-                label("Panels for toggle", text::BODY, s.ink),
-                iced::widget::text(PANELS)
-                    .size(text::SMALL)
-                    .color(s.ink_dim)
-                    .font(theme::FONT)
-                    .wrapping(iced::widget::text::Wrapping::Word),
-            ]
-            .spacing(tok::XS),
-        )
-        .padding([tok::L, tok::XL])
-        .width(Length::Fill)
-        .into(),
+        kestrel_ui::col()
+            .w_full()
+            .padding(tok::XL, tok::L)
+            .gap(tok::XS)
+            .child(label("Panels for toggle", text::BODY, s.ink))
+            .child(paragraph(PANELS, text::SMALL, s.ink_dim, width, 1.3)),
     ));
     out.extend(group(s, Some("Commands (a click copies)"), rows));
     out

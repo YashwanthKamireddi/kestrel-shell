@@ -148,9 +148,15 @@ fn changeset(path: &str, value: Option<Variant<'static>>) -> Result<Vec<u8>, Str
 }
 
 /// Sets a key (in its schema's type), as `gsettings set` does.
+/// The compiled schemas are read on a blocking thread: a task's first steps run on the
+/// shell's UI thread until it waits, and a slider sends one of these per step.
 pub async fn set(schema: &str, key: &str, v: Set) -> Result<(), String> {
-    let (path, default) =
-        schema_key(schema, key).ok_or_else(|| format!("no key {schema} {key}"))?;
+    let (s, k) = (schema.to_string(), key.to_string());
+    let (path, default) = tokio::task::spawn_blocking(move || schema_key(&s, &k))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| format!("no key {schema} {key}"))?;
     let value =
         typed(&v, &default).ok_or_else(|| format!("{schema} {key}: {v:?} is not its type"))?;
     let blob = changeset(&format!("{path}{key}"), Some(value))?;

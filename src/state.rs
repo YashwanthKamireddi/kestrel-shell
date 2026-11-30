@@ -1,5 +1,5 @@
 //! What the shell remembers between runs, in one file: `$XDG_STATE_HOME/kestrel/state.toml`,
-//! one table per owner (`[tray]`, `[emoji]`, `[files]`, `[launcher]`, `[toggles]`). Never the user's
+//! one table per owner (`[tray]`, `[emoji]`, `[files]`, `[launcher]`, `[toggles]`, `[clocks]`). Never the user's
 //! settings: those are config.toml. Written whole and atomically (a temporary file renamed
 //! over it), so a crash mid-write never leaves it half written. The loose files kestrel used
 //! before are read once and removed.
@@ -23,6 +23,28 @@ pub struct State {
     /// The colours in use, as the seed they were made from: the prompt process (prompt.rs)
     /// draws with the same colours as the shell.
     pub look: Look,
+    /// The timer, stopwatch and alarms (`crate::clocks`), so a restarted shell keeps them.
+    pub clocks: crate::clocks::Clocks,
+    pub power: Power,
+    pub health: Health,
+}
+
+/// System health notices (`app::alerts::low_space`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct Health {
+    /// Each path whose low disk space was told: the share free then (0 to 1) and when (seconds
+    /// since 1970), so a restart or a reboot does not tell it again unless it got worse.
+    pub disk: BTreeMap<String, (f64, u64)>,
+}
+
+/// Power by source (`app::power`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct Power {
+    /// Power saver is on because the battery reached `[power] saver_at`, not by choice: it is
+    /// not kept as the battery's own mode when the charger comes.
+    pub saver_by_itself: bool,
 }
 
 /// A colour seed (theme::Seed) as it is kept.
@@ -55,6 +77,10 @@ pub struct Toggles {
     pub airplane: Option<(bool, bool)>,
     /// Do not disturb ends by itself at this time (seconds since 1970); None: until turned off.
     pub dnd_until: Option<u64>,
+    /// Caffeine ends by itself at this time (seconds since 1970); None: until turned off.
+    pub caffeine_until: Option<u64>,
+    /// The music panel's lyrics turned off (its "Lyrics" switch): none shown, none asked for.
+    pub lyrics_off: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -78,6 +104,10 @@ pub struct Files {
     pub last_folder: Option<String>,
     /// How each folder was last sorted (folder → "name", "modified-desc", …).
     pub sort: BTreeMap<String, String>,
+    /// Hidden files shown (GTK's chooser keeps its "show-hidden" the same way).
+    pub hidden: bool,
+    /// Shown as a grid of thumbnails, not a list.
+    pub grid: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -156,17 +186,10 @@ fn save(s: &State) {
     if cfg!(test) {
         return;
     }
-    let p = path();
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     let Ok(body) = toml::to_string_pretty(s) else {
         return;
     };
-    let tmp = p.with_extension("toml.tmp");
-    if std::fs::write(&tmp, body).is_ok()
-        && let Err(e) = std::fs::rename(&tmp, &p)
-    {
+    if let Err(e) = crate::services::files::write_atomic(&path(), body.as_bytes()) {
         log::warn!("state.toml: {e}");
     }
 }

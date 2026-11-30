@@ -1,9 +1,72 @@
-//! Idle times: when the session locks, the screen turns off and the computer suspends, read
-//! from and written into hypridle's own config (~/.config/hypr/hypridle.conf), changing only the
-//! three `timeout = …` lines (and the summary comment at the top, so it stays true); then
-//! hypridle is started again through Hyprland (so it is not a child of the shell).
+//! The idle manager, whichever runs.
+//!
+//! - `kestrel idle` (src/idle, docs/IDLE.md): its bus API, as the shell uses it (`kestrel_in_charge`,
+//!   caffeine). Its times live in config.toml's `[idle]`.
+//! - hypridle, until the switch: idle times (when the session locks, the screen turns off and the
+//!   computer suspends) read from and written into hypridle's own config
+//!   (~/.config/hypr/hypridle.conf), changing only the three `timeout = …` lines (and the summary
+//!   comment at the top, so it stays true); then hypridle is started again through Hyprland (so
+//!   it is not a child of the shell).
 
 use std::path::PathBuf;
+
+// --- kestrel idle's bus API (client side) -------------------------------------------------------
+
+/// `kestrel idle`'s name, object and interface on the session bus.
+pub const BUS: &str = "dev.kestrel.Idle";
+pub const OBJECT: &str = "/dev/kestrel/Idle";
+pub const IFACE: &str = "dev.kestrel.Idle";
+
+/// Whether `kestrel idle` is the idle manager now (its name has an owner on the session bus).
+/// It refuses to start while another idle manager holds org.freedesktop.ScreenSaver, so this
+/// also means hypridle is not running.
+pub async fn kestrel_in_charge() -> bool {
+    let Ok(c) = crate::dbus::session().await else {
+        return false;
+    };
+    let Ok(bus) = zbus::fdo::DBusProxy::new(&c).await else {
+        return false;
+    };
+    let Ok(name) = zbus::names::BusName::try_from(BUS) else {
+        return false;
+    };
+    bus.name_has_owner(name).await.unwrap_or(false)
+}
+
+/// Turns kestrel idle's caffeine on or off.
+pub async fn set_caffeine(on: bool) -> zbus::Result<()> {
+    let c = crate::dbus::session().await?;
+    crate::dbus::proxy(&c, BUS, OBJECT, IFACE)
+        .await?
+        .call::<_, _, ()>("SetCaffeine", &(on,))
+        .await
+}
+
+/// kestrel idle's caffeine as it holds it, now and after every change; None while kestrel idle
+/// is not running (hypridle is the idle manager).
+pub fn caffeine() -> impl futures::Stream<Item = Option<bool>> {
+    crate::stream::channel(4, async |mut out| {
+        let Ok(c) = crate::dbus::connect(crate::dbus::Bus::Session).await else {
+            return;
+        };
+        let Ok(mut changes) = crate::dbus::changes(&c, BUS).await else {
+            return;
+        };
+        crate::dbus::follow(
+            "idle",
+            &mut changes,
+            || async {
+                crate::dbus::get::<bool>(&c, BUS, OBJECT, IFACE, "Caffeine")
+                    .await
+                    .map(Some)
+            },
+            &mut out,
+        )
+        .await;
+    })
+}
+
+// --- hypridle ------------------------------------------------------------------------------------
 
 /// What happens after a while without input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,8 +191,10 @@ fn with(text: &str, step: Step, secs: u64) -> Option<String> {
     Some(lines.join("\n") + "\n")
 }
 
-/// Sets `step` to `secs` and restarts hypridle so it takes effect.
-pub async fn set(step: Step, secs: u64) -> Result<(), String> {
+/// Sets `step` to `secs` in hypridle.conf; true when the file changed (then `restart` makes
+/// hypridle read it). Blocking: the shell runs it on its disk writer, so two changes made
+/// quickly (two steps) are each read and written in turn, never one over the other.
+pub fn set(step: Step, secs: u64) -> Result<bool, String> {
     let p = path().ok_or("no home folder")?;
     let text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
     // Already that: the file is left exactly as it is.
@@ -137,20 +202,22 @@ pub async fn set(step: Step, secs: u64) -> Result<(), String> {
         .iter()
         .any(|(s, _, n)| *s == step && *n == secs)
     {
-        return Ok(());
+        return Ok(false);
     }
     let new = with(&text, step, secs).ok_or("that idle step is not set up in hypridle.conf")?;
-    std::fs::write(&p, new).map_err(|e| e.to_string())?;
-    // hypridle reads its config once: started again by Hyprland (as at login).
-    restart_hypridle().await;
-    Ok(())
+    crate::files::write_atomic(&p, new.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// hypridle reads its config once: this session's is stopped and started again by Hyprland
 /// (as at login). Only the hypridle of this Hyprland session (another session's, a nested
-/// test compositor's, are left alone: `pkill -x hypridle` stopped every one).
-async fn restart_hypridle() {
-    for (pid, _) in crate::session::processes("hypridle") {
+/// test compositor's, are left alone: `pkill -x hypridle` stopped every one). Found on a
+/// blocking thread (every process's name and environment are read).
+pub async fn restart() {
+    let found = tokio::task::spawn_blocking(|| crate::session::processes("hypridle"))
+        .await
+        .unwrap_or_default();
+    for (pid, _) in found {
         // Safety: SIGTERM to this session's hypridle (matched by name and session).
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGTERM);
@@ -219,16 +286,17 @@ fn with_lock_on_sleep(text: &str, on: bool) -> String {
     out.join("\n") + "\n"
 }
 
-/// Locks before sleeping, or not; hypridle started again to read it.
-pub async fn set_lock_on_sleep(on: bool) -> Result<(), String> {
+/// Locks before sleeping, or not, in hypridle.conf; true when the file changed (then
+/// `restart`). Blocking, for the shell's disk writer, as `set`.
+pub fn set_lock_on_sleep(on: bool) -> Result<bool, String> {
     let p = path().ok_or("no home folder")?;
     let text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
     if locks_on_sleep(&text) == on {
-        return Ok(());
+        return Ok(false);
     }
-    std::fs::write(&p, with_lock_on_sleep(&text, on)).map_err(|e| e.to_string())?;
-    restart_hypridle().await;
-    Ok(())
+    crate::files::write_atomic(&p, with_lock_on_sleep(&text, on).as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 #[cfg(test)]

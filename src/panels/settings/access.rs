@@ -2,7 +2,9 @@
 
 use super::*;
 
-pub(super) fn access_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// The page on kestrel's own core.
+pub(super) fn access_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{group, hypr_row, row_of, segments, switch};
     let s = cx.scheme;
     let ts = st.text_scale;
     let sizes: Vec<(&str, bool, Message)> = [("Default", 1.0f32), ("Large", 1.25), ("Larger", 1.5)]
@@ -28,7 +30,7 @@ pub(super) fn access_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Mes
             s,
             "Mono audio",
             None,
-            ui::switch(s, on, Message::MonoSet(!on)),
+            switch(s, on, "mono", Message::MonoSet(!on)),
         ));
     }
     group(s, None, rows).into_iter().collect()

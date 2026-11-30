@@ -135,10 +135,23 @@ const PASTE_LIMIT: usize = 16 << 20;
 pub fn paste_text() -> Option<String> {
     let (tx, rx) = std::sync::mpsc::channel();
     if !ask(Ask::Paste(tx)) {
+        log::warn!("clipboard: nothing to paste from (the clipboard connection is not up)");
         return None;
     }
     let deadline = std::time::Instant::now() + PASTE_WAIT;
-    let fd = rx.recv_timeout(PASTE_WAIT).ok()??;
+    // Every way a paste comes to nothing says why (a paste that did nothing, 2026-11-23,
+    // left no trace to find the cause by).
+    let fd = match rx.recv_timeout(PASTE_WAIT) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => {
+            log::info!("clipboard: nothing to paste (no copy, or none offered as text)");
+            return None;
+        }
+        Err(_) => {
+            log::warn!("clipboard: the clipboard connection did not answer the paste in time");
+            return None;
+        }
+    };
     let mut file = std::fs::File::from(fd);
     let mut data = Vec::new();
     let mut buf = [0u8; 64 << 10];
@@ -556,7 +569,7 @@ fn keep(data: &[u8], mime: &str) -> Option<String> {
         .ok()?
         .as_millis();
     let path = dir.join(format!("{ms}.{ext}"));
-    std::fs::write(&path, data).ok()?;
+    crate::files::write_atomic(&path, data).ok()?;
     let mut old: Vec<_> = std::fs::read_dir(&dir)
         .ok()?
         .flatten()

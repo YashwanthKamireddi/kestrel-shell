@@ -8,15 +8,17 @@ pub(super) async fn gsettings_privacy(key: &'static str, value: crate::services:
     }
 }
 
-pub(super) fn privacy_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Message>> {
+/// The page on kestrel's own core.
+pub(super) fn privacy_core(st: &State, cx: &Cx<'_>) -> Vec<crate::ui::core::View> {
+    use super::kit::{button_ink, group, row_of, segments, switch, value_row};
+    use crate::ui::core::label;
     let s = cx.scheme;
     let Some((lock, remember, days)) = st.privacy else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    // Camera and microphone: what uses them now and what did in the last 10 minutes.
     {
-        let mut rows: Vec<Option<Element<'_, Message>>> = Vec::new();
+        let mut rows = Vec::new();
         let now = |device: &'static str, apps: &[String]| {
             if apps.is_empty() {
                 None
@@ -55,26 +57,24 @@ pub(super) fn privacy_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
                 s,
                 "Lock when the laptop sleeps",
                 None,
-                ui::switch(s, on, Message::LockOnSleep(!on)),
+                switch(s, on, "lock-sleep", Message::LockOnSleep(!on)),
             )],
         ));
     }
     let clear = |which: u8, what: &'static str| {
         let armed = st.clear_armed == Some(which);
-        control(label(
+        button_ink(
+            s,
             if armed { "Clear?" } else { what },
-            text::SMALL,
             if armed { s.bad } else { s.ink },
-        ))
-        .pill(s, crate::ui::control::Pill::Plain)
-        .on_press(Message::Clear(which))
-        .into()
+            Message::Clear(which),
+        )
     };
     let mut recent = vec![row_of(
         s,
         "Remember files used",
         None,
-        ui::switch(s, remember, Message::RememberRecent(!remember)),
+        switch(s, remember, "remember", Message::RememberRecent(!remember)),
     )];
     if remember {
         let opts: Vec<(&str, bool, Message)> = [
@@ -96,7 +96,7 @@ pub(super) fn privacy_page<'a>(st: &'a State, cx: &Cx<'a>) -> Vec<Element<'a, Me
         vec![row_of(s, "Clipboard history", None, clear(1, "Clear"))],
     ));
     if let Some(e) = &st.error {
-        out.push(label(e.clone(), text::SMALL, s.bad).into());
+        out.push(label(e.clone(), text::SMALL, s.bad));
     }
     out
 }

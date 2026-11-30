@@ -5,7 +5,7 @@
 //! another system, a device can share its keys with it: forgetting means pairing again on both).
 
 use super::dbus;
-use futures::{SinkExt, Stream, StreamExt};
+use futures::{SinkExt, Stream};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use tokio::sync::mpsc;
@@ -166,11 +166,15 @@ fn reason(e: &zbus::Error) -> String {
 }
 
 /// One connection for every command, kept: BlueZ ends a search when the connection that
-/// started it closes, so a connection per command stopped searching at once.
-static CONN: tokio::sync::OnceCell<Connection> = tokio::sync::OnceCell::const_new();
+/// started it closes, so a connection per command stopped searching at once. Its own, not
+/// `dbus::system`'s, so nothing else's use bears on that; made again if it closed. Its calls
+/// wait up to 3 minutes, not the usual 25 s: pairing answers only once the person has
+/// confirmed the code on both devices.
+static CONN: dbus::Kept =
+    dbus::Kept::with_timeout(dbus::Bus::System, std::time::Duration::from_secs(180));
 
 async fn run_command(cmd: Command) -> zbus::Result<()> {
-    let c = CONN.get_or_try_init(Connection::system).await?.clone();
+    let c = CONN.get().await?;
     match cmd {
         Command::SetPowered(on) => {
             let s = read(&c).await?;
@@ -258,68 +262,19 @@ async fn run_command(cmd: Command) -> zbus::Result<()> {
     Ok(())
 }
 
-/// The service's state stream: a snapshot on start and after every change.
+/// The service's state stream: a snapshot on start and after every change (`dbus::follow`:
+/// "no Bluetooth" when BlueZ is not on the bus, the last state kept through a passing
+/// failure).
 pub fn stream() -> impl Stream<Item = State> {
     crate::stream::channel(4, async |mut out| {
-        let Ok(c) = Connection::system().await else {
+        let Ok(c) = dbus::connect(dbus::Bus::System).await else {
             return;
         };
         let Ok(mut changes) = dbus::changes(&c, BLUEZ).await else {
             return;
         };
-        let mut last = None;
-        loop {
-            let got = outcome(read(&c).await);
-            if let Some(s) = &got
-                && last.as_ref() != Some(s)
-            {
-                last = Some(s.clone());
-                let _ = out.send(s.clone()).await;
-            }
-            // A failed read is tried again soon even if BlueZ says nothing more: the state is
-            // re-read from its source, not left to the next event.
-            let next = changes.next();
-            let ended = if got.is_some() {
-                next.await.is_none()
-            } else {
-                matches!(tokio::time::timeout(RETRY, next).await, Ok(None))
-            };
-            if ended {
-                return;
-            }
-        }
+        dbus::follow("bluetooth", &mut changes, || read(&c), &mut out).await;
     })
-}
-
-/// How soon a read that failed for a passing reason is tried again.
-const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// What a read says to show: its state; "no Bluetooth" when BlueZ is not on the bus (a real
-/// absence, like a removed adapter, which reads fine with no adapter in it); or nothing new
-/// when the read failed for a passing reason (a timeout, a busy daemon), so Bluetooth does not
-/// flash as missing.
-fn outcome(r: zbus::Result<State>) -> Option<State> {
-    match r {
-        Ok(s) => Some(s),
-        Err(e) if absent(&e) => Some(State::default()),
-        Err(e) => {
-            log::warn!("bluetooth: read failed, the last state is kept ({e})");
-            None
-        }
-    }
-}
-
-/// The error says BlueZ is not running (no owner for its bus name).
-fn absent(e: &zbus::Error) -> bool {
-    let name = match e {
-        zbus::Error::MethodError(name, ..) => name.to_string(),
-        zbus::Error::FDO(e) => zbus::DBusError::name(e.as_ref()).to_string(),
-        _ => return false,
-    };
-    matches!(
-        name.as_str(),
-        "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner"
-    )
 }
 
 /// Searches for devices for as long as the stream is polled (the Bluetooth page is open): the
@@ -589,7 +544,8 @@ pub fn agent() -> impl Stream<Item = Ask> {
         }
         let (tx, mut rx) = mpsc::unbounded_channel();
         let conn = async {
-            let c = Connection::system().await?;
+            let c = dbus::connect(dbus::Bus::System).await?;
+            let restarted = dbus::restarted(&c, BLUEZ).await;
             c.object_server()
                 .at(
                     AGENT_PATH,
@@ -606,10 +562,10 @@ pub fn agent() -> impl Stream<Item = Ask> {
                 .call("RegisterAgent", &(&path, "KeyboardDisplay"))
                 .await?;
             let _: () = manager.call("RequestDefaultAgent", &(&path,)).await?;
-            Ok::<_, zbus::Error>(c)
+            Ok::<_, zbus::Error>((c, restarted))
         }
         .await;
-        let _conn = match conn {
+        let (_conn, restarted) = match conn {
             Ok(c) => {
                 log::info!("bluetooth: kestrel is the pairing agent");
                 c
@@ -619,56 +575,31 @@ pub fn agent() -> impl Stream<Item = Ask> {
                 return;
             }
         };
-        while let Some(a) = rx.recv().await {
-            if out.send(a).await.is_err() {
-                return;
+        // Until the bus or BlueZ restarts: BlueZ forgets its agents, and before, kestrel stayed
+        // unregistered (pairing asked no one) until the shell restarted.
+        let forward = async {
+            while let Some(a) = rx.recv().await {
+                if out.send(a).await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = forward => {}
+            () = restarted => {
+                // The questions the old BlueZ asked died with it (it will never cancel them):
+                // each is closed, so no prompt is left open answering nobody.
+                let ids: Vec<u64> = WAITING
+                    .lock()
+                    .map(|w| w.keys().copied().collect())
+                    .unwrap_or_default();
+                for id in ids {
+                    if let Some(tx) = WAITING.lock().ok().and_then(|mut w| w.remove(&id)) {
+                        drop(tx);
+                    }
+                    let _ = out.send(Ask::Done(id)).await;
+                }
             }
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zbus::fdo;
-
-    fn shown() -> State {
-        State {
-            available: true,
-            powered: true,
-            adapter: "/org/bluez/hci0".into(),
-            ..State::default()
-        }
-    }
-
-    #[test]
-    fn a_good_read_is_shown() {
-        assert_eq!(outcome(Ok(shown())), Some(shown()));
-    }
-
-    #[test]
-    fn a_passing_failure_keeps_what_is_shown() {
-        let timeout = zbus::Error::FDO(Box::new(fdo::Error::NoReply("timed out".into())));
-        assert_eq!(outcome(Err(timeout)), None);
-        let reset = zbus::Error::InputOutput(std::io::Error::other("reset").into());
-        assert_eq!(outcome(Err(reset)), None);
-    }
-
-    #[test]
-    fn bluez_not_running_is_no_bluetooth() {
-        for e in [
-            fdo::Error::ServiceUnknown("org.bluez".into()),
-            fdo::Error::NameHasNoOwner("org.bluez".into()),
-        ] {
-            let s = outcome(Err(zbus::Error::FDO(Box::new(e)))).expect("a state");
-            assert!(!s.available);
-        }
-    }
-
-    #[test]
-    fn a_removed_adapter_is_no_bluetooth() {
-        // It reads fine, with no adapter in it.
-        let s = outcome(Ok(State::default())).expect("a state");
-        assert!(!s.available);
-    }
 }
