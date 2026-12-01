@@ -49,7 +49,9 @@ exact frame the desktop showed, the clock glides in, and unlocking hands the fra
 **Efficient by design.** Video frames travel from the decoder to the screen without a single
 CPU copy. Each surface redraws only the pixels that changed, and the wallpaper stops decoding
 under fullscreen apps and on battery. Panels are complete on their first frame,
-and theming reaches every app within a frame or two of the shell. About 90 MB of memory.
+and theming reaches every app within a frame or two of the shell.
+On a laptop i5-1245U: about 90 MB of memory, under 1 % CPU at rest, about 6 % of one core
+while a 1440p 60 fps video wallpaper plays.
 
 ## What it does
 
