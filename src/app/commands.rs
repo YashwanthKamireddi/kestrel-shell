@@ -336,7 +336,7 @@ impl App {
             (Some("wallpaper"), Some(id)) => {
                 if let Ok(id) = id.parse::<u64>() {
                     let what = cmd.splitn(3, ' ').nth(2).unwrap_or("status").to_string();
-                    self.wallpaper_command(id, &what);
+                    return self.wallpaper_command(id, &what);
                 }
                 Task::none()
             }

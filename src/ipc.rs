@@ -51,6 +51,21 @@ pub fn ask(cmd: &str) -> Option<String> {
     Some(reply)
 }
 
+/// Asks a running kestrel a question and waits at most `within` for its answer (none: not
+/// running, or no answer in time). For a caller that must not wait on the shell (the lock
+/// screen).
+pub fn ask_within(cmd: &str, within: std::time::Duration) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(socket()).ok()?;
+    s.set_read_timeout(Some(within)).ok()?;
+    s.set_write_timeout(Some(within)).ok()?;
+    s.write_all(format!("{cmd}\n").as_bytes()).ok()?;
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).ok()?;
+    Some(reply.trim().to_string())
+}
+
 /// Sends a command to a running kestrel; returns false if none is running.
 pub fn send(cmd: &str) -> bool {
     use std::io::{Read, Write};

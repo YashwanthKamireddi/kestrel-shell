@@ -204,6 +204,14 @@ impl<S: 'static, M: Send + 'static> Loop<S, M> {
             CursorShapeManager::bind(&globals, &qh).ok(),
             events.handle(),
         );
+        match smithay_client_toolkit::subcompositor::SubcompositorState::bind(
+            wl.compositor.wl_compositor().clone(),
+            &globals,
+            &qh,
+        ) {
+            Ok(sub) => handover::subcompositor(sub, qh.clone()),
+            Err(e) => log::warn!("no wl_subcompositor: {e}"),
+        }
         // The outputs and the seat, before the app starts: it hears of every output first.
         let mut queue = queue;
         queue

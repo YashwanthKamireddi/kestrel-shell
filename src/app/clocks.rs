@@ -81,7 +81,7 @@ impl App {
         }
         // The island says it, for longer than a flash (it has to be noticed).
         self.new_moment();
-        self.flash = Some(Flash {
+        self.put_flash(Flash {
             icon,
             title,
             detail,

@@ -751,3 +751,4 @@ delegate_seat!(State);
 delegate_keyboard!(State);
 delegate_pointer!(State);
 delegate_registry!(State);
+smithay_client_toolkit::delegate_subcompositor!(State);

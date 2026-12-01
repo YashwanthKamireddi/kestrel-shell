@@ -237,37 +237,44 @@ fn preview_core(s: Scheme, st: &State) -> crate::ui::core::View {
         )
         .on_press(send(msg(m)))
     };
-    // What it is offers what it can do: a link opens, a path opens or shows its folder.
-    let acts: Vec<(&'static str, Message)> = if c.is_image() {
+    // What it is offers what it can do: a link opens, a path opens or shows its folder. Those,
+    // Pin and Delete are round icon buttons; Copy and Paste keep their words (macOS's sheets: the
+    // actions named, the rest as symbols). Six worded pills did not fit beside the preview: a
+    // path's "Paste" was cut off at the panel's edge (a screenshot 2026-12-01).
+    let acts: Vec<(Icon, Message)> = if c.is_image() {
         Vec::new()
     } else {
         match kind_of(&c.preview) {
-            Copied::Link(url) => vec![("Open", Message::Open(url))],
+            Copied::Link(url) => vec![(Icon::Globe, Message::Open(url))],
             Copied::Path(p) => {
                 let folder = std::path::Path::new(&p)
                     .parent()
                     .map(|f| f.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 vec![
-                    ("Open", Message::Open(p)),
-                    ("Show in folder", Message::Open(folder)),
+                    (Icon::File, Message::Open(p)),
+                    (Icon::Folder, Message::Open(folder)),
                 ]
             }
             Copied::Other => Vec::new(),
         }
     };
+    let round = |i: Icon, m: Message| k::icon_button(s, i, send(msg(m)));
     let foot = row()
         .w_full()
         .gap(tok::S)
         .center_cross()
         .child(el().grow().child(k::label(info, text::CAPTION, s.ink_dim)))
-        .children(acts.into_iter().map(|(name, m)| button(name, false, m)))
-        .child(button(
-            if c.pin.is_some() { "Unpin" } else { "Pin" },
-            false,
+        .children(acts.into_iter().map(|(i, m)| round(i, m)))
+        .child(round(
+            if c.pin.is_some() {
+                Icon::PinOff
+            } else {
+                Icon::Pin
+            },
             Message::Pin(pos),
         ))
-        .child(button("Delete", false, Message::Delete(pos)))
+        .child(round(Icon::Trash, Message::Delete(pos)))
         .child(button("Copy", false, Message::CopyOnly(pos)))
         .child(button("Paste", true, Message::Copy(pos)));
     col().grow().h_full().gap(tok::L).child(body).child(foot)

@@ -68,6 +68,8 @@ pub struct Loaded {
 #[derive(Clone, Debug)]
 pub enum Said {
     Shown,
+    /// The first live picture of what the surface shows now is on it.
+    Live,
     Poster(u32, u32, Shared<Vec<u8>>),
     Failed(String),
 }
@@ -134,6 +136,9 @@ pub struct State {
     unplayable: Option<(PathBuf, String)>,
     /// Every screen has held it since then (the decoder is freed after `release_after`).
     held_since: Option<Instant>,
+    /// The lock screen's question (`kestrel wallpaper from`), answered once the clip's
+    /// picture at the place asked is on the wallpaper's surfaces.
+    handing: Option<u64>,
 }
 
 /// Where the threads' events go: the subscription's sender (`event_stream`).
@@ -154,6 +159,9 @@ fn events(id: SurfaceId) -> Box<dyn Fn(SceneEvent) + Send> {
     Box::new(move |e| {
         let said = match e {
             SceneEvent::Shown => Said::Shown,
+            SceneEvent::Live => Said::Live,
+            // Each picture: nothing for the shell (its wallpaper surfaces commit themselves).
+            SceneEvent::Drawn => return,
             SceneEvent::Poster {
                 width,
                 height,
@@ -278,6 +286,13 @@ impl App {
         {
             return Task::none();
         }
+        self.live_open_now(path)
+    }
+
+    /// Opens the clip now, at `resume`'s place if set: a player open already is replaced
+    /// once the new one is ready (its surfaces keep the old picture until the new one's
+    /// first: `kestrel_scene::live`).
+    fn live_open_now(&mut self, path: PathBuf) -> Task<Message> {
         self.live.opening = Some(path.clone());
         // Where it was when its decoder was freed, if it was.
         let start = self
@@ -378,9 +393,18 @@ impl App {
                         self.live.players.insert(path, p.0);
                         Task::none()
                     }
-                    Ok(_) => Task::none(),
-                    Err(e) if current => self.live_failed(e),
-                    Err(_) => Task::none(),
+                    Ok(_) => {
+                        self.answer_handing("not the wallpaper");
+                        Task::none()
+                    }
+                    Err(e) if current => {
+                        self.answer_handing("failed");
+                        self.live_failed(e)
+                    }
+                    Err(_) => {
+                        self.answer_handing("failed");
+                        Task::none()
+                    }
                 }
             }
             Msg::Said(id, said) => {
@@ -388,6 +412,13 @@ impl App {
                 match said {
                     // A cross-fade waits for it (`wallpaper_fade_frame`).
                     Said::Shown => Task::none(),
+                    // The picture the lock screen handed over is ready under it.
+                    Said::Live => {
+                        if self.lives.has(id) {
+                            self.answer_handing("ok");
+                        }
+                        Task::none()
+                    }
                     Said::Failed(why) => self.live_failed(why),
                     Said::Poster(w, h, rgba) => {
                         self.live.want_poster = false;
@@ -639,15 +670,75 @@ impl App {
     }
 
     /// `kestrel wallpaper play | pause | toggle | status`: answered on the socket.
-    pub(crate) fn wallpaper_command(&mut self, id: u64, what: &str) {
-        let reply = match what.trim() {
+    pub(crate) fn wallpaper_command(&mut self, id: u64, what: &str) -> Task<Message> {
+        let what = what.trim();
+        if let Some(at) = what.strip_prefix("from ") {
+            // Answered once the picture is there (`Said::Live`), or at once when it cannot be.
+            return match self.wallpaper_from(id, at) {
+                Ok(open) => open,
+                Err(e) => {
+                    crate::ipc::answer(id, e);
+                    Task::none()
+                }
+            };
+        }
+        let reply = match what {
             "status" | "" => self.live_status(),
+            "position" => self.wallpaper_position(),
             w => match self.wallpaper_do(w) {
                 Ok(()) => "ok".to_string(),
                 Err(e) => e,
             },
         };
         crate::ipc::answer(id, reply);
+        Task::none()
+    }
+
+    /// Where the clip is (`kestrel wallpaper position`): its time in seconds and its path,
+    /// or "still" when the wallpaper is not a clip. The lock screen plays it on from there.
+    fn wallpaper_position(&self) -> String {
+        let Some((path, Kind::Video)) = &self.live.current else {
+            return "still".into();
+        };
+        let at = match self.live.players.get(path) {
+            Some(p) => p.position(),
+            None => self
+                .live
+                .resume
+                .as_ref()
+                .filter(|(p, _)| p == path)
+                .map_or(Duration::ZERO, |(_, t)| *t),
+        };
+        format!("{:.3} {}", at.as_secs_f64(), path.display())
+    }
+
+    /// The clip goes on from `at` seconds (`kestrel wallpaper from`, said by the lock screen
+    /// as it unlocks, having played it meanwhile): opened there now, its first picture drawn
+    /// under the lock even while held, so the desktop shows on at the picture the lock
+    /// screen showed last. Question `id` is answered once that picture is there.
+    pub(crate) fn wallpaper_from(&mut self, id: u64, at: &str) -> Result<Task<Message>, String> {
+        let at: f64 = at.trim().parse().map_err(|_| format!("not a time: {at}"))?;
+        let Some((path, Kind::Video)) = self.live.current.clone() else {
+            return Err("still".into());
+        };
+        if self.live.failed.is_some() {
+            return Err("failed".into());
+        }
+        self.answer_handing("replaced");
+        self.live.handing = Some(id);
+        self.live.resume = Some((path.clone(), Duration::from_secs_f64(at.max(0.0))));
+        // Freed after `release_after` held from now, not from when the lock began.
+        if self.live.held_since.is_some() {
+            self.live.held_since = Some(Instant::now());
+        }
+        Ok(self.live_open_now(path))
+    }
+
+    /// Answers the lock screen's question, if one waits.
+    fn answer_handing(&mut self, reply: &str) {
+        if let Some(id) = self.live.handing.take() {
+            crate::ipc::answer(id, reply.to_string());
+        }
     }
 
     /// The live wallpaper held or played by hand: `play`, `pause` or `toggle` (the socket's

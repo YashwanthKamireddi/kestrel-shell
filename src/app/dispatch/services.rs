@@ -671,7 +671,7 @@ fn hypr_state(app: &mut App, s: hyprland::State) -> Task<Message> {
     };
     if started && app.pop_up_on(PopUp::Recording) {
         app.new_moment();
-        app.flash = Some(Flash {
+        app.put_flash(Flash {
             icon: Icon::ScreenShare,
             title: "Recording".into(),
             detail: String::new(),

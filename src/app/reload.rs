@@ -178,7 +178,7 @@ pub(crate) fn lua_event(app: &mut App, e: crate::lua::Event) -> Task<Message> {
         }
         Event::Island(icon, title, detail) => {
             app.new_moment();
-            app.flash = Some(Flash {
+            app.put_flash(Flash {
                 icon: icon
                     .as_deref()
                     .and_then(Icon::named)

@@ -143,6 +143,19 @@ impl Lives {
         }
     }
 
+    /// Surface `id` holds the picture it shows (a cross-fade's outgoing clip: it fades out as
+    /// a still, as macOS fades its desktop picture, and its decoder stops once its pictures
+    /// ahead are ready). Two clips decoding through the fade, a 4K one included, filled the
+    /// GPU's video engine (measured 100 % busy for a quarter second at each change).
+    pub fn hold(&mut self, id: SurfaceId) {
+        if let Some(v) = self.views.get_mut(&id)
+            && !v.want.paused
+        {
+            v.want.paused = true;
+            v.live.set_paused(true);
+        }
+    }
+
     /// Surface `id` starts fully see-through (a cross-fade's incoming picture).
     pub fn fade_in(&mut self, id: SurfaceId) {
         self.fading.push(id);

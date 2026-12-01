@@ -472,6 +472,17 @@ fn signature(src: &[u8], (_, w, h, stride): (wl_shm::Format, u32, u32, u32)) -> 
 /// Fastest a window's picture is renewed.
 const FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 
+/// After the first round (every window at once, so the overview opens complete), one window's
+/// picture is asked for at a time, at most this often: each picture is a copy Hyprland makes
+/// and reads back from the GPU while it draws the screen (into shared memory), and every
+/// window followed at 30 a second (nine windows: up to 270 copies a second) held the whole
+/// desktop to 11-13 frames a second while the overview was open (measured with a screen
+/// recorder, 2026-12-01). Windows whose picture just changed come round again first.
+const SPACING: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// How long an unchanged window waits before it is looked at again.
+const QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Follows `jobs`' windows while the receiver lives: each time a window changes (at most
 /// about 30 times a second) its new picture is sent. Blocking: runs on its own thread.
 /// Until when (ms since the epoch) screen captures are kestrel's own: Hyprland announces every
@@ -585,19 +596,39 @@ fn follow_loop(
         })
         .collect();
     let mut batch: Vec<Frame> = Vec::new();
+    // The first round asks every window at once; then one at a time (`SPACING`).
+    let mut first = true;
+    let mut last_ask = Instant::now();
     loop {
         own_capture_now();
         if tx.is_closed() {
             return Some(());
         }
         let now = Instant::now();
-        for (k, slot) in st.slots.iter_mut().enumerate() {
-            if slot.frame.is_none() && slot.next <= now {
-                slot.offer = None;
-                slot.ready = false;
-                slot.failed = false;
-                slot.asked = now;
-                slot.frame = Some(manager.capture_toplevel(0, slot.handle, qh, k));
+        let ask = |slot: &mut Slot, k: usize, now: Instant| {
+            slot.offer = None;
+            slot.ready = false;
+            slot.failed = false;
+            slot.asked = now;
+            slot.frame = Some(manager.capture_toplevel(0, slot.handle, qh, k));
+        };
+        if first {
+            for (k, slot) in st.slots.iter_mut().enumerate() {
+                ask(slot, k, now);
+            }
+            first = false;
+            last_ask = now;
+        } else if st.slots.iter().all(|s| s.frame.is_none()) && now >= last_ask + SPACING {
+            // The window most overdue.
+            if let Some((k, slot)) = st
+                .slots
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, s)| s.next <= now)
+                .min_by_key(|(_, s)| s.next)
+            {
+                ask(slot, k, now);
+                last_ask = now;
             }
         }
         conn.flush().ok()?;
@@ -607,7 +638,7 @@ fn follow_loop(
             .slots
             .iter()
             .filter(|s| s.frame.is_none())
-            .map(|s| s.next)
+            .map(|s| s.next.max(last_ask + SPACING))
             .min();
         let wait = due
             .map_or(100, |d| {
@@ -641,13 +672,17 @@ fn follow_loop(
         let now = Instant::now();
         for slot in &mut st.slots {
             if slot.ready {
+                slot.next = slot.asked + QUIET;
                 if let (Some(b), Some(key)) = (&slot.buffer, slot.offer) {
                     // Safety: the mapping lives as long as `b`; the compositor finished writing.
                     let src = unsafe { std::slice::from_raw_parts(b.ptr as *const u8, b.size) };
                     // Unchanged since the last picture (most windows, most of the time): nothing
                     // is scaled, sent or redrawn.
                     let sig = signature(src, key);
-                    if slot.last != Some(sig) {
+                    let changed = slot.last != Some(sig);
+                    // Changing windows come round again soonest; still ones later.
+                    slot.next = slot.asked + if changed { FRAME } else { QUIET };
+                    if changed {
                         slot.last = Some(sig);
                         let rgba = compose(src, key, &slot.job, &slot.mask);
                         batch.retain(|f| f.address != slot.job.address);
@@ -659,7 +694,6 @@ fn follow_loop(
                         });
                     }
                 }
-                slot.next = slot.asked + FRAME;
             } else if slot.failed {
                 // Gone or not capturable right now: try again a little later.
                 slot.next = now + std::time::Duration::from_millis(500);

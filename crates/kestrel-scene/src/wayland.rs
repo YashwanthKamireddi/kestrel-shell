@@ -1366,6 +1366,13 @@ impl Sink for TargetSink {
         t.surface.commit();
         let _ = t.conn.flush();
     }
+
+    fn touch(&mut self) {
+        let t = lock(&self.0);
+        t.surface.damage_buffer(0, 0, 1, 1);
+        t.surface.commit();
+        let _ = t.conn.flush();
+    }
 }
 
 #[cfg(test)]

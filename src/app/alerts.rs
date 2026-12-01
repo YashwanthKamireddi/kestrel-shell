@@ -610,6 +610,21 @@ impl App {
                 .any(|k| k == kind.id())
     }
 
+    /// The island's pop-up now: a level or an event. The newest moment takes the island, as
+    /// on macOS and iOS: a flash still showing goes (an older pop-up held the island over a
+    /// newer one: "Caffeine Off" kept showing over the "Copied" after it, a recording 2026-12-01).
+    pub(crate) fn put_osd(&mut self, o: Osd) {
+        self.flash = None;
+        self.osd = Some(o);
+    }
+
+    /// The island's flash now (something copied, a screenshot, a timer): the newest moment,
+    /// so a pop-up still showing goes (`put_osd`).
+    pub(crate) fn put_flash(&mut self, f: Flash) {
+        self.osd = None;
+        self.flash = Some(f);
+    }
+
     pub fn show_osd(&mut self, kind: PopUp, icon: Icon, value: f32) {
         self.put_level(kind, icon, value, None, false);
     }
@@ -633,7 +648,7 @@ impl App {
         if !same {
             self.new_moment();
         }
-        self.osd = Some(Osd {
+        self.put_osd(Osd {
             icon,
             volume,
             value,
@@ -652,7 +667,7 @@ impl App {
             return;
         }
         self.new_moment();
-        self.osd = Some(Osd {
+        self.put_osd(Osd {
             volume: false,
             icon,
             value: 0.0,
@@ -767,7 +782,7 @@ impl App {
             return;
         }
         self.new_moment();
-        self.osd = Some(Osd {
+        self.put_osd(Osd {
             volume: false,
             icon: Icon::Usb,
             value: 0.0,
@@ -979,7 +994,7 @@ impl App {
             }
             if self.pop_up_on(PopUp::Copied) {
                 self.new_moment();
-                self.flash = Some(Flash {
+                self.put_flash(Flash {
                     icon: Icon::Clipboard,
                     title: "Colour copied".into(),
                     detail: text,
@@ -1076,7 +1091,7 @@ impl App {
         };
         if self.pop_up_on(PopUp::Copied) {
             self.new_moment();
-            self.flash = Some(Flash {
+            self.put_flash(Flash {
                 icon,
                 title,
                 detail,
