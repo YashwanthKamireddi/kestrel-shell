@@ -17,7 +17,7 @@ layout and diffing, its own retained scene graph and GPU renderer, its own video
 120,000 lines of Rust, one binary, talking to the system directly over D-Bus, Hyprland's socket
 and Wayland protocols.
 
-<a href="docs/media/kestrel-showcase.mp4"><img src="docs/media/apps.webp" alt="Zed and Neovim tiled in the wallpaper's colours. Click for the video" width="100%"></a>
+<a href="docs/media/kestrel-showcase.mp4"><img src="docs/media/apps.webp" alt="Spotify, Discord and cava tiled in the wallpaper's colours. Click for the video" width="100%"></a>
 
 ## Built from scratch
 
