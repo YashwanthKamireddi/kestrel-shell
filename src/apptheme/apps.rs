@@ -1,5 +1,5 @@
 //! Apps with colour files of their own, in the shell's colours: btop, Discord (Vesktop),
-//! Neovim, lazygit, Spotify (spicetify), fzf, Zed, tmux, fastfetch and cava. Each is written whole (or, in a file the user also edits, only its own
+//! Neovim, lazygit, Spotify (spicetify), fzf, Zed, Skykeep, tmux, fastfetch and cava. Each is written whole (or, in a file the user also edits, only its own
 //! part), only when it changed, and the app is told where it can hear it: btop rereads its
 //! config on SIGUSR2, Vesktop watches its themes folder, a running Neovim is asked over its
 //! own RPC socket. Apps that draw with the terminal's sixteen colours (fish, eza, git) follow
@@ -38,9 +38,10 @@ pub(super) fn write_all(s: &Scheme, wallpaper: Option<&str>) -> Done {
     let spotify = spotify(s, &cfg.join("spicetify"), wallpaper);
     fzf(s, &cfg.join("fzf/kestrel"));
     zed(s, &cfg.join("zed"));
+    skykeep(s, &cfg.join("skykeep"));
     tmux(s, &cfg.join("tmux/tmux.conf.local"));
     fastfetch(s, &cfg.join("fastfetch/config.jsonc"));
-    // mpv keeps its own on-screen controller (the owner's call 2026-11-28): kestrel's old file goes.
+    // mpv keeps its own on-screen controller (a call 2026-11-28): kestrel's old file goes.
     forget_mpv(&cfg.join("mpv/script-opts/osc.conf"));
     cava(s, &cfg.join("cava/config"));
     Done {
@@ -292,6 +293,42 @@ fn spotify_live(dir: &Path, ini: &str, user_css: &str) -> bool {
 /// The file in Spotify's app folder whose change tells its page the theme changed.
 const SPOTIFY_STAMP: &str = "kestrel-theme.stamp";
 
+/// Skykeep: the `Kestrel` theme in its themes folder (Skykeep's docs/theming.md, schema 1),
+/// which it lists in Settings › Theme and draws again within two seconds of a change while it
+/// is the theme in use. Data only: kestrel's roles in Skykeep's names (one black material,
+/// the fill layers for sheets and fields, ink in three strengths, the hairline, the accent, the
+/// shell's fonts). Dark only, as kestrel is; Notes and Calendar keep their own colours (how
+/// those apps are told apart). Written whole (`write`): Skykeep never reads half a file.
+/// Only where Skykeep is set up (its config folder exists).
+fn skykeep(s: &Scheme, dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    use crate::theme::tok;
+    let layer = |a: f32| mix(s.base, s.ink, a);
+    let look = crate::config::load().look;
+    let theme = serde_json::json!({
+        "schema": 1,
+        "name": "Kestrel",
+        "author": "Kestrel",
+        "fonts": { "ui": look.font().0, "mono": look.mono().0 },
+        "dark": {
+            "background": hex(s.base),
+            "sheet": hex(layer(tok::FILL)),
+            "field": hex(layer(tok::FILL_STRONG + tok::TONAL)),
+            "text": hex(s.ink),
+            "secondaryText": hex(s.ink_dim),
+            "tertiaryText": hex(s.ink_faint),
+            "separator": hex(s.line),
+            "accent": hex(s.accent),
+            "danger": hex(s.bad),
+        },
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&theme) {
+        write(&dir.join("themes/kestrel.json"), &(text + "\n"));
+    }
+}
+
 /// Zed: the `kestrel` theme in its themes folder (Zed reloads it as it changes), set as its dark
 /// theme, and the shell's font for its interface (its code font stays the user's).
 /// The same roles as kestrel's Neovim scheme: ink in three strengths, weight and slant for the
@@ -486,7 +523,7 @@ fn zed(s: &Scheme, dir: &Path) {
     }
     // Zed's keys its theme schema leaves out (found in Zed itself): unset, each fell back to
     // Zed's own default and drew as a stray solid block (the project panel's sticky folders
-    // black, the minimap's thumb a big grey slab: screenshots).
+    // black, the minimap's thumb a big grey slab: a screenshots).
     for (k, v) in [
         // What scrolls under the sticky folders must not show through as text over text.
         (
@@ -976,7 +1013,7 @@ fn set_line(text: &str, key: &str, line: &str) -> String {
 /// again in Vesktop, it stays chosen). Discord's own layout in kestrel's design
 /// (`vesktop.css`): one black material, hairlines between its parts, fills, hovers and
 /// selections as the shell's faint ink layers, the accent only for what is on, the shell's
-/// fonts. A restyle of its layout (Midnight's, tried 2026-11-27) was too much (the owner's call).
+/// fonts. A restyle of its layout (Midnight's, tried 2026-11-27) was too much (a call).
 fn vesktop(s: &Scheme, dir: &Path) {
     if !dir.is_dir() {
         return;
@@ -1082,12 +1119,12 @@ fn vesktop(s: &Scheme, dir: &Path) {
              #app-mount {{ background: {glass} !important; }}\n\
              /* What floats over the app (a modal such as Settings, a popout, a menu) is a pane:\n\
              \x20  the glass's tint made nearly solid, so the app under it stays out of its words (it\n\
-             \x20  showed through Settings and the account popout as text over text, recordings\n\
+             \x20  showed through Settings and the account popout as text over text, a recordings\n\
              \x20  2026-11-29). No CSS blur anywhere in this window: Chromium draws a backdrop blur\n\
              \x20  again at every step of a resize in a see-through window, and the window flashed\n\
              \x20  (as Spotify's did). Discord's page read live: modal = container_* modal_*. */\n\
              [class*=\"modal_\"][class*=\"container_\"] {{ background: {pane} !important; }}\n\
-             /* A profile popout (your own from the account card, anyone's from a name) and the\n\
+             /* A profile popout (one's own from the account card, anyone's from a name) and the\n\
              \x20  menus on it: the same pane (its outer took the see-through fill role, and the\n\
              \x20  list behind read through it; its menus were a grey of their own). */\n\
              .user-profile-popout, [class*=\"userPopoutOuter_\"], [class*=\"menuOverlay_\"] {{\n\
@@ -1245,7 +1282,7 @@ fn neovim(s: &Scheme) -> String {
 /// The code palette Neovim and Zed share, under tokyonight's palette keys: the neutrals from
 /// the desktop's, the syntax hues tokyonight's own (its storm palette, as LazyVim users know
 /// them) harmonized with the accent.
-/// The code palette Neovim and Zed share (the pick from three, 2026-11-29: "Tonal"):
+/// The code palette Neovim and Zed share (his pick from three, 2026-11-29: "Tonal"):
 /// tokyonight's hues calmed to one lightness and a low chroma and bent toward the accent, so
 /// code reads by kind without loud colour, the neutrals the desktop's.
 fn code_palette(s: &Scheme) -> Vec<(&'static str, String)> {
@@ -1474,6 +1511,37 @@ mod tests {
         assert!(t.contains("--kestrel-surface: #111111;"), "{t}");
         assert!(!t.contains("#000000"), "{t}");
         assert!(t.ends_with(".mine { color: red; }\n"), "{t}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn skykeep_theme_is_its_schema_in_its_folder() {
+        let d = std::env::temp_dir().join(format!("kestrel-skykeep-{}", std::process::id()));
+        // Not set up: nothing written.
+        super::skykeep(&crate::theme::Scheme::default(), &d);
+        assert!(!d.exists());
+        std::fs::create_dir_all(&d).unwrap();
+        super::skykeep(&crate::theme::Scheme::default(), &d);
+        let t: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(d.join("themes/kestrel.json")).unwrap())
+                .unwrap();
+        assert_eq!(t["schema"], 1);
+        assert_eq!(t["name"], "Kestrel");
+        for k in [
+            "background",
+            "sheet",
+            "field",
+            "text",
+            "secondaryText",
+            "tertiaryText",
+            "separator",
+            "accent",
+            "danger",
+        ] {
+            let c = t["dark"][k].as_str().unwrap_or_default();
+            assert!(c.len() == 7 && c.starts_with('#'), "{k}: {c}");
+        }
+        assert!(t.get("light").is_none(), "kestrel is dark only");
         let _ = std::fs::remove_dir_all(&d);
     }
 

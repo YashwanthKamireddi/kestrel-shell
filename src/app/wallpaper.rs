@@ -193,10 +193,11 @@ impl App {
     /// A frame of the fade: the new picture's opacity, eased (in and out, as a cross-fade);
     /// at its end, or when the compositor cannot fade, the old surfaces go.
     pub(crate) fn wallpaper_fade_frame(&mut self) -> Task<Message> {
-        let live_in = self
-            .wallpaper_fade
-            .as_ref()
-            .is_some_and(|f| f.incoming.iter().any(|id| self.lives.has(*id)));
+        // Whether the incoming wallpaper is live: from what the wallpaper is, not from whether
+        // the live host holds the new surface yet (it takes it only once configured; asked
+        // before that, a slow start was taken for a still, given only `FADE_WAIT`, and the
+        // fade gave up before the clip's first picture).
+        let live_in = self.wallpaper_fade.is_some() && self.live.current.is_some();
         let wait = if live_in {
             LIVE_FADE_WAIT + FADE_WAIT
         } else {
@@ -249,11 +250,14 @@ impl App {
 
     /// Wallpaper surface `id` at `opacity`, still or live; false when it cannot be.
     pub(crate) fn wall_alpha(&mut self, id: SurfaceId, opacity: f32) -> bool {
-        if self.lives.has(id) {
-            self.lives.set_alpha(id, opacity)
-        } else {
-            self.stills.set_alpha(id, opacity)
-        }
+        // Both hosts hear it, whichever holds the surface now: a clip slower to its first
+        // picture than the fade fades in as its still (the still host's), and its live thread
+        // takes the surface over afterwards. Told only to the still host, the live host still
+        // had it as fading and started it see-through, with nothing left to raise it: a black
+        // wallpaper "playing" until a restart (a report 2026-12-01, a clip that took 1 s).
+        let live = self.lives.set_alpha(id, opacity);
+        let still = self.stills.set_alpha(id, opacity);
+        if self.lives.has(id) { live } else { still }
     }
 
     /// The fade ends: the new picture whole, the old surfaces gone.
