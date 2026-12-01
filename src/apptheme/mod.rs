@@ -142,7 +142,7 @@ fn kitty(s: &Scheme) -> String {
     );
     // Black is the window's own black, and drawn see-through as the default background is:
     // programs that paint their background in the terminal's black (cmatrix) showed a grey
-    // box over the glass (his screenshot). It is the background nudged by one step, so the
+    // box over the glass (a screenshot). It is the background nudged by one step, so the
     // default background itself never matches the list: matched too, it was made
     // see-through twice and the window's edges (its padding) read as a darker frame.
     let black = {
@@ -159,7 +159,7 @@ fn kitty(s: &Scheme) -> String {
         hex(s.ink_faint)
     );
     for (i, h) in hues.iter().enumerate() {
-        // The terminal's green is the accent (his pick 2026-11-28): programs that know only
+        // The terminal's green is the accent (a pick 2026-11-28): programs that know only
         // the eight colours and draw in green (cmatrix, a git addition, a success line) take
         // the wallpaper's colour with everything else.
         let (normal, bright) = if i == 1 {
@@ -617,7 +617,7 @@ fn write_files(r: &Request) -> Written {
     // Thunar gets kestrel's design through a theme of its own ("kestrel", adw-gtk3-dark with
     // Thunar's rules on top): a running GTK 3 app reloads its theme when the theme name changes,
     // but never re-reads ~/.config/gtk-3.0/gtk.css. GTK 4 / libadwaita apps are left to their own
-    // look (his call 2026-11-28).
+    // look (a call 2026-11-28).
     let css3 = thunar_css(&s);
     let theme_css = format!(
         "/* kestrel: adw-gtk3-dark, Thunar in the wallpaper's colours. Generated; edits are overwritten. */\n\
