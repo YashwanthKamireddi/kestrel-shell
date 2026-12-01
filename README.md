@@ -7,17 +7,17 @@
   <a href="#keys">Keys</a> ·
   <a href="docs/CUSTOMIZE.md">Customize</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
-  <a href="docs/media/kestrel-showcase.mp4">Video</a>
+  <a href="docs/showcase/kestrel-showcase.mp4">Video</a>
 </p>
 
-<img src="docs/media/hero.avif" alt="A new live wallpaper re-themes Spotify, Discord, cava and the bar in the same frame" width="100%">
+<img src="docs/showcase/hero.avif" alt="A new live wallpaper re-themes Spotify, Discord, cava and the bar in the same frame" width="100%">
 
 kestrel is a desktop shell written from the Wayland socket up: its own event loop, its own UI
 layout and diffing, its own retained scene graph and GPU renderer, its own video pipeline. About
 120,000 lines of Rust, one binary, talking to the system directly over D-Bus, Hyprland's socket
 and Wayland protocols.
 
-<a href="docs/media/kestrel-showcase.mp4"><img src="docs/media/apps.webp" alt="Spotify, Discord and cava tiled in the wallpaper's colours. Click for the video" width="100%"></a>
+<a href="docs/showcase/kestrel-showcase.mp4"><img src="docs/showcase/apps.webp" alt="Spotify, Discord and cava tiled in the wallpaper's colours. Click for the video" width="100%"></a>
 
 ## Built from scratch
 
@@ -64,19 +64,19 @@ recordings · Settings for all of it.
 
 <table>
   <tr>
-    <td width="33%"><img src="docs/screenshots/control.webp" alt="Control centre"><br><sub><b>Control centre</b></sub></td>
-    <td width="33%"><img src="docs/screenshots/media.webp" alt="Music"><br><sub><b>Music</b></sub></td>
-    <td width="33%"><img src="docs/screenshots/notifications.webp" alt="Notifications"><br><sub><b>Notifications</b></sub></td>
+    <td width="33%"><img src="docs/showcase/control.webp" alt="Control centre"><br><sub><b>Control centre</b></sub></td>
+    <td width="33%"><img src="docs/showcase/media.webp" alt="Music"><br><sub><b>Music</b></sub></td>
+    <td width="33%"><img src="docs/showcase/notifications.webp" alt="Notifications"><br><sub><b>Notifications</b></sub></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/launcher.webp" alt="Launcher"><br><sub><b>Launcher</b></sub></td>
-    <td><img src="docs/screenshots/clipboard.webp" alt="Clipboard"><br><sub><b>Clipboard</b></sub></td>
-    <td><img src="docs/screenshots/system.webp" alt="System monitor"><br><sub><b>System</b></sub></td>
+    <td><img src="docs/showcase/launcher.webp" alt="Launcher"><br><sub><b>Launcher</b></sub></td>
+    <td><img src="docs/showcase/clipboard.webp" alt="Clipboard"><br><sub><b>Clipboard</b></sub></td>
+    <td><img src="docs/showcase/system.webp" alt="System monitor"><br><sub><b>System</b></sub></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/weather.webp" alt="Weather"><br><sub><b>Weather</b></sub></td>
-    <td><img src="docs/screenshots/wallpaper.webp" alt="Wallpaper picker"><br><sub><b>Wallpapers</b></sub></td>
-    <td><img src="docs/screenshots/lock.webp" alt="Lock screen"><br><sub><b>Lock screen</b></sub></td>
+    <td><img src="docs/showcase/weather.webp" alt="Weather"><br><sub><b>Weather</b></sub></td>
+    <td><img src="docs/showcase/wallpaper.webp" alt="Wallpaper picker"><br><sub><b>Wallpapers</b></sub></td>
+    <td><img src="docs/showcase/lock.webp" alt="Lock screen"><br><sub><b>Lock screen</b></sub></td>
   </tr>
 </table>
 
