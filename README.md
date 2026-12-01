@@ -1,6 +1,6 @@
 <h1 align="center">kestrel</h1>
 
-<p align="center">A desktop shell for Hyprland, written in Rust from the Wayland socket to the GPU.</p>
+<p align="center">The whole Hyprland desktop in one Rust program. No toolkit, no QML, no helper daemons.</p>
 
 <p align="center">
   <a href="#install">Install</a> ·
@@ -12,40 +12,51 @@
 
 <img src="docs/media/hero.avif" alt="A new live wallpaper re-themes Spotify, Discord, cava and the bar in the same frame" width="100%">
 
-kestrel is every part of a Hyprland session's interface in one program: bar, launcher,
-notifications, control centre, overview, lock screen, system prompts, file picker, settings and a
-live wallpaper engine. It draws everything itself on the GPU, with no GUI toolkit, and talks to
-the system directly over D-Bus, Hyprland's socket and Wayland protocols.
+kestrel is a desktop shell written from the Wayland socket up: its own event loop, its own UI
+layout and diffing, its own retained scene graph and GPU renderer, its own video pipeline. About
+120,000 lines of Rust, one binary, talking to the system directly over D-Bus, Hyprland's socket
+and Wayland protocols.
 
 <a href="docs/media/kestrel-showcase.mp4"><img src="docs/media/apps.webp" alt="Zed and Neovim tiled in the wallpaper's colours. Click for the video" width="100%"></a>
 
-## Highlights
+## Built from scratch
 
-**One look, everywhere.** A new wallpaper re-themes the shell and your apps in the same moment:
-GTK and Qt apps, kitty, Neovim, Zed, btop, lazygit, cava, Spotify and Discord. Each app is told
-the way it listens fastest (a signal, its RPC socket, a stylesheet swapped live), so they change
-within a frame or two of the bar.
+**Its own UI stack.** No GTK, Qt, QML, Electron or immediate-mode GUI. Views are plain Rust
+functions laid out with taffy and diffed into a retained layer tree; every surface has its own
+render thread drawing with OpenGL ES through EGL (tiny-skia when there is no GPU), animating
+with springs that keep their velocity when retargeted, and redrawing only what changed.
 
-**Live wallpapers, natively.** Video files, Wallpaper Engine and Lively scenes, GIFs and
-Shadertoy shaders, decoded with VA-API straight into GPU buffers and paced to the display. HDR
-clips are tone mapped, or passed through to an HDR screen. Playback pauses for fullscreen apps,
-battery and the lock screen's own copy.
+**Video wallpapers decoded inside the shell.** Pure-Rust demuxing (MP4, MOV, Matroska, WebM)
+and ChromeOS's Rust decoders on VA-API (H.264, HEVC, VP8, VP9, AV1) decode into DMA-BUFs that are
+imported into EGL without a copy, then paced to the display's refresh. HDR10 and HLG clips are
+tone mapped on the GPU or passed through to an HDR screen. No mpv, ffmpeg or GStreamer anywhere.
+Wallpaper Engine and Lively scenes, GIFs and Shadertoy shaders play the same way.
 
-**A lock screen that keeps the moment.** The wallpaper plays on under the lock from the exact
-frame the desktop showed, the clock glides in, and unlocking hands the frame back. The lock and
-the password prompts run as their own processes: a shell restart never unlocks anything.
+**One process instead of a dozen.** Bar, launcher, notification server, tray host, polkit agent,
+GNOME Keyring prompter, file chooser and screen-share portals, clipboard history, screenshots,
+colour picker, on-device OCR (pure Rust, no Tesseract), idle manager and lock screen. The lock
+screen and password prompts run as processes of their own, so a shell restart never unlocks
+anything.
 
-**Built for the keyboard.** Launcher with maths, units, time zones, timers and files;
-clipboard history; emoji; an overview of every workspace with live window pictures; a shortcut
-cheatsheet generated from your Hyprland binds; an on-screen key display for recordings.
+**Your apps in the wallpaper's colours, in the same frame.** A new wallpaper re-themes the shell,
+GTK and Qt apps, kitty, Neovim, Zed, btop, lazygit, cava, Spotify and Discord at once. Each app
+is told the way it listens fastest: a signal, its RPC socket, a stylesheet swapped live in its
+page. Measured on screen, they change within a frame or two of the bar.
 
-**The system at hand.** Control centre, per-app mixer and output switching, music with synced
-lyrics, AirPods battery per bud, notifications with replies, system monitor, open ports,
-screenshots, recording, colour picker and an idle manager that replaces hypridle.
+**A lock screen that keeps the moment.** The live wallpaper plays on under the lock from the
+exact frame the desktop showed, the clock glides in, and unlocking hands the frame back.
 
-**Fast by construction.** Idles at 0 % CPU and about 80 MB. Panels are complete on their first
-frame; animations are springs run on each surface's own render thread, so nothing waits on the
-main loop.
+**Cheap to run.** About 90 MB of its own memory. Nothing redraws unless something changed; a
+60 fps live wallpaper costs about 6 % of one CPU core.
+
+## What it does
+
+Launcher with maths, units, time zones, timers and files · clipboard history · emoji · an
+overview of every workspace with live window pictures · control centre · per-app mixer and
+output switching · music with synced lyrics · AirPods battery per bud · notifications with
+replies · system monitor · open ports · screenshots and recording · colour picker · text from
+the screen · a shortcut cheatsheet generated from your Hyprland binds · on-screen keys for
+recordings · Settings for all of it.
 
 <table>
   <tr>
