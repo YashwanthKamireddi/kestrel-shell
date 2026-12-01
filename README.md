@@ -46,8 +46,10 @@ page. Measured on screen, they change within a frame or two of the bar.
 **A lock screen that keeps the moment.** The live wallpaper plays on under the lock from the
 exact frame the desktop showed, the clock glides in, and unlocking hands the frame back.
 
-**Cheap to run.** About 90 MB of its own memory. Nothing redraws unless something changed; a
-60 fps live wallpaper costs about 6 % of one CPU core.
+**Efficient by design.** Video frames travel from the decoder to the screen without a single
+CPU copy. Each surface redraws only the pixels that changed, and the wallpaper stops decoding
+under fullscreen apps and on battery. Panels are complete on their first frame,
+and theming reaches every app within a frame or two of the shell. About 90 MB of memory.
 
 ## What it does
 
