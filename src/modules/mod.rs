@@ -230,7 +230,7 @@ pub fn items(
                     if e.key_name().is_some() {
                         e
                     } else {
-                        e.key(format!("{id}.{i}"))
+                        e.key(item_key(id, i))
                     }
                 })
                 .collect()
@@ -242,4 +242,10 @@ pub fn items(
 /// Whether the control centre is open on `page` (its button shows as open).
 pub fn control_on(app: &App, open: Option<PanelKind>, page: crate::panels::control::Page) -> bool {
     open == Some(PanelKind::Control) && app.panels.control.page == page
+}
+
+/// The key of module `id`'s `i`th item in the bar, when the item names none itself
+/// (`render::Bars::button` finds a module's button by it).
+pub fn item_key(id: &str, i: usize) -> String {
+    format!("{id}.{i}")
 }

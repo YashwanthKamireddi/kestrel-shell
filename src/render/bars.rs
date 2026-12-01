@@ -165,6 +165,18 @@ impl Bars {
         islands
     }
 
+    /// The box of `module`'s first button on bar `id` as last committed, in the bar's (the
+    /// screen's) coordinates: where a click on it would hang its panel from.
+    pub fn button(&self, id: SurfaceId, module: &str) -> Option<kestrel_runtime::Rectangle> {
+        let ui = &self.surfaces.get(&id)?.ui;
+        let found = ui.find(&crate::modules::item_key(module, 0))?;
+        let r = ui.placed().iter().find(|p| p.id == found)?.rect;
+        Some(kestrel_runtime::Rectangle::new(
+            kestrel_runtime::Point::new(r.x, r.y),
+            kestrel_runtime::Size::new(r.w, r.h),
+        ))
+    }
+
     /// A bar on surface `id` with no screen behind it (tests: what syncs commit is counted).
     #[cfg(test)]
     pub(crate) fn headless(
