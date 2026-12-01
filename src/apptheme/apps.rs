@@ -1282,7 +1282,7 @@ fn neovim(s: &Scheme) -> String {
 /// The code palette Neovim and Zed share, under tokyonight's palette keys: the neutrals from
 /// the desktop's, the syntax hues tokyonight's own (its storm palette, as LazyVim users know
 /// them) harmonized with the accent.
-/// The code palette Neovim and Zed share (his pick from three, 2026-11-29: "Tonal"):
+/// The code palette Neovim and Zed share (picked from three, 2026-11-29: "Tonal"):
 /// tokyonight's hues calmed to one lightness and a low chroma and bent toward the accent, so
 /// code reads by kind without loud colour, the neutrals the desktop's.
 fn code_palette(s: &Scheme) -> Vec<(&'static str, String)> {
