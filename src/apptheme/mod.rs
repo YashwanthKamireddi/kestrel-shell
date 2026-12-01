@@ -12,12 +12,15 @@ use crate::theme::Scheme;
 use crate::theme::color::{Oklch, mix};
 use std::path::{Path, PathBuf};
 
-/// Whether apps take the shell's frosted material now: the material is frosted and game mode is
-/// off (game mode turns the compositor's blur off, and a see-through window with nothing
-/// blurred behind it showed other windows' text through its own).
+/// Whether apps take the shell's frosted material in the apply running now: the request's
+/// (`Request::frosted`), decided by the UI thread from its own state. Read before from the config
+/// file and game mode's flag file, which a disk thread writes after the request is sent: turning
+/// game mode off, the apply often saw the flag still there and wrote the solid look again (Zed
+/// stayed solid, and a second apply re-themed everything a moment later).
+static FROSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 pub(crate) fn frosted() -> bool {
-    crate::config::load().material == crate::config::Material::Frosted
-        && !crate::app::commands::game_mode_flag().is_file()
+    FROSTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn hex(c: Color) -> String {
@@ -459,6 +462,10 @@ pub struct Request {
     /// Whether kestrel themes apps (`theme_apps`). Off: apps go back to the icon theme kestrel's
     /// folders sat on, and nothing else is written.
     pub themed: bool,
+    /// Whether apps take the shell's frosted material: the material is frosted and game mode is
+    /// off (game mode turns the compositor's blur off, and a see-through window with nothing
+    /// blurred behind it showed other windows' text through its own).
+    pub frosted: bool,
 }
 
 /// The theming actor's inbox: the newest request. One apply runs at a time, on a task of its
@@ -526,6 +533,7 @@ where
 /// with the files complete, apps are told: kitty's signal, GTK's and the icon theme's name
 /// changes, the templates' hooks, Qt's notice.
 async fn apply(r: Request) {
+    FROSTED.store(r.frosted, std::sync::atomic::Ordering::Relaxed);
     // The shell's fonts in every app, whether or not apps take kestrel's colours.
     crate::look::fonts_everywhere().await;
     if !r.themed {

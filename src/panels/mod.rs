@@ -109,6 +109,26 @@ impl PanelKind {
         })
     }
 
+    /// The bar module whose button opens this panel, which a `kestrel toggle` hangs it from as
+    /// a click does (`render::Bars::button`). None: no module of its own (it drops from its home
+    /// position).
+    pub fn module(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Monitor => "system",
+            Self::Pods => "airpods",
+            Self::Calendar => "clock",
+            Self::Weather => "weather",
+            Self::Ports => "ports",
+            Self::Containers => "containers",
+            Self::Privacy => "privacy",
+            Self::Power => "power",
+            Self::Notifications => "notifications",
+            Self::Tray => "tray",
+            Self::Control => "volume",
+            _ => return None,
+        })
+    }
+
     /// The panel's width for what it shows now (the overview's, its cards).
     pub fn width_for(self, app: &App) -> f32 {
         match self {

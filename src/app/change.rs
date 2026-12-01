@@ -210,6 +210,8 @@ impl App {
                         .map(|p| crate::config::expand(p).to_string_lossy().into_owned()),
                     icons: self.config.look.icons.clone(),
                     themed: self.config.theme_apps,
+                    // The config in effect is plainer in game mode (`game_look`: black, no frost).
+                    frosted: self.config.material == crate::config::Material::Frosted,
                 });
                 Task::batch([hypr, look, self.apply_frame()])
             }

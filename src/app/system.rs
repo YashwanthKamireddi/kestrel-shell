@@ -140,6 +140,7 @@ impl App {
                 .map(|p| config::expand(p).to_string_lossy().into_owned()),
             icons: self.config.look.icons.clone(),
             themed: self.config.theme_apps,
+            frosted: self.config.material == config::Material::Frosted,
         });
         Task::none()
     }

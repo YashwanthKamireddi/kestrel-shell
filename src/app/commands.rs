@@ -135,6 +135,7 @@ impl App {
                     x
                 };
                 let id = o.id;
+                let bar = o.bar;
                 // The tray opens on its list of apps.
                 if kind == PanelKind::Tray {
                     let _ = panels::tray::open(&mut self.panels.tray, None);
@@ -157,14 +158,16 @@ impl App {
                         Message::Panel(panels::Message::Overview(m))
                     });
                 }
-                let shown = self.toggle(
-                    kind,
-                    id,
-                    Rectangle::new(
+                // Hung from its own button when its module is in the bar, as a click does
+                // (before, the system panel opened from the screen's middle, far from its dial).
+                let at = kind
+                    .module()
+                    .and_then(|m| self.bar_host.button(bar, m))
+                    .unwrap_or(Rectangle::new(
                         kestrel_runtime::Point::new(x, 0.0),
                         Size::new(0.0, tok::BAR),
-                    ),
-                );
+                    ));
+                let shown = self.toggle(kind, id, at);
                 // "sound" (or "mixer") is the control centre opened on its Sound page.
                 if matches!(name, "sound" | "mixer") {
                     self.panels.control.page = panels::control::Page::Output;
