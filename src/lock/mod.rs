@@ -26,6 +26,7 @@
 //! NetworkManager, MPRIS) run in the background and may fail or go away: none of them is on
 //! the password's path, which is the compositor and PAM alone.
 
+mod live;
 mod pam;
 mod secret;
 mod state;
@@ -41,16 +42,28 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The picture behind is blurred at this width (then drawn stretched, which smooths it more):
-/// blurring a small copy is quick, and a lock screen's background needs no detail.
-const BLUR_WIDTH: u32 = 480;
-/// Gaussian blur strength at `BLUR_WIDTH`.
-const BLUR_SIGMA: f32 = 6.0;
-/// How much of `base` lies over the picture: enough for the clock to read, little enough that
-/// the wallpaper's colours show.
-const SCRIM: f32 = 0.2;
-/// How much more of it at the bottom, where the field and its words are.
-const SCRIM_FOOT: f32 = 0.45;
+/// The wallpaper is shown sharp, as macOS and iOS show it behind their lock screens: the
+/// shell's screen-sized copy as it is, or a picture file brought to at most this width. A
+/// blurred 480-pixel copy under a flat veil of the base colour read as a grey wash (a
+/// report 2026-12-01).
+const MAX_WIDTH: u32 = 3840;
+/// Shade behind the date and clock, from the top edge down to `SHADE_TOP` of the height,
+/// fading to nothing: the light clock reads on a bright picture, and the picture keeps its
+/// colours everywhere else.
+const SHADE: f32 = 0.5;
+const SHADE_TOP: f32 = 0.5;
+/// Down to here the top shade keeps most of its strength (the clock ends about here).
+const SHADE_HELD: f32 = 0.3;
+/// Shade under the password field and its words, from `SHADE_FOOT` of the height up from the
+/// bottom edge, fading in towards the edge.
+const SHADE_LOW: f32 = 0.55;
+const SHADE_FOOT: f32 = 0.32;
+/// How far the lock's words glide as they arrive (`arrive`), and how long the field waits
+/// after the clock.
+const ARRIVE: f32 = 18.0;
+const ARRIVE_AFTER: std::time::Duration = std::time::Duration::from_millis(60);
+/// The pills' tint over the picture (`glass`).
+const PILL: f32 = 0.62;
 /// Where the date begins and how far the field sits from the bottom, as parts of
 /// the height.
 const TOP: f32 = 0.12;
@@ -70,6 +83,10 @@ const SIDE: f32 = 32.0;
 /// The first frame waits for the wallpaper at most this long (a slow or broken file never
 /// holds the lock back).
 const HOLD: std::time::Duration = std::time::Duration::from_millis(300);
+/// With a live wallpaper, the first frame waits for its first picture at most this long (the
+/// clip is opened and its first picture decoded: about 100 ms warm); past it the still shows
+/// and the clip takes its place when it comes.
+const HOLD_LIVE: std::time::Duration = std::time::Duration::from_millis(600);
 /// At most this many dots for the typed characters (the field's width).
 const MAX_DOTS: usize = 18;
 
@@ -107,6 +124,14 @@ pub struct App {
     sent: usize,
     /// The weather the shell last read (its cache file).
     weather: Option<crate::services::web::Weather>,
+    /// The live wallpaper playing under the screens (`live`).
+    live: live::LockLive,
+    /// `[live] fps`.
+    live_fps: u32,
+    /// The desktop is being told where the lock's clip is (`live::hand_back`); an accepted
+    /// password waits for that (at most `live::HAND_BACK`) in `held_unlock`.
+    handing: bool,
+    held_unlock: Option<pam::Accepted>,
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +163,13 @@ pub enum Message {
     Media(crate::services::mpris::State),
     /// The music, its covers decoded.
     MediaReady(u64, crate::services::mpris::State),
+    /// The live wallpaper opened (none: it cannot play here; the still shows).
+    LiveOpened(live::Opened),
+    /// A live picture is on the screens (false: it failed; the still shows).
+    LiveOn(bool),
+    /// The desktop has the lock's picture (or did not answer in time): an accepted password
+    /// unlocks now.
+    HandedBack,
 }
 
 #[cfg(feature = "devtools")]
@@ -171,19 +203,28 @@ fn boot(user: String) -> (App, Task<Message>) {
         media_seen: 0,
         sent: 0,
         weather: crate::services::web::cached_weather(),
+        live: live::LockLive::default(),
+        live_fps: config.live.fps,
+        handing: false,
+        held_unlock: None,
     };
+    let mut app = app;
+    let live_open = live::open(config.wallpaper.clone(), &config.live);
+    app.live.expected = live_open.is_some();
+    let hold = if app.live.expected { HOLD_LIVE } else { HOLD };
     // The lock first: nothing else is waited for before the screen is locked.
     let task = Task::batch([
         kestrel_runtime::task::lock_session(),
         load_wallpaper(config.wallpaper),
-        Task::perform(tokio::time::sleep(HOLD), |()| Message::Ready),
+        live_open.unwrap_or_else(Task::none),
+        Task::perform(tokio::time::sleep(hold), |()| Message::Ready),
         crate::render::priority(false),
     ]);
     (app, task)
 }
 
-/// The wallpaper, small and blurred, read off the UI thread (the shell's screen-sized copy
-/// when it has one; this process never writes the shell's cache).
+/// The wallpaper, sharp, read off the UI thread (the shell's screen-sized copy when it has
+/// one; this process never writes the shell's cache).
 fn load_wallpaper(path: Option<String>) -> Task<Message> {
     let Some(path) = path else {
         return Task::none();
@@ -192,17 +233,19 @@ fn load_wallpaper(path: Option<String>) -> Task<Message> {
         async move {
             tokio::task::spawn_blocking(move || {
                 let path = crate::config::expand(&path);
-                let img = match crate::app::wallpaper::wallpaper_cache_read(&path) {
+                let mut img = match crate::app::wallpaper::wallpaper_cache_read(&path) {
                     Some((img, _)) => img,
                     None => image::open(&path).ok()?,
                 };
-                let h = (u64::from(BLUR_WIDTH) * u64::from(img.height())
-                    / u64::from(img.width().max(1)))
-                .max(1) as u32;
-                let small = img.resize_exact(BLUR_WIDTH, h, image::imageops::FilterType::Triangle);
-                let blurred = image::imageops::fast_blur(&small.into_rgba8(), BLUR_SIGMA);
-                let (w, h) = blurred.dimensions();
-                crate::render::pixmap(w, h, blurred.into_raw())
+                if img.width() > MAX_WIDTH {
+                    let h = (u64::from(MAX_WIDTH) * u64::from(img.height())
+                        / u64::from(img.width().max(1)))
+                    .max(1) as u32;
+                    img = img.resize_exact(MAX_WIDTH, h, image::imageops::FilterType::CatmullRom);
+                }
+                let rgba = img.into_rgba8();
+                let (w, h) = rgba.dimensions();
+                crate::render::pixmap(w, h, rgba.into_raw())
             })
             .await
             .ok()
@@ -232,20 +275,34 @@ fn act(app: &mut App, cmd: &str) -> Task<Message> {
 }
 
 /// Carries out what the lock state decided.
-fn effect(app: &App, e: Effect) -> Task<Message> {
+fn effect(app: &mut App, e: Effect) -> Task<Message> {
     match e {
         Effect::None => Task::none(),
         Effect::Check(n, password) => {
             let user = app.user.clone();
             let preview = app.preview;
-            Task::perform(
+            let check = Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || check(&user, password, preview))
                         .await
                         .unwrap_or_else(|_| pam::Verdict::Failed("The check stopped".into()))
                 },
                 move |v| Message::Verdict(n, v),
-            )
+            );
+            // While the password is checked, the desktop readies the lock's picture under it
+            // (`live::hand_back`): unlocked, it shows on from there.
+            match app.live.position() {
+                Some(at) => {
+                    app.handing = true;
+                    Task::batch([check, live::hand_back(at)])
+                }
+                None => check,
+            }
+        }
+        // Once the desktop has the lock's picture (never later than `live::HAND_BACK`).
+        Effect::Unlock(proof) if app.handing => {
+            app.held_unlock = Some(proof);
+            Task::none()
         }
         Effect::Unlock(proof) => unlock(proof),
     }
@@ -277,6 +334,13 @@ fn unlock(_proof: pam::Accepted) -> Task<Message> {
 
 pub fn update(app: &mut App, m: Message) -> Task<Message> {
     let task = handle(app, m);
+    // Each configured screen's live surface, once the clip is open.
+    let a = app.scheme.accent;
+    app.live.attach(
+        app.surfaces.values().copied(),
+        [a.r, a.g, a.b],
+        app.live_fps,
+    );
     // Each screen with the view as it is now (differences only), once it can be whole.
     let live: Vec<(SurfaceId, OutputId)> = if app.ready {
         app.surfaces.iter().map(|(o, s)| (*s, *o)).collect()
@@ -285,6 +349,7 @@ pub fn update(app: &mut App, m: Message) -> Task<Message> {
     };
     let mut host = std::mem::take(&mut app.host);
     let _ = host.sync(&live, |_, w, h| Some(screen(app, w, h)));
+    app.live.link(&host);
     app.host = host;
     task
 }
@@ -314,7 +379,10 @@ fn handle(app: &mut App, m: Message) -> Task<Message> {
             task
         }
         Message::Output(OutputEvent::Removed(output)) => match app.surfaces.remove(&output) {
-            Some(id) => kestrel_runtime::task::destroy_layer_surface(id),
+            Some(id) => {
+                app.live.detach(id);
+                kestrel_runtime::task::destroy_layer_surface(id)
+            }
             None => Task::none(),
         },
         Message::Output(_) => Task::none(),
@@ -350,15 +418,52 @@ fn handle(app: &mut App, m: Message) -> Task<Message> {
                 );
             }
             app.wallpaper = w;
-            app.ready = true;
+            // A live wallpaper's first frame waits for its first picture instead (`LiveOn`).
+            if !app.live.expected || app.live.on {
+                app.ready = true;
+            }
             Task::none()
         }
         Message::Ready => {
             if !app.ready {
-                log::warn!("the wallpaper was not ready in time: drawn without it");
+                log::warn!(
+                    "the wallpaper was not ready in time: drawn {}",
+                    if app.wallpaper.is_some() {
+                        "with its still"
+                    } else {
+                        "without it"
+                    }
+                );
             }
             app.ready = true;
             Task::none()
+        }
+        Message::LiveOpened(o) => {
+            if o.0.is_none() && !app.ready && app.wallpaper.is_some() {
+                app.ready = true;
+            }
+            app.live.opened(o.0);
+            Task::none()
+        }
+        Message::LiveOn(on) => {
+            if on && !app.ready {
+                log::info!(
+                    "first frame held {} ms for the live wallpaper",
+                    app.started.elapsed().as_millis()
+                );
+            }
+            app.live.on = on;
+            if on || app.wallpaper.is_some() {
+                app.ready = true;
+            }
+            Task::none()
+        }
+        Message::HandedBack => {
+            app.handing = false;
+            match app.held_unlock.take() {
+                Some(proof) => unlock(proof),
+                None => Task::none(),
+            }
         }
         Message::Tick => {
             app.now = chrono::Local::now();
@@ -442,10 +547,12 @@ fn status_line(app: &App) -> (String, crate::theme::Color) {
 }
 
 /// The shell's one floating material (`modules::kit::frost`, the bar's pills): its dark tint
-/// with a faint rim. The blurred wallpaper under it stands in for the compositor's blur.
+/// with a faint rim, denser than the bar's (`PILL`): no compositor blur reaches a lock
+/// surface, and over the sharp wallpaper the bar's tint let a bright picture through the
+/// words.
 fn glass(s: Scheme, e: View, radius: f32) -> View {
     e.radius(radius)
-        .fill(rgba(s.base.scale_alpha(tok::GLASS * s.opacity)))
+        .fill(rgba(s.base.scale_alpha(PILL.max(tok::GLASS * s.opacity))))
         .border(tok::HAIR, rgba(s.ink.scale_alpha(tok::FILL * s.opacity)))
 }
 
@@ -665,15 +772,16 @@ fn clock(app: &App) -> View {
     kestrel_ui::text(run, rgba(app.scheme.ink))
 }
 
-/// One screen, `w` × `h`: the wallpaper (blurred, dimmed, darker towards the bottom); one line
+/// One screen, `w` × `h`: the wallpaper (sharp, shaded only behind the words); one line
 /// with the date, the weather, Wi-Fi and the battery over a large light clock and the music;
 /// the password field near the bottom with its status line under it (keeping its height:
 /// nothing moves). One centred column, nothing in the corners.
 fn screen(app: &App, w: f32, h: f32) -> View {
     let s = app.scheme;
     let mut root = el().size(w, h).clip();
-    // The picture covers the screen (cut to its shape, centred).
-    if let Some(p) = &app.wallpaper {
+    // The picture covers the screen (cut to its shape, centred); a live wallpaper playing
+    // under the lock surface shows through instead (`live`).
+    if let Some(p) = app.wallpaper.as_ref().filter(|_| !app.live.on) {
         let (pw, ph) = (p.width() as f32, p.height() as f32);
         let k = (w / pw.max(1.0)).max(h / ph.max(1.0));
         let (cw, ch) = (pw * k, ph * k);
@@ -685,13 +793,40 @@ fn screen(app: &App, w: f32, h: f32) -> View {
             ),
         );
     }
-    let scrim = if app.wallpaper.is_some() { SCRIM } else { 1.0 };
-    root = root.child(
-        el().layer()
-            .fill(rgba(s.base.scale_alpha(scrim)))
-            // Darker where the field and its words are.
-            .gradient(rgba(s.base.scale_alpha((scrim + SCRIM_FOOT).min(1.0)))),
-    );
+    if app.wallpaper.is_some() || app.live.on {
+        // Shade only where the words are: behind the clock at the top, under the field at the
+        // bottom; the picture between keeps its own colours.
+        let clear = rgba(s.base.scale_alpha(0.0));
+        // The top shade holds most of its strength down past the clock, then fades out (two
+        // straight gradients: one straight fade from the edge left the clock's middle on
+        // almost nothing).
+        let top = (h * SHADE_TOP).round();
+        let held = (h * SHADE_HELD).round();
+        let foot = (h * SHADE_FOOT).round();
+        root = root
+            .child(
+                el().layer()
+                    .size(w, held)
+                    .fill(rgba(s.base.scale_alpha(SHADE)))
+                    .gradient(rgba(s.base.scale_alpha(SHADE * 0.7))),
+            )
+            .child(
+                el().layer()
+                    .at(0.0, held)
+                    .size(w, top - held)
+                    .fill(rgba(s.base.scale_alpha(SHADE * 0.7)))
+                    .gradient(clear),
+            )
+            .child(
+                el().layer()
+                    .at(0.0, h - foot)
+                    .size(w, foot)
+                    .fill(clear)
+                    .gradient(rgba(s.base.scale_alpha(SHADE_LOW))),
+            );
+    } else {
+        root = root.child(el().layer().fill(rgba(s.base)));
+    }
     // One line at the top (the date, the weather, Wi-Fi and the battery), the clock, the
     // music: everything in one centred column, nothing in the corners.
     let mut line = row().gap(tok::XL).center_cross().child(date_line(app));
@@ -702,7 +837,12 @@ fn screen(app: &App, w: f32, h: f32) -> View {
     if let Some(m) = music(app) {
         top = top.child(el().h(tok::XL)).child(m);
     }
-    root = root.child(el().layer().at(0.0, (h * TOP).round()).child(top));
+    root = root.child(el().layer().at(0.0, (h * TOP).round()).child(arrive(
+        top,
+        "arrive-top",
+        -ARRIVE,
+        std::time::Duration::ZERO,
+    )));
     // The field and its line, near the bottom.
     let (said, said_color) = status_line(app);
     let bottom = col().gap(tok::L).center_cross().child(field(app)).child(
@@ -715,10 +855,24 @@ fn screen(app: &App, w: f32, h: f32) -> View {
                 .size(w, h)
                 .center_cross()
                 .child(el().grow())
-                .child(bottom)
+                .child(arrive(bottom, "arrive-field", ARRIVE, ARRIVE_AFTER))
                 .child(el().h(h * FOOT)),
         ),
     )
+}
+
+/// The lock's words arriving with its first frame, over the wallpaper that plays on from the
+/// desktop's (`live`): faded in as they glide `by` pixels into place (down from above for the
+/// clock, up for the field), on the shell's opening spring, `after` a moment. The desktop's
+/// windows and bar are gone at once; only what is new moves.
+fn arrive(e: View, key: &str, by: f32, after: std::time::Duration) -> View {
+    let wrapped = el().key(key).child(e);
+    match crate::modules::kit::spring(tok::SPRING_OPEN) {
+        Some(m) => wrapped
+            .away(kestrel_ui::Away::FADE.rise(by))
+            .enter(if after.is_zero() { m } else { m.after(after) }),
+        None => wrapped,
+    }
 }
 
 /// Wi-Fi and the battery, quiet (no pill): what a locked machine may want to know at a glance.
@@ -787,6 +941,7 @@ pub fn subscription(_app: &App) -> Subscription<Message> {
         crate::subs::power().map(Message::Power),
         crate::subs::network().map(|n| Message::Net(Box::new(n))),
         crate::subs::mpris().map(Message::Media),
+        Subscription::run(live::said),
     ])
 }
 
@@ -890,6 +1045,10 @@ pub(crate) fn shot_view(w: f32, h: f32) -> View {
         media_seen: 0,
         sent: 0,
         weather: None,
+        live: live::LockLive::default(),
+        live_fps: 0,
+        handing: false,
+        held_unlock: None,
     };
     screen(&app, w, h)
 }

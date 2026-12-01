@@ -229,7 +229,7 @@ lock) # the lock screen, locking only the nested compositor (never the desktop's
         exit 1
     fi
     env -i HOME="$WORK/home" PATH=/usr/bin:/usr/sbin XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-        WAYLAND_DISPLAY="$d" LANG=en_US.UTF-8 RUST_LOG="${RUST_LOG:-kestrel=info}" \
+        WAYLAND_DISPLAY="$d" KESTREL_SOCKET="$WORK/kestrel.sock" LANG=en_US.UTF-8 RUST_LOG="${RUST_LOG:-kestrel=info}" \
         DBUS_SESSION_BUS_ADDRESS="$bus" HYPRLAND_INSTANCE_SIGNATURE="$(sig)" \
         ${preview:+KESTREL_PREVIEW=$preview} ${KESTREL_TRACE:+KESTREL_TRACE=1} \
         \

@@ -85,6 +85,12 @@ pub trait Sink: Send + 'static {
     /// region, a size, a blur region) takes effect. Only the render thread commits a surface it
     /// owns; this is how other changes reach the screen.
     fn commit(&mut self) {}
+
+    /// Commits the surface with a pixel of damage and no new picture (`Client::toucher`): a
+    /// compositor that repaints only for damage repaints what lies under or over it.
+    fn touch(&mut self) {
+        self.commit();
+    }
     /// Frames are `width` × `height` from now on (the surface was resized).
     fn resize(&mut self, _width: u32, _height: u32) {}
 }
@@ -113,6 +119,8 @@ struct Inbox {
     refused: bool,
     /// A frame asked for with nothing committed (`Client::waker`: a driver's source has news).
     wake: bool,
+    /// A commit with damage asked for (`Client::toucher`).
+    touch: bool,
 }
 
 /// The most operations waiting for the render thread. A thread that drains its inbox takes
@@ -218,6 +226,19 @@ impl Client {
         let shared = self.shared.clone();
         move || {
             lock(&shared.inbox).commit = true;
+            shared.wake.notify_one();
+        }
+    }
+
+    /// A commit of the surface with a pixel of damage and nothing drawn, as a function of its
+    /// own, for another thread to call each time it commits a surface under this one that the
+    /// compositor repaints only for this one's damage (Hyprland's lock screen: it repaints when
+    /// the lock surface commits damage, never for its subsurfaces: `lock::live`). A frame drawn
+    /// meanwhile carries it.
+    pub fn toucher(&self) -> impl Fn() + Send + Sync + 'static {
+        let shared = self.shared.clone();
+        move || {
+            lock(&shared.inbox).touch = true;
             shared.wake.notify_one();
         }
     }
@@ -411,6 +432,7 @@ fn run(shared: &Shared, mut comp: Compositor, mut clock: impl FrameClock, mut si
     let mut last: Option<Instant> = None;
     let mut rested = true;
     let mut commit;
+    let mut touch;
     // The last frame drawn did not reach the screen (see `Sink::present`).
     let mut owed = false;
     // The CPU drew the last frame (its pixels are kept until the sink stops wanting them).
@@ -426,6 +448,7 @@ fn run(shared: &Shared, mut comp: Compositor, mut clock: impl FrameClock, mut si
                 && !inbox.redraw
                 && inbox.resize.is_none()
                 && !inbox.wake
+                && !inbox.touch
                 && !comp.busy()
                 && !owed
             {
@@ -460,6 +483,7 @@ fn run(shared: &Shared, mut comp: Compositor, mut clock: impl FrameClock, mut si
             }
             std::mem::swap(&mut inbox.ops, &mut spare);
             commit = std::mem::take(&mut inbox.commit);
+            touch = std::mem::take(&mut inbox.touch);
             if std::mem::take(&mut inbox.redraw) {
                 comp.redraw_all();
             }
@@ -519,7 +543,9 @@ fn run(shared: &Shared, mut comp: Compositor, mut clock: impl FrameClock, mut si
             last = Some(started);
             rested = false;
         } else {
-            if commit {
+            if touch {
+                sink.touch();
+            } else if commit {
                 sink.commit();
             }
             // Nothing shown, and so no frame callback to wait for: still busy, the next frame

@@ -6,8 +6,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use wayland_client::Connection;
+use smithay_client_toolkit::subcompositor::SubcompositorState;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, QueueHandle};
+
+use crate::wayland::State;
 
 use crate::settings::SurfaceId;
 
@@ -54,6 +58,9 @@ pub(crate) static LOOP_PING: std::sync::OnceLock<calloop::ping::Ping> = std::syn
 
 thread_local! {
     static CONN: RefCell<Option<Connection>> = const { RefCell::new(None) };
+    /// What makes surfaces under others (`hand_over_below`), when the compositor has it.
+    static BELOW: RefCell<Option<(SubcompositorState, QueueHandle<State>)>> =
+        const { RefCell::new(None) };
     static SURFACES: RefCell<HashMap<SurfaceId, Known>> = RefCell::new(HashMap::new());
     /// How each taken surface's owner commits it (`set_committer`).
     static COMMITTERS: RefCell<HashMap<SurfaceId, Box<dyn Fn()>>> = RefCell::new(HashMap::new());
@@ -72,6 +79,66 @@ pub struct Handover {
 
 pub(crate) fn connected(conn: &Connection) {
     CONN.with(|c| *c.borrow_mut() = Some(conn.clone()));
+}
+
+pub(crate) fn subcompositor(sub: SubcompositorState, qh: QueueHandle<State>) {
+    BELOW.with(|b| *b.borrow_mut() = Some((sub, qh)));
+}
+
+/// A surface under another (`hand_over_below`): a subsurface placed below its parent, at its
+/// top-left corner, committing on its own (desynchronised: its pictures never wait for the
+/// parent's). Dropped, the subsurface and its surface are destroyed: drop it only once its
+/// renderer has stopped drawing it.
+pub struct Below {
+    subsurface: WlSubsurface,
+    surface: WlSurface,
+}
+
+impl Drop for Below {
+    fn drop(&mut self) {
+        self.subsurface.destroy();
+        self.surface.destroy();
+        if let Some(c) = CONN.with(|c| c.borrow().clone()) {
+            let _ = c.flush();
+        }
+    }
+}
+
+/// A surface for the app's renderer under surface `parent`, as large as it: what `parent`
+/// draws lies over it, and its input stays `parent`'s (the parent is on top). For a picture
+/// that moves on its own under a surface drawn by another thread: a live wallpaper under the
+/// lock screen. `None` before `parent` is configured, or when the compositor has no
+/// subsurfaces. Call from an update.
+#[must_use]
+pub fn hand_over_below(parent: SurfaceId) -> Option<(Handover, Below)> {
+    let conn = CONN.with(|c| c.borrow().clone())?;
+    let (above, size) = SURFACES.with(|s| {
+        let s = s.borrow();
+        let k = s.get(&parent)?;
+        let size = k.configured.filter(|&(w, h)| w > 0 && h > 0)?;
+        Some((k.surface.clone(), size))
+    })?;
+    let (subsurface, surface) = BELOW.with(|b| {
+        let b = b.borrow();
+        let (sub, qh) = b.as_ref()?;
+        Some(sub.create_subsurface(above.clone(), qh))
+    })?;
+    subsurface.set_position(0, 0);
+    subsurface.place_below(&above);
+    subsurface.set_desync();
+    let _ = conn.flush();
+    Some((
+        Handover {
+            conn,
+            surface: surface.clone(),
+            size,
+            lease: Lease(None),
+        },
+        Below {
+            subsurface,
+            surface,
+        },
+    ))
 }
 
 pub(crate) fn created(id: SurfaceId, surface: &WlSurface, lock: bool) {

@@ -76,6 +76,12 @@ impl Show {
 pub enum Event {
     /// Something is on screen (the still or the first live picture).
     Shown,
+    /// The first live picture of what is shown now (a clip's or a shader's) is on the surface;
+    /// said again after each change of what to show.
+    Live,
+    /// A live picture was committed (every one, on this thread: whoever needs the compositor
+    /// to see it through another surface's commit does that here).
+    Drawn,
     /// The first live picture read back at [`POSTER`] size (straight RGBA, top row first), as
     /// asked (`Live::want_poster`): the shell keeps it as the still and takes its colours.
     Poster {
@@ -554,6 +560,13 @@ struct Run<'a> {
     /// The still is on screen (shared memory); a live picture is (GPU).
     still_on: bool,
     live_on: bool,
+    /// What to show changed and its first picture is not drawn yet: drawn even while paused
+    /// and without waiting for the last frame's callback (a surface the compositor hides, as
+    /// the desktop's under the lock screen, gets none), so the picture is ready when it shows.
+    /// Until then the old picture stays (never the still in between).
+    fresh: bool,
+    /// `Event::Live` was said for what is shown now.
+    told_live: bool,
     /// A frame callback is owed for the last swap.
     waiting: bool,
     /// The surface is described as the HDR clip it shows (PQ or HLG) and drawn as it is on 10
@@ -700,6 +713,8 @@ impl<'a> Run<'a> {
             failed: false,
             still_on: false,
             live_on: false,
+            fresh: false,
+            told_live: false,
             waiting: false,
             hdr_out: false,
             last_draw: None,
@@ -757,6 +772,9 @@ impl<'a> Run<'a> {
             // A new clip's pictures are new buffers: the old imports go.
             self.forget_images();
             self.clock = ShaderClock::default();
+            self.fresh = true;
+            self.told_live = false;
+            self.waiting = false;
         }
         if let Some((w, h)) = resize
             && (w, h) != self.target.size()
@@ -1061,7 +1079,7 @@ impl<'a> Run<'a> {
 
     fn video_step(&mut self, p: &Arc<Player>) {
         self.watch(p);
-        if self.paused && self.live_on {
+        if self.paused && self.live_on && !self.fresh {
             self.wait(None);
             return;
         }
@@ -1183,9 +1201,15 @@ impl<'a> Run<'a> {
         v.seq = seq;
         self.waiting = true;
         self.live_on = true;
+        let first = std::mem::take(&mut self.fresh) || !self.told_live;
         self.still_on = false;
         self.last_draw = Some(t0);
         self.shown();
+        (self.events)(Event::Drawn);
+        if first {
+            self.told_live = true;
+            (self.events)(Event::Live);
+        }
     }
 
     fn shader_step(&mut self, src: &Arc<str>) {
@@ -1276,9 +1300,15 @@ impl<'a> Run<'a> {
         self.clock.frame += 1;
         self.waiting = true;
         self.live_on = true;
+        self.fresh = false;
         self.still_on = false;
         self.last_draw = Some(t0);
         self.shown();
+        (self.events)(Event::Drawn);
+        if !self.told_live {
+            self.told_live = true;
+            (self.events)(Event::Live);
+        }
     }
 }
 

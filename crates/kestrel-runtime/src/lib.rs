@@ -21,7 +21,9 @@ pub use cursor::{CursorShape, set_cursor};
 pub use event::Event;
 pub use event::{keyboard, mouse, window};
 pub use geom::{Point, Rectangle, Size};
-pub use handover::{Handover, Lease, configured_size, connection, hand_over, set_committer};
+pub use handover::{
+    Below, Handover, Lease, configured_size, connection, hand_over, hand_over_below, set_committer,
+};
 pub use run::{Application, Error, application};
 pub use settings::{
     Anchor, InputRegionRect, KeyboardInteractivity, Layer, LayerShellSettings, LockEvent,

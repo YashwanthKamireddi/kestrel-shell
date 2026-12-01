@@ -168,6 +168,8 @@ impl App {
                 continue;
             };
             self.roles.insert(*old, (out, Role::WallpaperOld));
+            // The outgoing clip fades out as a still: one clip decodes through the fade.
+            self.lives.hold(*old);
             let (id, task) = new_layer_surface(surfaces::wallpaper_settings(out));
             self.roles.insert(id, (out, Role::Wallpaper));
             if let Some(o) = self.outputs.iter_mut().find(|o| o.id == out) {

@@ -82,13 +82,40 @@ buttons bottom right read as scattered). Pills are the bar's glass (`glass`).
 - No account picture, keyboard layout or power buttons: one user, one layout; the machine
   sleeps by its lid and keys.
 
-The first frame waits for the wallpaper (at most `HOLD`).
+The wallpaper shows sharp (the shell's screen-sized copy), shaded only behind the clock and
+under the field. The first frame waits for the wallpaper (at most `HOLD`). The clock block
+glides down into place and the field up, on the shell's opening spring, as the first frame
+shows.
+
+### A live wallpaper plays on under the lock (`src/lock/live.rs`)
+
+As macOS plays its aerial behind its lock screen:
+
+- The lock asks the shell where its clip is (`kestrel wallpaper position`, at most 150 ms) and
+  opens it there, a little ahead for the open and the first picture. The first frame waits for
+  that picture (at most `HOLD_LIVE`, then the still), so the desktop's picture goes on with no
+  jump. The shell holds its own clip while locked (`[live] pause`'s "locked"): one decode.
+- The clip is drawn by the shell's live wallpaper renderer (`kestrel_scene::live`) on a
+  subsurface placed under each lock surface (`kestrel_runtime::hand_over_below`); the lock's
+  words stay on the lock surface, which keeps the keyboard and pointer.
+- Hyprland repaints a lock screen only for the lock surface's own damage (its
+  `SessionLockManager` damages the monitor on the lock surface's commit; a subsurface's commits
+  and commits with no damage repaint nothing): each picture is followed by a commit of the
+  lock surface with one pixel of damage (`Client::toucher`), or the clip would show only when
+  the clock changed (measured: bursts every ~3 s; with it, 347 of 348 frames 16 ms apart).
+- When the password is sent, the shell is told where the lock's clip is (`kestrel wallpaper
+  from SECONDS`); it opens its clip there and draws that picture under the lock while PAM
+  checks, answering once it is on screen. An accepted password waits for that answer (at most
+  `live::HAND_BACK`, 350 ms), so the desktop shows on from the lock's picture.
+- The decoder runs in the lock process: a driver crash there ends the lock process, and the
+  compositor keeps the session locked (`kestrel lock` again recovers it).
 
 ### Never blocking; nothing outside on the password's path
 
 - PAM runs on a blocking thread (`tokio::task::spawn_blocking`): pam_unix waits about 2 s after
   a wrong password (its fail delay).
-- The wallpaper is read, scaled and blurred on another blocking thread.
+- The wallpaper is read on another blocking thread; a live wallpaper's clip is opened on a
+  third, and its pictures are drawn by a thread of their own.
 - The status line and the music come from the shell's own readers (UPower, NetworkManager,
   MPRIS; covers decoded off the UI thread), all in the background: each may fail, stall or vanish without touching the password, which needs
   only the compositor and PAM.
@@ -151,7 +178,7 @@ nested compositor and the lock with it; the real desktop is never locked.
    no nested display, or if the display it found is the desktop's. Log: `~/.cache/kestrel-rig/lock.log`
    (expect "session locked").
 3. Look: `tools/rig/rig.sh shot /tmp/lock.png`. The rig's HOME has no wallpaper set, so the
-   background is plain `base`; set `wallpaper = "…"` in `~/.cache/kestrel-rig/home/.config/kestrel/config.toml` to see the blur.
+   background is plain `base`; set `wallpaper = "…"` in `~/.cache/kestrel-rig/home/.config/kestrel/config.toml` to see it (a clip to see it play on).
 4. Keys (the rig's virtual keyboard; if Hyprland does not pass virtual keys to a lock surface,
    show the rig with `hyprctl dispatch togglespecialworkspace rig` and type on the
    keyboard into it):

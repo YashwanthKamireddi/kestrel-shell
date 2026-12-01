@@ -208,6 +208,13 @@ impl Bars {
         ui.hit(x, y).map(|hit| ui.path(hit))
     }
 
+    /// Commits surface `id` with a pixel of damage from its render thread, without drawing
+    /// (`Client::toucher`): for a surface under it whose commits the compositor does not see
+    /// (Hyprland repaints a lock screen only for the lock surface's own damage: `lock::live`).
+    pub fn toucher(&self, id: SurfaceId) -> Option<impl Fn() + Send + Sync + 'static> {
+        self.surfaces.get(&id).map(|b| b.client.toucher())
+    }
+
     /// Whether surface `id` is a bar on the core.
     pub fn has(&self, id: SurfaceId) -> bool {
         self.surfaces.contains_key(&id)
