@@ -374,7 +374,7 @@ pub fn meters(apps: Vec<u32>) -> Subscription<crate::services::meters::Meters> {
     })
 }
 
-pub fn level() -> Subscription<crate::services::level::Bands> {
+pub fn level() -> Subscription<()> {
     Subscription::run(|| forever("level", crate::services::level::stream))
 }
 

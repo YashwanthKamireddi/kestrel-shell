@@ -455,7 +455,10 @@ fn main() -> anyhow::Result<()> {
     memory_policy();
     // The update count's first look-up stays out of the shell's first minute from here.
     services::updates::started();
-    // TLS (weather, updates) through ring, installed once before any request.
+    // TLS (weather, updates, CI, lyrics) through ring, installed once before any request.
+    // rustls 0.23.49 deprecates ring's provider for its lack of post-quantum key exchange;
+    // aws-lc-rs has it, but its C build re-ran on every build (Cargo.toml), so ring stays.
+    #[expect(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The screen-share picker xdg-desktop-portal-hyprland starts (`custom_picker_binary`,

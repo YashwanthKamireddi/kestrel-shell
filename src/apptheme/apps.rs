@@ -5,7 +5,7 @@
 //! own RPC socket. Apps that draw with the terminal's sixteen colours (fish, eza, git) follow
 //! kitty's palette already; Chromium in its Qt mode takes qt6ct's palette.
 
-use super::{config, hex, write};
+use super::{hex, write};
 use crate::theme::Color;
 use crate::theme::Scheme;
 use crate::theme::color::{Oklch, mix};
@@ -26,7 +26,7 @@ pub(super) struct Done {
 }
 
 pub(super) fn write_all(s: &Scheme, wallpaper: Option<&str>) -> Done {
-    let cfg = config();
+    let cfg = crate::services::xdg::config_home();
     let btop = btop(s, &cfg.join("btop"));
     vesktop(s, &cfg.join("vesktop"));
     let nvim = write(&cfg.join("nvim/colors/kestrel.lua"), &neovim(s))

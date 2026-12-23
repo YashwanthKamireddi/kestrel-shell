@@ -15,13 +15,11 @@ kestrel-config = { path = "../kestrel-config" }
 kestrel-services = { path = "../kestrel-services" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures = "0.3"
-inotify = { version = "0.11", default-features = false, features = ["stream"] }
 libc = "0.2"
 log = "0.4"
 mlua = { version = "0.12", features = ["lua54", "vendored"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "time", "process", "sync"] }
-toml = "0.9"
+toml = "1"
 toml_edit = { version = "0.25", features = ["serde"] }
 
 [dev-dependencies]

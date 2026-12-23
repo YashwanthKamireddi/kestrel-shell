@@ -24,6 +24,3 @@ log = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 resvg = { version = "0.45", default-features = false }
 material-colors = { version = "0.5", features = ["quantize"] }
-# `ClockFormat` and `Units` are read from config.toml and described in its schema.
-serde = { version = "1", features = ["derive"] }
-schemars = "1.2"

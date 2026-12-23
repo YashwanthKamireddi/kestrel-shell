@@ -978,7 +978,9 @@ pub enum Message {
     Dictation(services::dictation::Event),
     /// The apps the screen is shared with changed.
     ScreenShared(Vec<String>),
-    Level(#[allow(dead_code)] crate::services::level::Bands),
+    /// The visualiser's listener is alive (its stream yields nothing: the bars read
+    /// `services::level::latest` each frame).
+    Level,
     ReloadWallpaper,
     /// The live wallpaper (`app::live`): loaded, its clip opened, its threads' news.
     Live(live::Msg),

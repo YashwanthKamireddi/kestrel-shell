@@ -184,7 +184,7 @@ pub fn on_reading(f: fn()) {
 }
 
 /// Listens while polled, keeping `latest()` current; yields nothing.
-pub fn stream() -> impl Stream<Item = Bands> {
+pub fn stream() -> impl Stream<Item = ()> {
     crate::stream::channel(4, async |_out| {
         use futures::StreamExt;
         let (tx, mut rx) = futures::channel::mpsc::unbounded();

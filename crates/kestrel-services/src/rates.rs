@@ -44,21 +44,18 @@ impl Rates {
     }
 }
 
-fn cache_file() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".cache")))?;
-    Some(base.join("kestrel").join("rates.json"))
+fn cache_file() -> std::path::PathBuf {
+    crate::xdg::cache_home().join("kestrel").join("rates.json")
 }
 
 /// The rates kept on disk, if any. Blocking: for a background thread.
 pub fn cached() -> Option<Rates> {
-    serde_json::from_slice(&std::fs::read(cache_file()?).ok()?).ok()
+    serde_json::from_slice(&std::fs::read(cache_file()).ok()?).ok()
 }
 
 /// Keeps `r` for the next start (replaced whole: never half a file). Blocking.
 pub fn keep(r: &Rates) {
-    let (Some(f), Ok(bytes)) = (cache_file(), serde_json::to_vec(r)) else {
+    let (f, Ok(bytes)) = (cache_file(), serde_json::to_vec(r)) else {
         return;
     };
     if let Some(d) = f.parent() {

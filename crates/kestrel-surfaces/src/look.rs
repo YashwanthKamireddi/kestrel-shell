@@ -24,15 +24,10 @@ pub fn apply(c: &crate::config::Config) {
     );
 }
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-}
+use crate::services::xdg::{config_home, data_home, home};
 
 fn icon_dirs() -> Vec<PathBuf> {
-    let h = home();
-    let mut v = vec![h.join(".local/share/icons"), h.join(".icons")];
+    let mut v = vec![data_home().join("icons"), home().join(".icons")];
     v.push(PathBuf::from("/usr/share/icons"));
     v
 }
@@ -155,11 +150,7 @@ fn put(file: &Path, text: &str) {
 
 fn gtk_ini(key: &str, value: &str) {
     for v in ["gtk-3.0", "gtk-4.0"] {
-        set_gtk_ini(
-            &home().join(".config").join(v).join("settings.ini"),
-            key,
-            value,
-        );
+        set_gtk_ini(&config_home().join(v).join("settings.ini"), key, value);
     }
 }
 
@@ -236,7 +227,7 @@ pub async fn fonts_everywhere() {
     );
     crate::disk::write(move || {
         put(
-            &home().join(".config/fontconfig/conf.d/50-kestrel-fonts.conf"),
+            &config_home().join("fontconfig/conf.d/50-kestrel-fonts.conf"),
             &conf,
         );
     });
@@ -262,7 +253,7 @@ pub async fn apply_icons(theme: String) {
 /// writes the name, so no app is left on another. Blocking: on the disk writer.
 pub fn write_icon_theme(theme: &str) {
     gtk_ini("gtk-icon-theme-name", theme);
-    let cfg = home().join(".config");
+    let cfg = config_home();
     set_ini(&cfg.join("kdeglobals"), "Icons", "Theme", theme);
     // Only where qt6ct is set up (`apptheme` makes the file whole, from kdeglobals).
     let qt = cfg.join("qt6ct/qt6ct.conf");
@@ -285,7 +276,7 @@ pub async fn apply_cursor(theme: String, size: u32) {
     crate::disk::write(move || {
         gtk_ini("gtk-cursor-theme-name", &t);
         put(
-            &home().join(".local/share/icons/default/index.theme"),
+            &data_home().join("icons/default/index.theme"),
             &format!("[Icon Theme]\nInherits={t}\n"),
         );
     });
