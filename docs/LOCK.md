@@ -63,38 +63,51 @@ is on (the compositor's own modifier state, `keyboard::Modifiers::caps_lock`).
 
 ### Look
 
-One centred column, nothing in the corners, as macOS's and iOS's lock screens (the pick B from
+One centred column, nothing in the corners, as macOS's and iOS's lock screens (a pick B from
 a picture, 2026-11-28; the take with a status pill top right, an account picture and power
-buttons bottom right read as scattered). Pills are the bar's glass (`glass`).
+buttons bottom right read as scattered). Its cards and field are on the bar's glass (`glass`).
 
-- At the top, one line: the date, the weather the shell last read (its picture, as the bar's),
-  Wi-Fi and the battery.
-- Under it a large clock in Rubik Light (`theme::CLOCK_FONT`, a 6 KB cut of the shell's
-  typeface: digits, ":" and AM/PM; the bar's 24h/12h setting), then the music when something
-  plays: one quiet pill in the lock's glass (cover, title over artist, previous, play/pause and
-  next as plain round buttons; no accent block, no wash of the cover's colour); it fades in and
-  out.
-- Near the bottom the password field (a dot per character, each popping in on the shell's
-  symbol spring; the sent dots stay, dimmed, while the password is checked; the placeholder and
-  the dots cross-fade in one place; a wrong password's red edge fades in; Enter as a round
-  button that fades in and sends it, as the key does) and one
-  line under it for what went wrong, else "Caps Lock is on" (fixed height: nothing moves).
+Its type and room are the design system's (DESIGN-SYSTEM §1.8, row B19 of the master plan):
+three text sizes (`caption`, `body`, `title-l`) and the one display figure, the clock.
+
+- At the top the date (`title-l`, "Tuesday, 15 December"), then the clock in Inter Display
+  Light (`Role::Hero`, a sixth of the screen's height, tabular digits, the bar's 24h/12h
+  setting). In 12 h its AM or PM follows at the date's size on the digits' baseline, as
+  Windows' lock sets it (at the digits' size it outweighed them).
+- Close under the clock, quiet (`body`, the second ink): the weather the shell last read (its
+  picture, in the user's units), Wi-Fi and the battery.
+- Then the music when something plays: one quiet card in the lock's glass (cover, title over
+  artist, previous, play/pause and next as the kit's ghost buttons; no accent block, no wash
+  of the cover's colour), and what came in while locked, a card each.
+- Near the bottom the password field: the kit's field (a tonal box with a control's corners,
+  not a pill) on the lock's glass, 48 px tall (a pick). A dot per character; the sent dots
+  stay, dimmed, while the password is checked; the placeholder and the dots in one place; a
+  wrong password turns its edge `bad`; Enter as a tonal button that sends it, as the key does.
+  One line under it for what went wrong (in ink: the edge is its mark), else "Caps Lock is
+  on" (fixed height: nothing moves).
 - No account picture, keyboard layout or power buttons: one user, one layout; the machine
   sleeps by its lid and keys.
 
 The wallpaper shows sharp (the shell's screen-sized copy), shaded only behind the clock and
-under the field. The first frame waits for the wallpaper (at most `HOLD`). The clock block
-glides down into place and the field up, on the shell's opening spring, as the first frame
-shows.
+under the field. The first frame waits for the wallpaper (at most `HOLD`); the words are in
+it, at their place. Nothing on the lock moves (a call 2026-12-14: no motion anywhere).
 
 ### A live wallpaper plays on under the lock (`src/lock/live.rs`)
 
 As macOS plays its aerial behind its lock screen:
 
 - The lock asks the shell where its clip is (`kestrel wallpaper position`, at most 150 ms) and
-  opens it there, a little ahead for the open and the first picture. The first frame waits for
-  that picture (at most `HOLD_LIVE`, then the still), so the desktop's picture goes on with no
-  jump. The shell holds its own clip while locked (`[live] pause`'s "locked"): one decode.
+  opens it there as a *running start* (`kestrel_video::Options::running_since`): the clip runs
+  on from the moment its place was read, and the first picture shown is the one due when the
+  decoder has caught up. A video can only start at a key picture (8.3 s apart in a typical 4K
+  H.264 wallpaper), so reaching the desktop's place means decoding up to several seconds of
+  pictures; on the way the player leaves out H.264 pictures no other refers to
+  (`nal_ref_idc` 0: about half) and waits for none of the rest (journal and rig 2026-12-04:
+  ~1 s down to 150-450 ms). A fixed allowance ("a little ahead") put the lock a second behind.
+  The first frame waits for that picture (at most `HOLD_LIVE`, 800 ms; then the still, which
+  gives way to the clip). HEVC is decoded whole on the way (a sub-layer non-reference picture
+  may still be referred to by a higher sub-layer).
+- The lock's words and shade are on the playing picture from its first frame.
 - The clip is drawn by the shell's live wallpaper renderer (`kestrel_scene::live`) on a
   subsurface placed under each lock surface (`kestrel_runtime::hand_over_below`); the lock's
   words stay on the lock surface, which keeps the keyboard and pointer.
@@ -103,12 +116,62 @@ As macOS plays its aerial behind its lock screen:
   and commits with no damage repaint nothing): each picture is followed by a commit of the
   lock surface with one pixel of damage (`Client::toucher`), or the clip would show only when
   the clock changed (measured: bursts every ~3 s; with it, 347 of 348 frames 16 ms apart).
-- When the password is sent, the shell is told where the lock's clip is (`kestrel wallpaper
-  from SECONDS`); it opens its clip there and draws that picture under the lock while PAM
-  checks, answering once it is on screen. An accepted password waits for that answer (at most
-  `live::HAND_BACK`, 350 ms), so the desktop shows on from the lock's picture.
+- On the first key typed (or at Enter, if not within `live::HANDED_FOR`), the shell is told
+  where the lock's clip is (`kestrel wallpaper from SECONDS`); it opens its clip there as a
+  running start and plays it on under the lock, in step, for `HANDED_FOR` (its "locked" hold
+  waits meanwhile), answering once its picture is on screen. Told only at Enter, an accepted
+  password sat 0.5-0.9 s on the dots for the shell's catch-up; now it waits for nothing (an
+  accepted password still waits for an answer under way, at most `live::HAND_BACK`, 800 ms).
+- Every lock covers the screen in its first frame (~50-100 ms after it is asked) with the
+  desktop's own picture of that moment: the shell reads each wallpaper surface's next frame
+  back (`kestrel wallpaper frame`, files in $XDG_RUNTIME_DIR, removed once read), and the
+  lock draws it with the shade and the words, all in one frame; the clip, opened as a
+  running start from the same moment, takes over behind it once in step. Before (2026-12-04): waiting for the clip, the lock came
+  0.2-0.5 s after Super+L ("dead"); a dark veil over the session while waiting read as a
+  black flash; the words faded and glided in after the picture ("late"). A held clip is read
+  back too (its renderer draws its held picture once for it); with no clip open (its decoder
+  freed) the answer is the place alone and the lock shows the still.
+- Held where it is seen, the lock plays nothing: on battery with `[live] pause` holding for
+  it (the lock's own power reading, also while locked: unplugged mid-lock, the clip and its
+  clock hold; plugged back, it plays on), or when the shell answers "held" (paused by hand,
+  game mode). The desktop's held picture is then the lock's wallpaper. Before (audit
+  2026-12-03, finding 9) a lock on battery decoded the 4K clip for as long as it stayed locked.
+- Unlock is one cut to the session, its wallpaper already on the lock's picture.
+- Known, Hyprland's (source v0.57.2, `Pass.cpp`/`Renderer.cpp`): blur with `new_optimizations`
+  uses a pre-blurred background that is not computed while the lock covers the windows, so a
+  translucent window (kitty at 42 %) shows unblurred under an arriving lock's veil. Not
+  reachable from a client.
+- The idle manager (kestrel-idle) is not restarted by `make install` (it would drop apps'
+  inhibitors): a change to what it asks of the lock takes effect on its next start.
+- Seeing it: the rig records the transition (`wf-recorder -o KRIG`, frames tiled by ffmpeg:
+  skill `kestrel-rig`); a rig lock needs a devtools build (else real PAM checks the typed
+  "kestrel") and must be unlocked, not killed.
+- What came in while locked shows under the music (a pick A, 2026-12-04): a glass card each,
+  newest first (icon, title, a line, how long ago), three at most, then "N more". Read from
+  the history file the shell saves on every change (`history::list`), again when its time
+  changes (a stat a second); nothing new is exposed to other processes.
 - The decoder runs in the lock process: a driver crash there ends the lock process, and the
   compositor keeps the session locked (`kestrel lock` again recovers it).
+
+### Screens off under the lock (audit B20, 2026-12-15)
+
+Nothing commits or spins once the compositor stops sending frame callbacks (wayle#359: a
+shell and Hyprland at one core with the screens off under a lock). Read from the code:
+
+- A live wallpaper's thread (`kestrel_scene::live`, the lock's and the desktop's alike, the
+  desktop's set up by `render/live.rs`) draws its next picture only after the last one's frame
+  callback, with no "draw anyway" timeout; it draws once without one only when what it shows
+  changes. Its swaps never block (swap interval 0). The lock surface is touched after each of
+  its pictures (`live::View::above`), so that is paced by the same callbacks.
+- The lock's render threads draw only when the view changed (the clock, once a minute; a key)
+  and wait at most `FRAME_WAIT` (1 s) for a callback, then draw anyway: at most a frame a
+  second, only while something changes.
+- The lock's one-second tick rebuilds the view (only differences reach the render thread) and
+  stats the notification history.
+
+Measured in the rig (headless output, a shader wallpaper live under the lock, a recorder asking
+for frames), with the output's DPMS off: the lock process 1 tick in 10 s, the nested Hyprland 0,
+the rig shell 1. Not measured: a real panel switched off under a real lock (the development machine only).
 
 ### Never blocking; nothing outside on the password's path
 
@@ -137,8 +200,9 @@ As macOS plays its aerial behind its lock screen:
   module that asks again cannot loop (swaylock guards the same way for pam_systemd_home).
 - Never logged: `Secret`, the key messages and the lock state all print as `..`.
 - Not covered (known): the compositor and libxkbcommon see every key; the runtime's key
-  event carries the character briefly (a small inline string, not wiped); the process is not
-  `mlock`ed, so a page could be swapped out.
+  event carries the character briefly (a small inline string, not wiped). The password's own
+  page is `mlock`ed (`secret.rs`, as swaylock's `password-buffer.c`), so it is never swapped
+  out; the rest of the process is not (a key event's copy could be).
 
 ## PAM service
 
@@ -238,7 +302,6 @@ general {
 - No avatar (optional; would read `~/.face` or AccountsService's icon).
 - No fingerprint (pam_fprintd would need its own PAM service and a conversation that waits for
   a finger while also taking a password, as hyprlock's fingerprint path does).
-- No `mlock` of the password page.
 - The clock ticks every second (redraws only once a minute); a timer aligned to the minute
   would wake less, but monotonic timers stop during suspend, so it would show the old time
   after resume.

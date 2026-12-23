@@ -36,7 +36,13 @@ pub(crate) struct Typing {
     pub(crate) selecting: bool,
     /// The last press on a field, to count double and triple clicks.
     clicks: Option<Clicks>,
+    /// How far each field's text is scrolled left (px), to keep its caret in view
+    /// (`scroll_field`); a field not here is not scrolled.
+    scrolled: HashMap<Id, f32>,
 }
+
+/// The caret's width: what of it must stay inside the field when its text is scrolled.
+const CARET_W: f32 = 2.0;
 
 /// Presses on a field in quick succession: where, when and how many (1 to 3).
 #[derive(Clone, Debug)]
@@ -66,9 +72,12 @@ impl<S> Ui<S> {
         {
             return true;
         }
+        // The first field the keyboard may reach (`Ui::scope_focus`).
+        let reachable = |id: crate::id::Id| self.focus.fields.iter().any(|f| f.0 == id);
         let Some((id, len)) = self
             .targets
             .iter()
+            .filter(|t| reachable(t.id))
             .find_map(|t| t.input.as_ref().map(|i| (t.id, i.value.chars().count())))
         else {
             return false;
@@ -82,6 +91,61 @@ impl<S> Ui<S> {
         );
         self.typing.field = Some(id);
         true
+    }
+
+    /// Tab (`forward`) or Shift+Tab in a field: the next field in reading order takes the
+    /// keyboard, its caret at the end (a form's fields, as GTK and macOS go). False when there
+    /// is none that way (the keyboard then leaves for the controls: `field_leave`).
+    pub fn field_tab(&mut self, forward: bool) -> bool {
+        let Some(&(_, at, group)) = self
+            .typing
+            .field
+            .and_then(|f| self.focus.fields.iter().find(|x| x.0 == f))
+        else {
+            return false;
+        };
+        // In its own focus group only: Tab from a window's search goes to its sidebar's
+        // controls, never to a field on the page beside it.
+        let next = self
+            .focus
+            .fields
+            .iter()
+            .filter(|x| x.2 == group)
+            .filter(|x| {
+                let o = super::focus::reading(x.1, at);
+                if forward { o.is_gt() } else { o.is_lt() }
+            })
+            .min_by(|a, b| {
+                let o = super::focus::reading(a.1, b.1);
+                if forward { o } else { o.reverse() }
+            })
+            .map(|x| x.0);
+        let Some(id) = next else {
+            return false;
+        };
+        let len = self
+            .targets
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.input.as_ref())
+            .map_or(0, |i| i.value.chars().count());
+        self.typing.carets.insert(
+            id,
+            Caret {
+                at: len,
+                anchor: len,
+            },
+        );
+        self.typing.field = Some(id);
+        true
+    }
+
+    /// The field with the keyboard lets it go (Tab or Down out of a window's search, onto its
+    /// controls, as GTK's and macOS's fields do): typing goes nowhere until a field takes it
+    /// again (`focus_field`, a click on one).
+    pub fn field_leave(&mut self) {
+        self.typing.field = None;
+        self.typing.before.clear();
     }
 
     /// Whether a text field has the keyboard.
@@ -149,14 +213,21 @@ impl<S> Ui<S> {
         self.typed().and_then(|(_, i, _, _)| i.submit.clone())
     }
 
+    /// Whether Enter with Shift or Ctrl held in the field that has the keyboard goes to what it
+    /// is in (`held_enter_to_panel`).
+    pub fn field_held_enter(&self) -> bool {
+        self.typed().is_some_and(|(_, i, _, _)| i.held)
+    }
+
     /// What Space does in the field that has the keyboard, when it does not type (`on_space`).
     pub fn field_space(&self) -> Option<Handler<S>> {
         self.typed().and_then(|(_, i, _, _)| i.space.clone())
     }
 
-    /// What Esc does in the field that has the keyboard, when it does not close (`on_escape`).
-    pub fn field_escape(&self) -> Option<Handler<S>> {
-        self.typed().and_then(|(_, i, _, _)| i.escape.clone())
+    /// What Delete does in the field that has the keyboard, when it does not delete
+    /// (`on_field_delete`).
+    pub fn field_delete(&self) -> Option<Handler<S>> {
+        self.typed().and_then(|(_, i, _, _)| i.delete.clone())
     }
 
     /// Whether the field that has the keyboard holds no text.
@@ -187,7 +258,8 @@ impl<S> Ui<S> {
         };
         let Some(at) = self.targets.iter().find(|t| t.id == id).and_then(|t| {
             let i = t.input.as_ref()?;
-            Some(crate::field::nearest(&i.shown(), &i.run, x - t.rect.x))
+            let x = x - t.rect.x + self.field_scroll(id);
+            Some(crate::field::nearest(&i.shown(), &i.run, x))
         }) else {
             return false;
         };
@@ -210,7 +282,7 @@ impl<S> Ui<S> {
             let t = self.targets.iter().find(|t| t.id == p)?;
             let i = t.input.as_ref()?;
             let shown = i.shown();
-            let at = crate::field::nearest(&shown, &i.run, x - t.rect.x);
+            let at = crate::field::nearest(&shown, &i.run, x - t.rect.x + self.field_scroll(p));
             Some((p, at, shown))
         }) else {
             return;
@@ -293,8 +365,61 @@ impl<S> Ui<S> {
         }
     }
 
+    /// How far a field's text is scrolled left (px): its words and marks sit that much left of
+    /// where the field starts, and a press at `x` is at `x` plus this in the text.
+    pub(crate) fn field_scroll(&self, field: Id) -> f32 {
+        self.typing.scrolled.get(&field).copied().unwrap_or(0.0)
+    }
+
+    /// In the commit, once a field is placed (and has taken the keyboard if it arrives with
+    /// it): its text scrolled sideways just enough that the caret, while it has the keyboard,
+    /// is inside the field, and never further than to show the text's end at its right edge
+    /// (deleting brings the start back). As GtkText's `gtk_text_adjust_scroll` does: the scroll
+    /// moves only as far as the caret left the box, so moving inside what shows never scrolls.
+    pub(crate) fn scroll_field(&mut self, field: &Laid<'_, S>) {
+        let Some(i) = field.el.input.as_ref() else {
+            return;
+        };
+        // The placeholder never scrolls.
+        if i.value.is_empty() {
+            self.typing.scrolled.remove(&field.id);
+            return;
+        }
+        let shown = i.shown();
+        let w = |s: &str| {
+            kestrel_scene::text::measure(&kestrel_scene::text::TextRun {
+                text: s.to_string(),
+                ..i.run.clone()
+            })
+            .0
+        };
+        let room = field.rect.w;
+        let mut off = self.field_scroll(field.id);
+        if self.typing.field == Some(field.id) {
+            let at = self
+                .typing
+                .carets
+                .get(&field.id)
+                .map_or(0, |c| c.at)
+                .min(i.value.chars().count());
+            let x = w(crate::field::prefix(&shown, at));
+            if x < off {
+                off = x;
+            } else if x + CARET_W > off + room {
+                off = x + CARET_W - room;
+            }
+        }
+        let off = off.clamp(0.0, (w(&shown) + CARET_W - room).max(0.0));
+        if off > 0.0 {
+            self.typing.scrolled.insert(field.id, off);
+        } else {
+            self.typing.scrolled.remove(&field.id);
+        }
+    }
+
     /// A field's caret or selection (`m`, a child of `field`): where the text before them
-    /// ends, shown (`fill`) while the field has the keyboard. Not in a field: as it is.
+    /// ends (less the field's scroll), shown (`fill`) while the field has the keyboard. Not in
+    /// a field: as it is.
     pub(crate) fn place_mark(
         &self,
         m: Mark,
@@ -312,12 +437,13 @@ impl<S> Ui<S> {
             .get(&field.id)
             .copied()
             .unwrap_or_default();
+        let off = self.field_scroll(field.id);
         let w = |at: usize| {
             kestrel_scene::text::measure(&kestrel_scene::text::TextRun {
                 text: crate::field::prefix(&i.shown(), at).to_string(),
                 ..i.run.clone()
             })
-            .0
+            .0 - off
         };
         let (a, b) = c.selection();
         let h = field.rect.h;
@@ -330,6 +456,17 @@ impl<S> Ui<S> {
                 Rect::new(w(a), 0.0, w(b) - w(a), h),
                 fill.filter(|_| shown && a != b),
             ),
+            // After the words, while the caret is at their end and nothing is chosen; else past
+            // the field's edge, where its clip hides it.
+            Mark::Ghost => {
+                let len = i.value.chars().count();
+                let x = if shown && c.at == len && a == b && len > 0 {
+                    w(len)
+                } else {
+                    field.rect.w + 1.0
+                };
+                (Rect::new(x, 0.0, rect.w, h), fill)
+            }
         }
     }
 
@@ -396,6 +533,7 @@ impl<S> Ui<S> {
         t.pending.retain(|f, _| typing == Some(*f));
         // Carets of fields no longer in the view go too (they were kept forever).
         t.carets.retain(|f, _| is_field(*f));
+        t.scrolled.retain(|f, _| is_field(*f));
         t.before.retain(|f| is_field(*f));
     }
 }

@@ -180,12 +180,23 @@ pub fn stream() -> impl Stream<Item = Event> {
                 .serve_at(AGENT_PATH, Agent { tx })?
                 .build()
                 .await?;
-            let restarted = crate::dbus::restarted(&c, "org.freedesktop.PolicyKit1").await;
-            let session = std::env::var("XDG_SESSION_ID").unwrap_or_default();
+            let restarted = crate::dbus::restarted(&c, "org.freedesktop.PolicyKit1").await?;
+            // This session's id from logind itself (its "auto" session, as logind.rs finds
+            // it): XDG_SESSION_ID unset registered for session "" and no prompt came.
+            let path = crate::logind::session_path(&c).await?;
+            let session: String = crate::dbus::get(
+                &c,
+                "org.freedesktop.login1",
+                path.as_str(),
+                "org.freedesktop.login1.Session",
+                "Id",
+            )
+            .await?;
             let mut details: HashMap<&str, Value> = HashMap::new();
             details.insert("session-id", Value::from(session.as_str()));
             let subject = ("unix-session", details);
-            let locale = std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".into());
+            // The language polkit words its messages in; unset, its own (untranslated) ones.
+            let locale = std::env::var("LANG").unwrap_or_default();
             c.call_method(
                 Some("org.freedesktop.PolicyKit1"),
                 "/org/freedesktop/PolicyKit1/Authority",

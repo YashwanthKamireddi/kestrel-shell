@@ -1,35 +1,66 @@
-//! Commands from `kestrel <command>` and keybinds (IPC), and game mode.
+//! Commands carried out (`api::Command`, read at one place: `api::parse`), and game mode.
 
 use super::*;
+use crate::api::{self, Command, LockKey, Pick, Question, Volume};
 
 impl App {
-    pub(crate) fn ipc(&mut self, cmd: &str) -> Task<Message> {
-        let mut words = cmd.split_whitespace();
-        match (words.next(), words.next()) {
+    /// A command line that came as text (a `kestrel:` mouse action, checked when config.toml
+    /// was read; a line typed in the launcher), read and carried out. A line that is no command
+    /// is said in the log.
+    pub(crate) fn ipc(&mut self, line: &str) -> Task<Message> {
+        match api::parse(line) {
+            Ok(api::Request::Do(c)) => self.command(c),
+            Ok(_) => {
+                log::error!(
+                    "command line {:?} is a question for the socket",
+                    crate::ipc::verb(line)
+                );
+                Task::none()
+            }
+            Err(why) => {
+                log::error!("command line {line:?}: {why}");
+                Task::none()
+            }
+        }
+    }
+
+    /// A question from the socket, by its number: answered through `ipc::answer`.
+    pub(crate) fn asked(&mut self, id: u64, q: Question) -> Task<Message> {
+        match q {
+            // The screen-share portal's question.
+            Question::SharePick(ask) => self.share_pick(id, &ask),
+            // A script's question (`kestrel dmenu`): its lines in the launcher.
+            Question::Dmenu(ask) => self.dmenu(id, &ask),
+            // The live wallpaper (`app::live`).
+            Question::Wallpaper(w) => self.wallpaper_command(id, w),
+            // An agent's read (`kestrel q`) or tool call (`kestrel mcp`) (`app::query`).
+            Question::Query(ask) => self.query(id, ask),
+            Question::Mcp(ask) => self.agent_call(id, &ask),
+        }
+    }
+
+    /// A command carried out. Every one is named here, with no catch-all: a command added to
+    /// `api::Command` and not handled does not build.
+    pub(crate) fn command(&mut self, c: Command) -> Task<Message> {
+        match c {
             // The default app for a kind of thing ("files", "browser", …), opening an optional
             // path: what Settings > Default apps chose, terminal apps in the default terminal.
-            (Some("open-default"), Some(kind)) => {
-                // Everything after the kind is the path (it may hold spaces).
-                let arg = cmd
-                    .trim()
-                    .strip_prefix("open-default")
-                    .map(str::trim)
-                    .and_then(|r| r.strip_prefix(kind))
-                    .map_or("", str::trim);
-                let mime = match kind {
+            Command::OpenDefault { kind, path } => {
+                let mime = match kind.as_str() {
                     "files" => "inode/directory",
                     "browser" => "x-scheme-handler/https",
                     "mail" => "x-scheme-handler/mailto",
                     "text" => "text/plain",
+                    // A MIME type (`api::parse` takes nothing else).
                     other => other,
-                };
-                let arg = if arg.is_empty() && kind == "files" {
+                }
+                .to_string();
+                let arg = if path.is_empty() && kind == "files" {
                     std::env::var("HOME").unwrap_or_default()
                 } else {
-                    arg.to_string()
+                    path
                 };
                 // The default and its desktop file are read off the UI thread.
-                let (mime, kind) = (mime.to_string(), kind.to_string());
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
@@ -50,314 +81,353 @@ impl App {
             }
             // Settings is a window of its own: opened, or brought forward if open. A toggle
             // closes it when it is the window in front (as every other toggle closes its panel).
-            (Some("toggle"), Some("settings"))
+            Command::ToggleSettings
                 if self.settings_window.is_some() && self.hypr.window_class == SETTINGS_CLASS =>
             {
                 self.close_settings()
             }
-            (Some("toggle" | "open"), Some("settings")) => self.open_settings(),
-            (Some("close"), Some("settings")) => self.close_settings(),
+            Command::ToggleSettings | Command::Settings(None) => self.open_settings(),
+            Command::CloseSettings => self.close_settings(),
             // Settings on a page: `kestrel settings sound` (bindable in Settings > Shortcuts).
-            (Some("settings"), Some(name)) => match panels::settings::Page::from_slug(name) {
-                Some(p) => Task::done(Message::SettingsAt(p)),
-                None => {
-                    log::warn!("ipc: unknown Settings page {name}");
-                    Task::none()
-                }
-            },
-            (Some("settings"), None) => self.open_settings(),
-            // `kestrel screenshot screen [copy]`, `kestrel record screen [sound|mic]`
+            Command::Settings(Some(p)) => self.settings_at(p),
+            // `kestrel screenshot screen [copy]`, `kestrel record screen [sound|mic|both]`
             // (app/capture.rs).
-            (Some("screenshot"), Some(what)) => {
-                let copy = cmd.split_whitespace().nth(2) == Some("copy");
-                self.screenshot(what, copy)
-            }
-            (Some("record"), Some(what)) => {
-                let sound = match cmd.split_whitespace().nth(2) {
-                    Some("sound") => Some(false),
-                    Some("mic") => Some(true),
-                    _ => None,
-                };
-                self.record(what, sound)
-            }
+            Command::Screenshot { area, copy } => self.screenshot(area, copy),
+            Command::Record { area, sound } => self.record(area, sound),
             // `kestrel pick colour` (app/capture.rs).
-            (Some("pick"), Some("colour" | "color")) => self.pick_colour(),
+            Command::Pick(Pick::Colour) => self.pick_colour(),
+            // `kestrel pick text`: the text in a part of the screen, copied (app/capture.rs).
+            Command::Pick(Pick::Text) => self.pick_text(),
+            // `kestrel pick qr`: the QR code in a part of the screen, read and copied.
+            Command::Pick(Pick::Qr) => self.pick_qr(),
             // `kestrel keys`: the shortcuts pressed shown on screen, or no longer.
-            (Some("keys"), _) => {
+            Command::Keys => {
                 self.keys_on = !self.keys_on;
                 if !self.keys_on {
                     self.keys_shown = None;
                 }
                 Task::none()
             }
-            // `kestrel pick text`: the text in a part of the screen, copied (app/capture.rs).
-            (Some("pick"), Some("text")) => self.pick_text(),
-            (Some("toggle"), Some(name)) => {
-                let Some(kind) = PanelKind::from_name(name) else {
-                    log::warn!("ipc: unknown panel {name}");
-                    return Task::none();
-                };
-                let o = self
-                    .outputs
-                    .iter()
-                    .find(|o| o.name == self.hypr.focused_monitor)
-                    .or(self.outputs.first());
-                let Some(o) = o else {
-                    return Task::none();
-                };
-                // Without a button to hang from, panels drop from their home position.
-                let x = match kind {
-                    PanelKind::Launcher
-                    | PanelKind::Calendar
-                    | PanelKind::Media
-                    | PanelKind::Wallpaper
-                    | PanelKind::Keys
-                    | PanelKind::Island
-                    | PanelKind::Overview
-                    | PanelKind::Clipboard
-                    | PanelKind::Emoji
-                    | PanelKind::Weather
-                    | PanelKind::Files
-                    | PanelKind::Auth
-                    | PanelKind::Capture
-                    | PanelKind::Monitor
-                    | PanelKind::Notifications
-                    | PanelKind::Pods => o.size.width / 2.0,
-                    _ => o.size.width - 80.0,
-                };
-                // The music panel from its key hangs under the music bubble, as when it is
-                // clicked: the bubble sits just left of the centred time pill (6 px between
-                // pills, the pill as wide as it is now plus its 14 px padding a side).
-                let x = if kind == PanelKind::Media && self.config.bar.stands_alone("media") {
-                    let pill = o.island_w + 28.0;
-                    o.size.width / 2.0 - pill / 2.0 - 6.0 - crate::modules::island::BUBBLE / 2.0
-                } else {
-                    x
-                };
-                let id = o.id;
-                let bar = o.bar;
-                // The tray opens on its list of apps.
-                if kind == PanelKind::Tray {
-                    let _ = panels::tray::open(&mut self.panels.tray, None);
-                }
-                // From the keyboard (a shortcut): the panel takes the keys.
+            // From the keyboard (a shortcut): what opens takes the keys.
+            Command::Toggle(r) => {
                 self.panel_keys = true;
-                // The overview opens once its pictures are current (a frame or so).
-                let open_now = self
+                self.open_route(r, None)
+            }
+            // `kestrel switch next|previous|done`: the window switcher held from Alt+Tab.
+            Command::Switch(step) => self.switch_windows(step),
+            // `open desk/sound`: shown on that page; already open, moved to it.
+            Command::Open(r) => {
+                let open = self
                     .panel
                     .as_ref()
-                    .is_some_and(|p| p.open && p.kind == kind && p.output == id);
-                if kind == PanelKind::Overview && !open_now {
-                    let at = Rectangle::new(
-                        kestrel_runtime::Point::new(x, 0.0),
-                        Size::new(0.0, tok::BAR),
-                    );
-                    let a =
-                        panels::overview::prepare(&mut self.panels.overview, &self.hypr, id, at);
-                    return panels::action::perform(self, a, |m| {
-                        Message::Panel(panels::Message::Overview(m))
-                    });
+                    .is_some_and(|o| o.open && Some(o.kind) == r.kind());
+                match (open, r) {
+                    (true, api::Route::Desk(page)) => Task::done(Message::Panel(
+                        panels::Message::Desk(panels::desk::Message::Show(page)),
+                    )),
+                    (true, _) => Task::none(),
+                    (false, _) => {
+                        self.panel_keys = true;
+                        self.open_route(r, None)
+                    }
                 }
-                // Hung from its own button when its module is in the bar, as a click does
-                // (before, the system panel opened from the screen's middle, far from its dial).
-                let at = kind
-                    .module()
-                    .and_then(|m| self.bar_host.button(bar, m))
-                    .unwrap_or(Rectangle::new(
-                        kestrel_runtime::Point::new(x, 0.0),
-                        Size::new(0.0, tok::BAR),
-                    ));
-                let shown = self.toggle(kind, id, at);
-                // "sound" (or "mixer") is the control centre opened on its Sound page.
-                if matches!(name, "sound" | "mixer") {
-                    self.panels.control.page = panels::control::Page::Output;
-                }
-                // "bluetooth" and "wifi" open on their pages (through the page message, so
-                // Wi-Fi scans and Bluetooth searches as when opened by hand).
-                let page = match name {
-                    "bluetooth" => Some(panels::control::Page::Bluetooth),
-                    "wifi" | "network" => Some(panels::control::Page::Wifi),
-                    _ => None,
-                };
-                if let Some(p) = page {
-                    return Task::batch([
-                        shown,
-                        Task::done(Message::Panel(panels::Message::Control(
-                            panels::control::Message::Page(p),
-                        ))),
-                    ]);
-                }
-                shown
             }
             // The bar's buttons from the keyboard (app/bar_keys.rs).
-            (Some("focus"), Some("bar")) => self.focus_bar(),
-            (Some("close"), _) => self.close(),
-            (Some("game-mode"), _) => self.change(Change::GameMode),
-            // A made-up shortcut on screen, for the rig (`shell::keys`).
+            Command::FocusBar => self.focus_bar(),
+            Command::AgentNext => self.agent_next(),
+            // `kestrel back` (app/back.rs).
+            Command::Back => self.go_back(),
+            // `kestrel attention` (app/attention.rs): what the island's level-3 slot holds.
+            Command::Attention => self.attend(),
+            // `kestrel app <id>`: launch or focus (app/back.rs's jump keeps where it left).
+            Command::App(id) => self.app_or_window(&id),
+            Command::Close => self.close(),
+            // `kestrel open command [--selection]` (app/panel_flow.rs): the selection is read
+            // off the UI thread, refused while private reads are (`clipboard::selection_text`).
+            Command::Find {
+                selection: false,
+                scope,
+            } => self.open_command(None, scope),
+            Command::Find {
+                selection: true,
+                scope,
+            } => Task::perform(
+                async {
+                    tokio::task::spawn_blocking(services::clipboard::selection_text)
+                        .await
+                        .map_err(|e| e.to_string())
+                        .flatten()
+                },
+                move |r| Message::Selected(r, scope),
+            ),
+            Command::GameMode => self.change(Change::GameMode),
+            Command::Turn(sw, how) => self.turn(sw, how),
+            Command::PowerMode(m) => self.change(Change::Profile(match m {
+                api::PowerMode::Saver => crate::services::power::Profile::PowerSaver,
+                api::PowerMode::Balanced => crate::services::power::Profile::Balanced,
+                api::PowerMode::Performance => crate::services::power::Profile::Performance,
+            })),
+            Command::Session(a) => self.session(a),
+            // A made-up shortcut, pop-up or prompt on screen, for the rig (`shell::keys`).
             #[cfg(feature = "devtools")]
-            (Some("preview"), Some("keys")) => {
-                let k = cmd.split_whitespace().nth(2).unwrap_or("Super+Shift+S");
-                Task::done(Message::Key(k.to_string()))
-            }
-            #[cfg(feature = "devtools")]
-            (Some("preview"), Some(which)) => {
-                use panels::auth::Preview;
-                if matches!(which, "volume" | "volume-boost") {
-                    // With the output it plays on, as the real one shows.
-                    let of = self
-                        .audio
-                        .sink()
-                        .map(|d| panels::control::sound::device_name(&d.description).to_string());
-                    let v = if which == "volume" { 0.6 } else { 1.3 };
-                    self.show_volume(PopUp::Reply, Icon::Volume2, v, of);
-                    return Task::none();
-                }
-                // Every other pop-up, with made-up values (the rig's levels are the host machine's).
-                let level = |icon, v| (icon, None, v);
-                let event =
-                    |icon, t: &str, sub: &str| (icon, Some((t.to_string(), sub.to_string())), 0.0);
-                let shown = match which {
-                    "brightness" => Some(level(Icon::Sun, 0.7)),
-                    "keyboard-light" => Some(level(Icon::Keyboard, 0.5)),
-                    "mic-off" => Some(event(Icon::MicOff, "Microphone off", "")),
-                    "airpods" => Some(event(Icon::Earbuds, "AirPods Pro", "L 80%  ·  R 75%")),
-                    "device" => Some(event(Icon::Headphones, "Headphones", "Connected · 60%")),
-                    "output" => Some(event(Icon::Speaker, "Speakers", "Sound output")),
-                    "charging" => Some(event(Icon::PlugZap, "Charging", "64%")),
-                    "caps" => return Task::done(Message::Locks(true, false, true)),
-                    "copied" => {
-                        return Task::done(Message::Copied(services::clipboard::Copied::Text(
-                            "A line of text that was copied\nand a second one".into(),
-                        )));
-                    }
-                    _ => None,
-                };
-                if let Some((icon, words, v)) = shown {
-                    match words {
-                        Some((t, sub)) => self.show_event(PopUp::Reply, icon, t, sub),
-                        None => self.show_osd(PopUp::Reply, icon, v),
-                    }
-                    return Task::none();
-                }
-                match panels::auth::preview(which) {
-                    Some(Preview::Polkit(r)) => {
-                        Task::done(Message::Polkit(services::polkit::Event::Ask(r)))
-                    }
-                    Some(Preview::Wifi(a)) => Task::done(Message::WifiAsk(a)),
-                    Some(Preview::Bt(a)) => Task::done(Message::BtAsk(a)),
-                    Some(Preview::Keyring(p)) => {
-                        Task::done(Message::KeyringAsk(services::keyring::Ask::Prompt(p)))
-                    }
-                    None => Task::none(),
-                }
-            }
+            Command::Preview(which, arg) => self.preview(&which, arg.as_deref()),
             #[cfg(feature = "memtrace")]
-            (Some("memdump"), _) => {
+            Command::Memdump => {
                 log::info!("memdump: {}", crate::memtrace::dump());
                 Task::none()
             }
-            (Some("osd"), Some(which @ ("caps" | "num"))) => {
-                let is_caps = which == "caps";
-                Task::perform(hyprland::locks(), move |(c, n)| {
-                    Message::Locks(c, n, is_caps)
+            // A lock key: said as the keyboard Hyprland types with has it (nothing when it did
+            // not say, `hyprland::locks`).
+            Command::Osd(key) => {
+                let is_caps = key == LockKey::Caps;
+                Task::perform(hyprland::locks(), move |l| match l {
+                    Some((c, n)) => Message::Locks(c, n, is_caps),
+                    None => Message::Batch(Vec::new()),
                 })
             }
-            (Some("volume"), Some(arg)) => {
-                if let Some(d) = self.audio.sink().cloned() {
-                    if arg == "mute" {
-                        audio::command(audio::Command::SinkMute(d.name, !d.muted));
-                    } else if let Some(step) = match arg {
-                        // The volume keys: Settings > Sound's step, on whole steps.
-                        "up" => Some(self.config.sound.step.clamp(1, 25) as f32),
-                        "down" => Some(-(self.config.sound.step.clamp(1, 25) as f32)),
-                        a => a.trim_end_matches('%').parse::<f32>().ok(),
-                    } {
-                        self.step_volume(step);
-                        // The click is heard at the new volume (the output's own level).
-                        if self.config.sound.feedback {
-                            services::sounds::play(
-                                &services::sounds::Sound::Named("audio-volume-change".into()),
-                                1.0,
-                            );
-                        }
-                    }
+            // The focused window's app: its sound streams muted, unmuted or toggled.
+            Command::Volume(Volume::App(mute)) => self.mute_focused_app(mute),
+            // The mute key: the bar's and the Desk's mute, said in the island (the change is
+            // set as asked at once, so the sound server's answer is no news to wait for).
+            Command::Volume(Volume::Mute) => {
+                if self.audio.sink().is_none() {
+                    return Task::none();
                 }
-                Task::none()
+                let t = self.change(Change::SinkMute);
+                self.say(Said::Volume);
+                t
             }
-            (Some("mic"), Some("mute")) => {
-                if let Some(d) = self.audio.source().cloned() {
-                    audio::command(audio::Command::SourceMute(d.name, !d.muted));
-                    // On or off, said in words: an empty level read as "the microphone is
-                    // at 0", not "off" (as macOS and iOS say it).
-                    let (icon, title) = if d.muted {
-                        (Icon::Mic, "Microphone on")
-                    } else {
-                        (Icon::MicOff, "Microphone off")
-                    };
-                    self.show_event(PopUp::Levels, icon, title.into(), String::new());
-                }
-                Task::none()
-            }
-            (Some("brightness"), Some(arg)) => {
-                let Ok(step) = arg.trim_end_matches('%').parse::<f32>() else {
+            // The volume keys: Settings > Sound's step, on whole steps.
+            Command::Volume(Volume::Up) => self.volume_key(self.key_step()),
+            Command::Volume(Volume::Down) => self.volume_key(-self.key_step()),
+            Command::Volume(Volume::By(step)) => self.volume_key(step),
+            // `kestrel media play-pause|play|pause|next|previous|stop`: the media keys, on the
+            // player the island shows (`mpris::State::main`, as Desk › Now's own keys and
+            // the lock screen's buttons), over MPRIS.
+            Command::Media(what) => {
+                let Some(bus) = self.media.main().map(|p| p.bus.clone()) else {
                     return Task::none();
                 };
-                // The laptop screen off (docked): the keys dim the picture instead.
-                if let Some(bus) = self.ddc_target() {
-                    let cur = self.ddc_level.get(&bus).copied().unwrap_or(0.5);
-                    let v = (cur + step / 100.0).clamp(0.0, 1.0);
-                    self.ddc_level.insert(bus, v);
-                    self.show_osd(PopUp::Levels, Icon::Sun, v);
-                    return Task::future(services::ddc::set(bus, v)).discard();
-                }
-                let laptop = self.outputs.iter().any(|o| o.name.starts_with("eDP"));
-                if !laptop || power::brightness().is_none() {
-                    let v = (self.dim + step / 100.0).clamp(toggles::MIN_GAMMA as f32 / 100.0, 1.0);
-                    self.dim = v;
-                    self.show_osd(PopUp::Levels, Icon::Sun, v);
-                    return Task::future(toggles::set_dim(v)).discard();
-                }
-                let cur = self.brightness.or_else(power::brightness).unwrap_or(0.5);
-                let v = (cur + step / 100.0).clamp(0.01, 1.0);
-                self.brightness = Some(v);
-                self.show_osd(PopUp::Levels, Icon::Sun, v);
-                Task::future(power::set_brightness(v)).discard()
+                Task::future(mpris::command(media_command(what, bus))).discard()
             }
-            // A script's question (`kestrel dmenu`): its lines in the launcher.
-            (Some("dmenu"), Some(id)) => match id.parse::<u64>() {
-                Ok(id) => {
-                    let ask = cmd.splitn(3, ' ').nth(2).unwrap_or("{}").to_string();
-                    self.dmenu(id, &ask)
-                }
-                Err(_) => Task::none(),
-            },
-            // `kestrel wallpaper play | pause | toggle | status`, numbered by the socket (`ipc`):
-            // the live wallpaper (`app::live`).
-            (Some("wallpaper"), Some(id)) => {
-                if let Ok(id) = id.parse::<u64>() {
-                    let what = cmd.splitn(3, ' ').nth(2).unwrap_or("status").to_string();
-                    return self.wallpaper_command(id, &what);
+            // Dictation's key (Right Alt held: start, let go: stop), through kestrel so a key
+            // pressed while voxtype is not running says why in the island; stop and cancel
+            // only log (a failed start already said it).
+            Command::Dictation(d) => {
+                use crate::api::Dictation;
+                let r = match d {
+                    Dictation::Start => services::dictation::signal(true),
+                    Dictation::Stop => services::dictation::signal(false),
+                    Dictation::Cancel => services::dictation::cancel().map(drop),
+                };
+                match (d, r) {
+                    (_, Ok(())) => {}
+                    (Dictation::Start, Err(why)) => {
+                        self.say(Said::Failed {
+                            what: "Dictation not started".into(),
+                            why,
+                        });
+                    }
+                    (_, Err(why)) => log::info!("dictation {d:?}: {why}"),
                 }
                 Task::none()
             }
-            // The screen-share portal's question, numbered by the socket (`ipc`).
-            (Some("share-pick"), Some(id)) => match id.parse::<u64>() {
-                Ok(id) => {
-                    let ask = cmd.splitn(3, ' ').nth(2).unwrap_or("{}").to_string();
-                    self.share_pick(id, &ask)
+            // The microphone's key: the Desk's mute, said in the island.
+            Command::MicMute => {
+                if self.audio.source().is_none() {
+                    return Task::none();
                 }
-                Err(_) => Task::none(),
-            },
+                let t = self.change(Change::SourceMute);
+                self.say(Said::Mic);
+                t
+            }
+            Command::Brightness(step) => self.brightness_by(step),
             // `kestrel timer 25m`, `stopwatch`, `alarm 7:30`, `timer pause`… (crate::clocks).
-            (Some("timer" | "stopwatch" | "alarm"), _) => {
-                match crate::clocks::parse(cmd) {
-                    Some(ask) => self.clock(&ask),
-                    None => log::warn!("ipc: not understood: {cmd}"),
-                }
+            Command::Clock(ask) => {
+                self.clock(&ask);
                 Task::none()
             }
-            _ => {
-                log::warn!("ipc: unknown command {cmd}");
+            // `kestrel notification act|dismiss|restore` (app/alerts.rs).
+            Command::Notification(what) => self.notification_command(what),
+            // `kestrel paste …`: transforms and the paste stack (app/paste.rs).
+            Command::Paste(p) => self.paste(p),
+        }
+    }
+
+    /// `kestrel app <id>`: launch or focus (U2). The jump keeps where it left (`back.rs`).
+    fn app_or_window(&mut self, id: &str) -> Task<Message> {
+        match panels::command::launch_or_focus(&mut self.panels.command, id, &self.hypr.windows) {
+            Ok(a) => crate::app::route::close_then(self, Message::Dispatch(a)),
+            Err(why) => Task::done(Message::Failed("Not opened".into(), why)),
+        }
+    }
+
+    /// `kestrel switch …`: the window switcher (`panels::overview`), on the focused screen. A
+    /// `done` with nothing held does nothing (the release bind fires at every Alt let go).
+    fn switch_windows(&mut self, step: api::WindowSwitch) -> Task<Message> {
+        let shown = self
+            .panel
+            .as_ref()
+            .is_some_and(|p| p.open && p.kind == PanelKind::Overview);
+        let o = match self.focused() {
+            Ok(o) => o,
+            Err(_) if step == api::WindowSwitch::Done => return Task::none(),
+            Err(why) => return Task::done(Message::Failed("Not opened".into(), why)),
+        };
+        let at = Rectangle::new(
+            kestrel_runtime::Point::new(o.size.width / 2.0, 0.0),
+            Size::new(0.0, tok::BAR),
+        );
+        let id = o.id;
+        let room =
+            panels::overview::Room::on(self.config.bar.style.floating(), self.frame(), o.size);
+        // From the keyboard: it takes the keys once shown.
+        if step != api::WindowSwitch::Done {
+            self.panel_keys = true;
+        }
+        let a = panels::overview::switch(
+            &mut self.panels.overview,
+            &self.hypr,
+            shown,
+            id,
+            at,
+            room,
+            step,
+        );
+        // Alt let go: the window chosen is focused as a switch, not a jump (app/back.rs).
+        use crate::services::compositor::Action::FocusWindow;
+        match a {
+            panels::action::Action::Dispatch(FocusWindow(w)) => Task::done(Message::Switched(w)),
+            panels::action::Action::CloseThen(FocusWindow(w)) => {
+                crate::app::route::close_then(self, Message::Switched(w))
+            }
+            a => crate::app::route::perform(self, a, |m| {
+                Message::Panel(panels::Message::Overview(m))
+            }),
+        }
+    }
+
+    /// Settings > Sound's step for the volume keys, in percent.
+    fn key_step(&self) -> f32 {
+        self.config.sound.step.clamp(1, 25) as f32
+    }
+
+    /// The output's volume `step` percent up or down, said in the island, with the click
+    /// heard at the new volume (the output's own level) when Settings > Sound has it.
+    fn volume_key(&mut self, step: f32) -> Task<Message> {
+        if self.audio.sink().is_none() {
+            return Task::none();
+        }
+        let r = self.step_volume(step);
+        if r.is_ok() {
+            self.say(Said::VolumeKey);
+        }
+        super::change::sound(r)
+    }
+
+    /// `kestrel brightness <step>`: the laptop's backlight, a monitor's over DDC/CI, or the
+    /// picture dimmed.
+    fn brightness_by(&mut self, step: f32) -> Task<Message> {
+        // The laptop screen off (docked): the keys dim the picture instead.
+        // A level is changed only from one actually read: a guess of 50 % made a
+        // monitor at 100 % jump to 55 % (QA 2026-12-05).
+        let not_changed =
+            |why: &str| Task::done(Message::Failed("Brightness not changed".into(), why.into()));
+        if let Some(bus) = self.ddc_target() {
+            let Some(cur) = self.ddc_level.get(&bus).copied() else {
+                return not_changed("the monitor has not said its brightness yet");
+            };
+            let v = (cur + step / 100.0).clamp(0.0, 1.0);
+            self.ddc_level.insert(bus, v);
+            self.say(Said::Brightness(v));
+            return Task::future(services::ddc::set(bus, v)).discard();
+        }
+        let laptop = self.outputs.iter().any(|o| o.name.starts_with("eDP"));
+        // A screen without a settable backlight (no DDC/CI either) has its picture
+        // dimmed: its own way to be darker, not a stand-in for a failure.
+        if !laptop {
+            let v = (self.dim + step / 100.0).clamp(toggles::MIN_GAMMA as f32 / 100.0, 1.0);
+            self.dim = v;
+            self.say(Said::Brightness(v));
+            return Task::perform(toggles::set_dim(v), |r| {
+                Message::TintDone("Screen not dimmed", r)
+            });
+        }
+        let Some(cur) = self.brightness.or_else(power::brightness) else {
+            return not_changed("the laptop's backlight can't be read");
+        };
+        // Stepped from the last level asked for, so held keys never lose a step; the pop-up
+        // shows the backlight as read back once it changed (`Message::Backlight`).
+        let v = (cur + step / 100.0).clamp(0.01, 1.0);
+        self.brightness_asked = Some(Instant::now());
+        // At an end (1 %, full) nothing changes, so nothing is read back: the level the
+        // screen has is said now (a key at the end showed nothing at all).
+        if v == cur {
+            let now = power::brightness().unwrap_or(cur);
+            self.say(Said::Brightness(now));
+            return Task::none();
+        }
+        self.brightness = Some(v);
+        Task::perform(power::set_brightness(v), |r| {
+            crate::app::route::failed("Brightness not changed", r)
+        })
+    }
+
+    /// The backlight's change now is one the brightness keys (or the bar's wheel) asked for:
+    /// its read-back is said in the island (`Message::Backlight`), and the level stays the one
+    /// last asked for while they step.
+    pub(crate) fn brightness_by_key(&self) -> bool {
+        const ANSWERED_WITHIN: Duration = Duration::from_millis(500);
+        self.brightness_asked
+            .is_some_and(|t| t.elapsed() < ANSWERED_WITHIN)
+    }
+
+    /// `kestrel preview <what> [arg]` (the rig): a made-up shortcut, pop-up or prompt.
+    #[cfg(feature = "devtools")]
+    fn preview(&mut self, which: &str, arg: Option<&str>) -> Task<Message> {
+        use panels::auth::Preview;
+        if which == "keys" {
+            return Task::done(Message::Key(arg.unwrap_or("Super+Shift+S").to_string()));
+        }
+        // A fault, not a look: the bar's next frame blocks its render thread in its present
+        // for good, as a hung driver would; the watchdog names it and holds its pings back,
+        // and systemd starts the shell again (src/watchdog.rs).
+        if which == "stall-render" {
+            kestrel_scene::stall_next_present();
+            self.bar_host.redraw_all();
+            return Task::none();
+        }
+        // Every pop-up there is (DESIGN-v2 §12 rule 3), each through its real path: the
+        // volume and the microphone read as the sound server has them (the development machine's: only
+        // read, never changed), the other levels with made-up values.
+        match which {
+            "volume" | "volume-boost" => {
+                self.say(Said::Volume);
+                return Task::none();
+            }
+            "mic-off" => {
+                self.say(Said::Mic);
+                return Task::none();
+            }
+            "brightness" => {
+                self.say(Said::Brightness(0.7));
+                return Task::none();
+            }
+            "keyboard-light" => return Task::done(Message::KeyboardLight(1, 2)),
+            "caps" => return Task::done(Message::Locks(true, false, true)),
+            _ => {}
+        }
+        match panels::auth::preview(which) {
+            Some(Preview::Polkit(r)) => {
+                Task::done(Message::Polkit(services::polkit::Event::Ask(r)))
+            }
+            Some(Preview::Wifi(a)) => Task::done(Message::WifiAsk(a)),
+            Some(Preview::Bt(a)) => Task::done(Message::BtAsk(a)),
+            Some(Preview::Keyring(p)) => {
+                Task::done(Message::KeyringAsk(services::keyring::Ask::Prompt(p)))
+            }
+            None => {
+                log::warn!("preview: nothing called {which}");
                 Task::none()
             }
         }
@@ -365,22 +435,79 @@ impl App {
 }
 
 impl App {
-    /// The highest the volume goes by steps: Settings > Sound's maximum (past 100 % boosts
-    /// quiet sound).
-    pub(crate) fn volume_max(&self) -> f32 {
-        self.config.sound.max.clamp(100, 150) as f32 / 100.0
+    /// The output's volume `step` percent up or down, on whole steps up to the maximum; a muted
+    /// output is heard again (the volume keys and scrolling on the bar's volume). Stepped from
+    /// the level last set, which stands until the sound server has caught up
+    /// (`App::set_sink_volume`): a held key's steps, faster than its answers, each count.
+    /// Ok, or why PipeWire could not take it.
+    pub(crate) fn step_volume(&mut self, step: f32) -> Result<(), String> {
+        let Some(cur) = self.audio.sink().map(|d| d.volume) else {
+            return Ok(());
+        };
+        self.set_sink_volume(stepped(cur, step, self.config.sound.top()))
     }
 
-    /// The output's volume `step` percent up or down, on whole steps up to the maximum; a muted
-    /// output is heard again (the volume keys and scrolling on the bar's volume).
-    pub(crate) fn step_volume(&mut self, step: f32) {
-        if let Some(d) = self.audio.sink().cloned() {
-            let v = stepped(d.volume, step, self.volume_max());
-            audio::command(audio::Command::SinkVolume(d.name.clone(), d.channels, v));
-            if d.muted {
-                audio::command(audio::Command::SinkMute(d.name, false));
+    /// `kestrel volume mute-app | unmute-app | toggle-mute-app`: the sound of the focused
+    /// window's app, muted (`Some(true)`), heard again (`Some(false)`) or toggled (`None`: muted
+    /// unless all of it is already). Its streams are the ones its process or a process it
+    /// started plays (`audio::streams_of`, by each stream's `application.process.id`), so a
+    /// browser's window mutes that browser, not another app with the same name. Said in the
+    /// island in words, with the app's name and icon; what could not be done is said as every
+    /// failure is (`Message::Failed`).
+    pub(crate) fn mute_focused_app(&mut self, mute: Option<bool>) -> Task<Message> {
+        let Some(w) = self
+            .hypr
+            .windows
+            .iter()
+            .find(|w| w.address == self.hypr.window_address)
+        else {
+            return Task::none();
+        };
+        // The parents of the few processes that play, read from /proc (in memory, a few
+        // small reads): never the whole process table.
+        let found = audio::streams_of(&self.audio.apps, w.pid, audio::parent_of);
+        let Some(first) = found.first() else {
+            let name = services::apps::name_for_class(&w.class);
+            let name = if name.is_empty() {
+                w.class.clone()
+            } else {
+                name
+            };
+            return Task::done(Message::Failed(
+                "Sound not changed".into(),
+                format!("{name} is not playing any sound"),
+            ));
+        };
+        let on = mute.unwrap_or_else(|| !found.iter().all(|a| a.muted));
+        for a in &found {
+            if let Err(why) = audio::command(audio::Command::AppMute(a.streams.clone(), on)) {
+                return super::change::sound(Err(why));
+            }
+            // The whole app muted: its row in the sound lists says so before PipeWire does.
+            if let Some(all) = self.audio.apps.iter_mut().find(|x| x.streams == a.streams) {
+                all.muted = on;
             }
         }
+        self.say(Said::AppMuted {
+            name: first.name.clone(),
+            muted: on,
+            picture: first.icon_path(),
+        });
+        Task::none()
+    }
+}
+
+/// The MPRIS command for `kestrel media <what>` on the player at `bus`.
+fn media_command(what: api::Media, bus: String) -> mpris::Command {
+    use api::Media;
+    use mpris::Command as C;
+    match what {
+        Media::PlayPause => C::PlayPause(bus),
+        Media::Play => C::Play(bus),
+        Media::Pause => C::Pause(bus),
+        Media::Stop => C::Stop(bus),
+        Media::Next => C::Next(bus),
+        Media::Previous => C::Previous(bus),
     }
 }
 
@@ -407,14 +534,14 @@ pub(crate) fn stepped(cur: f32, step: f32, max: f32) -> f32 {
     if step > 0.0 { v.max(cur) } else { v.min(cur) }
 }
 
-pub(crate) fn game_mode_flag() -> std::path::PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!(
-            "kestrel-game-mode-{}",
-            std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default()
-        ))
+/// The game mode flag in the session's runtime folder; none without one (the shared temporary
+/// folder stood in, outliving the session: QA 2026-12-05).
+pub(crate) fn game_mode_flag() -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty())?;
+    Some(std::path::PathBuf::from(dir).join(format!(
+        "kestrel-game-mode-{}",
+        std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default()
+    )))
 }
 
 /// Records game mode in the runtime directory (cleared at logout), so a restarted shell agrees
@@ -424,7 +551,10 @@ pub fn remember_game_mode(on: bool) {
 }
 
 fn write_game_mode(on: bool) {
-    let flag = game_mode_flag();
+    let Some(flag) = game_mode_flag() else {
+        log::error!("game mode not remembered: XDG_RUNTIME_DIR is not set");
+        return;
+    };
     let r = if on {
         std::fs::write(&flag, b"")
     } else {
@@ -441,9 +571,114 @@ fn write_game_mode(on: bool) {
     }
 }
 
+impl App {
+    /// `kestrel <switch> on|off|toggle|<length>` (`Command::Turn`): the change the Desk's tile
+    /// makes, read against the switch as it is now (on asked of what is on does nothing), so a
+    /// key, a script, Lua and an agent turn it exactly as the tile does (STRUCTURE-AUDIT #4).
+    fn turn(&mut self, sw: api::SystemSwitch, how: api::Turn) -> Task<Message> {
+        use api::{SystemSwitch as S, Turn};
+        let now = {
+            let (_, cx) = super::cx::of(self);
+            match sw {
+                S::Wifi => Some(cx.net.wifi_enabled),
+                S::Bluetooth => Some(cx.bt.powered),
+                S::Airplane => Some(cx.airplane()),
+                S::Dnd => Some(cx.dnd),
+                S::NightLight => Some(cx.night_light),
+                S::Caffeine => Some(cx.caffeine),
+                S::Warp => cx.vpn.warp,
+                S::Tailscale => cx.vpn.tailscale,
+                S::Present => Some(cx.hypr.mirrored),
+            }
+        };
+        let Some(on) = now else {
+            let what = if sw == S::Warp {
+                "Cloudflare WARP"
+            } else {
+                "Tailscale"
+            };
+            return Task::done(Message::Failed(
+                "Not changed".into(),
+                format!("{what} is not running"),
+            ));
+        };
+        if let Turn::For(ms) = how {
+            let minutes = ms.div_ceil(60_000).max(1);
+            return self.change(if sw == S::Dnd {
+                Change::DndFor(minutes)
+            } else {
+                Change::CaffeineFor(minutes)
+            });
+        }
+        let want = match how {
+            Turn::On | Turn::For(_) => true,
+            Turn::Off => false,
+            Turn::Flip => !on,
+        };
+        if want == on {
+            return Task::none();
+        }
+        self.change(match sw {
+            S::Wifi => Change::Wifi(want),
+            S::Bluetooth => Change::Bluetooth(want),
+            S::Airplane => Change::Airplane,
+            S::Dnd => Change::Dnd,
+            S::NightLight => Change::NightLight,
+            S::Caffeine => Change::Caffeine,
+            S::Warp => Change::Warp(want),
+            S::Tailscale => Change::Tailscale(want),
+            S::Present => Change::Present,
+        })
+    }
+
+    /// `kestrel session sleep|log-out|restart|shut-down`: as the power menu does it
+    /// (`power::run`). Restart and shut down are refused while packages are being installed (the
+    /// power menu asks "anyway?" there; a key has no one to ask).
+    fn session(&mut self, a: api::SessionAct) -> Task<Message> {
+        use crate::panels::power::Action as P;
+        let a = match a {
+            api::SessionAct::Sleep => P::Sleep,
+            api::SessionAct::LogOut => P::LogOut,
+            api::SessionAct::Restart => P::Restart,
+            api::SessionAct::ShutDown => P::ShutDown,
+        };
+        if matches!(a, P::Restart | P::ShutDown) && crate::services::upgrade::transaction_running()
+        {
+            return Task::done(Message::Failed(
+                a.failed_words().into(),
+                "Packages are being installed".into(),
+            ));
+        }
+        super::route::perform(
+            self,
+            crate::panels::power::run::<crate::panels::Message>(a),
+            Message::Panel,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{notches, stepped};
+    use super::{media_command, notches, stepped};
+    use crate::services::mpris::Command;
+
+    #[test]
+    fn media_words_name_their_mpris_command() {
+        use crate::api::{Command as Do, Request, parse};
+        let c = |w: &str| match parse(&format!("media {w}")) {
+            Ok(Request::Do(Do::Media(m))) => {
+                Some(media_command(m, "org.mpris.MediaPlayer2.x".into()))
+            }
+            _ => None,
+        };
+        assert!(matches!(c("play-pause"), Some(Command::PlayPause(b)) if b.ends_with(".x")));
+        assert!(matches!(c("play"), Some(Command::Play(_))));
+        assert!(matches!(c("pause"), Some(Command::Pause(_))));
+        assert!(matches!(c("stop"), Some(Command::Stop(_))));
+        assert!(matches!(c("next"), Some(Command::Next(_))));
+        assert!(matches!(c("previous"), Some(Command::Previous(_))));
+        assert!(c("seek").is_none());
+    }
 
     #[test]
     fn a_volume_step_never_goes_the_wrong_way() {

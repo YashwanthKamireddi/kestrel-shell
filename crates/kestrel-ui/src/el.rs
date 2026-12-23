@@ -1,10 +1,9 @@
 //! The element: plain data a view function returns (rune `el.rs`). A box laid out by taffy,
 //! painted as a fill, a border, text or a picture, with children, an optional key that keeps
-//! its layer across commits, the motion its changes play with, and what a press does.
+//! its layer across commits, and what a press does.
 
 use std::sync::Arc;
 
-use kestrel_scene::Motion;
 use kestrel_scene::text::TextRun;
 use kestrel_scene::tiny_skia::Pixmap;
 use taffy::prelude::*;
@@ -15,6 +14,10 @@ pub type Handler<S> = std::rc::Rc<dyn Fn(&mut S)>;
 
 /// What following a drag does, with how far along the element the pointer is (0 to 1).
 pub type ScrollHandler<S> = std::rc::Rc<dyn Fn(&mut S, f32)>;
+
+/// What carrying an element does (`on_carry`), with where the pointer is from the element's
+/// top-left corner, in px.
+pub type CarryHandler<S> = std::rc::Rc<dyn Fn(&mut S, f32, f32)>;
 
 /// A scroll: a mouse wheel's notches, or a touchpad's pixels (up / away: positive). Kept
 /// apart, as iced's `ScrollDelta`: a touchpad sends many small steps, a wheel few big ones.
@@ -38,31 +41,23 @@ pub struct El<S> {
     pub(crate) opacity: f32,
     pub(crate) text: Option<Arc<TextRun>>,
     pub(crate) image: Option<Arc<Pixmap>>,
+    /// A window's live picture in GPU memory instead (`frame`).
+    pub(crate) frame: Option<Arc<kestrel_scene::LiveFrame>>,
+    /// Marks drawn over a picture, scaled to its box (`ink`).
+    pub(crate) ink: Option<Arc<kestrel_scene::ink::Ink>>,
     pub(crate) ring: Option<kestrel_scene::Ring>,
     pub(crate) fillet: Option<kestrel_scene::Corner>,
-    /// A Material shape filling its box, how it is turned (degrees clockwise), and how a
-    /// change of either plays (`shape`, `rotation`, `shape_motion`).
-    pub(crate) shape: Option<kestrel_scene::Shape>,
-    pub(crate) rotation: f32,
-    pub(crate) shape_motion: Option<Motion>,
-    /// A one-off nudge it springs back from (`kick`).
-    pub(crate) kick: Option<Kick>,
-    /// How a change of its place and size plays (and its tones' too, without `tones`).
-    pub(crate) motion: Option<Motion>,
-    /// How a change of its tones plays: colour, opacity, corners, shadow, scale (`tones`).
-    pub(crate) tones: Option<Motion>,
-    /// Its place follows a scroll: how a wheel notch or a key moves it (`glide`).
-    pub(crate) glide: Option<Motion>,
-    /// How a let-go swipe flies it out or brings it back (`swipe_motion`).
-    pub(crate) swipe_motion: Option<Motion>,
-    pub(crate) snap_box: bool,
     pub(crate) on_press: Option<Handler<S>>,
     pub(crate) on_right_press: Option<Handler<S>>,
     pub(crate) on_middle_press: Option<Handler<S>>,
+    /// Its destructive action, run by Ctrl+D with the keyboard on it (`on_delete`).
+    pub(crate) on_delete: Option<Handler<S>>,
     pub(crate) on_scroll: Option<WheelHandler<S>>,
     /// Followed while held: how far along its width the pointer is (`on_drag`), and the end.
     pub(crate) on_drag: Option<ScrollHandler<S>>,
     pub(crate) on_drag_end: Option<Handler<S>>,
+    /// Carried while held: where the pointer is from its corner (`on_carry`).
+    pub(crate) on_carry: Option<CarryHandler<S>>,
     /// Stepped from the keyboard while it is on it (`on_adjust`).
     pub(crate) on_adjust: Option<ScrollHandler<S>>,
     /// Its drag follows the pointer down its height, not across its width (`drag_down`).
@@ -73,12 +68,20 @@ pub struct El<S> {
     pub(crate) beneath: bool,
     /// Its children show only inside its box (`clip`).
     pub(crate) clip: bool,
+    /// Its pointer target runs up to the surface's top edge (`reach_top`).
+    pub(crate) reach_top: bool,
+    /// Its pointer target runs this far past each side (`reach_sides`).
+    pub(crate) reach_x: f32,
     /// At most this tall; its content scrolls inside it (`scroll`).
     pub(crate) scroll: Option<f32>,
     /// Kept inside the scroll box around it (`reveal`).
     pub(crate) reveal: bool,
+    /// Tab reads what is in it before what comes after it (`focus_group`).
+    pub(crate) focus_group: bool,
     /// What the pointer arriving over it does (`on_hover`).
     pub(crate) on_hover: Option<Handler<S>>,
+    /// What the pointer moving onto it does (`on_pointed`).
+    pub(crate) on_pointed: Option<Handler<S>>,
     /// What swiping it away sideways does (`on_swipe`).
     pub(crate) on_swipe: Option<Handler<S>>,
     /// What the pointer leaving it does (`on_leave`).
@@ -91,129 +94,24 @@ pub struct El<S> {
     pub(crate) arrive_focused: bool,
     /// The part of its text selected as it arrives (`select_on_arrival`), in characters.
     pub(crate) arrive_selected: Option<(usize, usize)>,
-    /// Its children are placed from its centre, so they stay centred while it resizes (`morph`).
-    pub(crate) centred: bool,
     /// What is behind it is blurred by the compositor (`blur`).
     pub(crate) blur: bool,
     /// Its fill's second colour and direction (`gradient`, `gradient_across`).
     pub(crate) gradient: Option<kestrel_scene::Gradient>,
-    /// Its opacity breathes while set (`breathe`).
-    pub(crate) pulse: Option<Motion>,
-    /// Its edges move on springs of their own: the leading one and the trailing one (`stretch`).
-    pub(crate) stretch: Option<(Motion, Motion)>,
-    /// How it looks while not there: it plays from this when it appears and to it when it
-    /// leaves (`away`).
-    pub(crate) away: Option<Away>,
-    /// How its appearance plays, if not with its motion (`enter`).
-    pub(crate) enter: Option<Motion>,
-    /// How it leaves, if not with its motion (`El::leave`).
-    pub(crate) leave: Option<Motion>,
-    /// What it leaves to, if not its `away` look (`El::exit`).
-    pub(crate) exit: Option<Away>,
     /// Fills while the pointer is over it and while it is held (rune's hover and press
-    /// overlays; the kit's state tones): applied by the commit from the input state, so the
-    /// change animates on the render thread with the element's motion.
+    /// overlays; the kit's state tones): applied by the commit from the input state.
     pub(crate) hover_fill: Option<[f32; 4]>,
     pub(crate) press_fill: Option<[f32; 4]>,
     /// Its opacity while under the pointer, held or the keyboard's (`lit_opacity`).
     pub(crate) lit_opacity: Option<f32>,
-    /// Its size while held and while the pointer is over it, and how that change plays
-    /// (`press_scale`).
-    pub(crate) press_scale: Option<PressScale>,
-    /// Its corners while held (`press_radius`).
-    pub(crate) press_radius: Option<f32>,
-    /// A ripple from where it is pressed (`ripple`).
-    pub(crate) ripple: Option<Ripple>,
-    /// A drop shadow: blur, fall, alpha (`shadow`).
-    pub(crate) shadow: (f32, f32, f32),
+    /// A drop shadow: blur, fall, alpha (`shadow`), and how far in from each side (top, right,
+    /// bottom, left) it is cast (`shadow_inset`).
+    pub(crate) shadow: (f32, f32, f32, [f32; 4]),
     /// Its fill while the keyboard is on it (`focus_fill`).
     pub(crate) focus_fill: Option<[f32; 4]>,
+    /// Its edge while the keyboard is on it (`focus_border`).
+    pub(crate) focus_border: Option<(f32, [f32; 4])>,
     pub(crate) children: Vec<El<S>>,
-}
-
-/// An element's size while held and while hovered ([`El::press_scale`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PressScale {
-    pub pressed: f32,
-    pub hovered: f32,
-    pub motion: Option<Motion>,
-}
-
-/// A press ripple ([`El::ripple`]): its colour, how it spreads and how it fades.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Ripple {
-    pub color: [f32; 4],
-    pub spread: Motion,
-    pub fade: Motion,
-}
-
-/// A one-off nudge (`El::kick`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Kick {
-    /// Changes each time it is to play.
-    pub round: u64,
-    /// Degrees it is turned to at once.
-    pub turn: f32,
-    /// What it is scaled to at once (1: not).
-    pub scale: f32,
-    /// How it goes back to rest.
-    pub motion: Motion,
-}
-
-/// How an element looks while not there ([`El::away`]): its opacity, and a width or height it
-/// narrows or flattens to (from its leading edge; a clipping box hides what it holds as it does).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Away {
-    pub opacity: f32,
-    pub width: Option<f32>,
-    pub height: Option<f32>,
-    /// How far below its place it is (it rises in, sinks out).
-    pub rise: f32,
-    /// Its size about its own centre (1: as it is): it grows in from small and shrinks out,
-    /// unclipped (iOS's status indicators).
-    pub scale: f32,
-    /// How far right of its place it is (left if negative): it drifts in from, or out to, a
-    /// side.
-    pub slide: f32,
-}
-
-impl Away {
-    /// Faded out.
-    pub const FADE: Away = Away {
-        opacity: 0.0,
-        width: None,
-        height: None,
-        rise: 0.0,
-        scale: 1.0,
-        slide: 0.0,
-    };
-
-    /// Also `by` pixels below its place: it rises into place as it appears.
-    #[must_use]
-    pub fn rise(self, by: f32) -> Away {
-        Away { rise: by, ..self }
-    }
-
-    /// Also `k` times its size, about its centre.
-    #[must_use]
-    pub fn scale(self, k: f32) -> Away {
-        Away { scale: k, ..self }
-    }
-
-    /// Also `dx` pixels right of its place (left if negative).
-    #[must_use]
-    pub fn slide(self, dx: f32) -> Away {
-        Away { slide: dx, ..self }
-    }
-
-    /// Also no width.
-    #[must_use]
-    pub fn narrow(self) -> Away {
-        Away {
-            width: Some(0.0),
-            ..self
-        }
-    }
 }
 
 /// A box (no layout direction of its own: a column, as CSS's block).
@@ -230,54 +128,44 @@ pub fn el<S>() -> El<S> {
         opacity: 1.0,
         text: None,
         image: None,
+        frame: None,
+        ink: None,
         ring: None,
         fillet: None,
-        shape: None,
-        rotation: 0.0,
-        kick: None,
-        shape_motion: None,
-        motion: None,
-        tones: None,
-        glide: None,
-        swipe_motion: None,
-        snap_box: false,
         on_press: None,
         on_right_press: None,
         on_middle_press: None,
+        on_delete: None,
         on_scroll: None,
         on_drag: None,
         on_drag_end: None,
+        on_carry: None,
         on_adjust: None,
         drag_down: false,
         layer: false,
         beneath: false,
         clip: false,
+        reach_top: false,
+        reach_x: 0.0,
         scroll: None,
         reveal: false,
+        focus_group: false,
         on_hover: None,
+        on_pointed: None,
         on_swipe: None,
         on_leave: None,
         input: None,
         mark: None,
         arrive_focused: false,
         arrive_selected: None,
-        centred: false,
         blur: false,
         gradient: None,
-        pulse: None,
-        stretch: None,
-        away: None,
-        enter: None,
-        leave: None,
-        exit: None,
         hover_fill: None,
         press_fill: None,
         lit_opacity: None,
-        press_scale: None,
-        press_radius: None,
-        ripple: None,
-        shadow: (0.0, 0.0, 0.0),
+        shadow: (0.0, 0.0, 0.0, [0.0; 4]),
         focus_fill: None,
+        focus_border: None,
         children: Vec::new(),
     }
 }
@@ -313,6 +201,30 @@ pub fn image<S>(picture: Arc<Pixmap>) -> El<S> {
     e
 }
 
+/// A window's live picture in GPU memory (`kestrel_scene::LiveFrame`), at its picture's size
+/// until sized: drawn as `image` is, by the GPU, nothing uploaded; each new picture its capture
+/// publishes is drawn by the render thread without a commit.
+pub fn frame<S>(f: Arc<kestrel_scene::LiveFrame>) -> El<S> {
+    let mut e = el();
+    if let Some(g) = f.latest() {
+        e.style.size = Size {
+            width: length(g.width as f32),
+            height: length(g.height as f32),
+        };
+    }
+    e.frame = Some(f);
+    e
+}
+
+/// Marks over a picture (`kestrel_scene::ink`), drawn at the element's size: changed by their
+/// owner directly (a point per pointer move), never by a commit, and redrawn by the render
+/// thread only where they changed.
+pub fn ink<S>(marks: Arc<kestrel_scene::ink::Ink>) -> El<S> {
+    let mut e = el();
+    e.ink = Some(marks);
+    e
+}
+
 /// A ring gauge `size` across: a `track` circle (straight RGBA) and an arc in `color` filled to
 /// `value` (0..1) from the top, clockwise, `width` pixels thick, with round ends.
 pub fn ring<S>(value: f32, size: f32, width: f32, color: [f32; 4], track: [f32; 4]) -> El<S> {
@@ -321,28 +233,6 @@ pub fn ring<S>(value: f32, size: f32, width: f32, color: [f32; 4], track: [f32; 
         value,
         width,
         track,
-        dial: None,
-    });
-    e
-}
-
-/// A dial `size` across (`kestrel_scene::Dial`: a car's instrument): its reading `value`
-/// (0..1) as an arc in `color` over a `track` of `width` pixels, ticks, a redline and a needle.
-/// A new reading swings the needle to it on the element's motion.
-pub fn dial<S>(
-    value: f32,
-    size: f32,
-    width: f32,
-    color: [f32; 4],
-    track: [f32; 4],
-    dial: kestrel_scene::Dial,
-) -> El<S> {
-    let mut e = el().size(size, size).fill(color);
-    e.ring = Some(kestrel_scene::Ring {
-        value,
-        width,
-        track,
-        dial: Some(dial),
     });
     e
 }
@@ -355,61 +245,15 @@ pub fn fillet<S>(corner: kestrel_scene::Corner, size: f32, color: [f32; 4]) -> E
     e
 }
 
-/// A Material shape (cookie, clover, flower ...) `size` across in `color`. Given another shape
-/// later, it morphs into it with its `shape_motion`.
-pub fn shape<S>(s: kestrel_scene::Shape, size: f32, color: [f32; 4]) -> El<S> {
-    let mut e = el().size(size, size).fill(color);
-    e.shape = Some(s);
-    e
-}
-
 impl<S> El<S> {
-    /// Turns its shape `degrees` clockwise about the shape's own centre (a change plays with
-    /// its `shape_motion`).
-    #[must_use]
-    pub fn rotation(mut self, degrees: f32) -> Self {
-        self.rotation = degrees;
-        self
-    }
-
-    /// How a change of its shape or its turn plays (none: at once).
-    #[must_use]
-    pub fn shape_motion(mut self, m: Motion) -> Self {
-        self.shape_motion = Some(m);
-        self
-    }
-
-    /// Nudged when `k.round` changes (not when it first appears): turned by `k.turn` degrees and
-    /// scaled by `k.scale` at once, then springing back to rest with `k.motion` (an
-    /// underdamped spring makes it wiggle or bounce: SF Symbols' wiggle and bounce effects).
-    /// Turning shows on text and shapes.
-    #[must_use]
-    pub fn kick(mut self, k: Kick) -> Self {
-        self.kick = Some(k);
-        self
-    }
-
     /// Whether it has a key (`key`).
     #[must_use]
     pub fn has_key(&self) -> bool {
         self.key.is_some()
     }
 
-    /// How its tones change now: its `tones`, else its `motion` (none: at once). For a parent
-    /// that gives it a new `motion` and keeps its hover fades.
-    #[must_use]
-    pub fn tone_motion(&self) -> Option<Motion> {
-        self.tones.or(self.motion)
-    }
-
-    /// Whether it says how it comes and goes (`away`).
-    #[must_use]
-    pub fn has_away(&self) -> bool {
-        self.away.is_some()
-    }
-
-    /// Keeps this element's layer (and so its animations) across commits; unkeyed elements are
-    /// matched by their place under their parent.
+    /// Keeps this element's layer across commits; unkeyed elements are matched by their place
+    /// under their parent.
     #[must_use]
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
@@ -427,6 +271,17 @@ impl<S> El<S> {
         // so a list's columns did not line up: the weather's days, 2026-11-22). What should
         // give way says so with `grow` or a `fit`ted text.
         self.style.flex_shrink = 0.0;
+        self
+    }
+
+    /// It may shrink below its content's width (what is inside is clipped or cut short), as
+    /// CSS's `min-width: 0` on a flex item: by default a flex item is never narrower than its
+    /// content, so a row of crumbs pushed its whole row past the panel's edge. Call it after
+    /// `w`, `h` and `size`, which turn shrinking off.
+    #[must_use]
+    pub fn shrinks(mut self) -> Self {
+        self.style.min_size.width = length(0.0);
+        self.style.flex_shrink = 1.0;
         self
     }
 
@@ -504,18 +359,37 @@ impl<S> El<S> {
         self
     }
 
-    /// Shows its content and children only inside its box, the clip following the box as it
-    /// animates (a capsule that grows reveals what it holds; CALayer's `masksToBounds`).
+    /// Takes the pointer from the surface's top edge down to as far below its box as that
+    /// edge is above it, at its own width, whatever box it sits in: a bar button meets the
+    /// screen's edge, so the pointer thrown against the top of the screen lands on it (Fitts:
+    /// an edge target is infinitely deep; macOS's menu bar and GNOME's top bar take a click
+    /// on the screen's top pixel row). Only where it is drawn: an element out of sight
+    /// sideways takes nothing.
+    #[must_use]
+    pub fn reach_top(mut self) -> Self {
+        self.reach_top = true;
+        self
+    }
+
+    /// Takes the pointer `px` past each side of its box too: neighbours `2 × px` apart meet
+    /// halfway across the gap between them, so a press between two lands on the nearer and
+    /// never on nothing (Fitts; macOS's menu bar items have no dead gap between them).
+    #[must_use]
+    pub fn reach_sides(mut self, px: f32) -> Self {
+        self.reach_x = px;
+        self
+    }
+
+    /// Shows its content and children only inside its box (CALayer's `masksToBounds`).
     #[must_use]
     pub fn clip(mut self) -> Self {
         self.clip = true;
         self
     }
 
-    /// At most `max_h` tall, its content (one child, which should carry the motion a scroll
-    /// plays with) scrolling up and down inside it when taller, clipped to it: the wheel over
-    /// it and `Ui::scroll_keys` move it, and its position is kept across commits. Elements
-    /// scrolled out of it take no pointer.
+    /// At most `max_h` tall, its content (one child) scrolling up and down inside it when
+    /// taller, clipped to it: the wheel over it and `Ui::scroll_keys` move it, and its position
+    /// is kept across commits. Elements scrolled out of it take no pointer.
     #[must_use]
     pub fn scroll(mut self, max_h: f32) -> Self {
         self.scroll = Some(max_h);
@@ -533,43 +407,17 @@ impl<S> El<S> {
         self
     }
 
-    /// Its children are placed from its centre (Core Animation's anchor point), without
-    /// clipping them: what it holds stays centred while it resizes, and may show past its edges.
+    /// A focus group: Tab goes through everything in it (in reading order) before what comes
+    /// after it in the tree, as GTK's containers chain focus (a window's sidebar, then its
+    /// page, never across both row by row). Arrows still go by place.
     #[must_use]
-    pub fn centred(mut self) -> Self {
-        self.centred = true;
-        self
-    }
-
-    /// A box that resizes to what it holds with its motion, showing it centred and clipped as
-    /// it does (the island; the kit's `ui::morph`): its children are placed from its centre
-    /// (Core Animation's anchor point), so they stay put while its edges spring.
-    #[must_use]
-    pub fn morph(mut self) -> Self {
-        self.clip = true;
-        self.centred = true;
-        self
-    }
-
-    /// Moving sideways, its edge facing the move goes with `lead` and the other follows with
-    /// `trail`, so it reaches out and gathers itself (ii's workspace stretch). Its other changes
-    /// play with its motion.
-    #[must_use]
-    pub fn stretch(mut self, lead: Motion, trail: Motion) -> Self {
-        self.stretch = Some((lead, trail));
-        self
-    }
-
-    /// Breathes (its opacity pulsing, with `Motion::Pulse`) on the render thread, for as long
-    /// as the view asks: something in progress (charging, connecting).
-    #[must_use]
-    pub fn breathe(mut self, pulse: Motion) -> Self {
-        self.pulse = Some(pulse);
+    pub fn focus_group(mut self) -> Self {
+        self.focus_group = true;
         self
     }
 
     /// Frosted glass: the compositor blurs what is behind its shape (its box and radius, where
-    /// it is on screen each frame, mid-motion included).
+    /// it is on screen).
     #[must_use]
     pub fn blur(mut self) -> Self {
         self.blur = true;
@@ -716,98 +564,9 @@ impl<S> El<S> {
         self
     }
 
-    /// Its place and size change at once, whatever its motion: its colour and opacity still
-    /// play (Core Animation animates each property on its own). A pill whose width follows
-    /// its content, without sliding what is beside it.
-    #[must_use]
-    pub fn snap_box(mut self) -> Self {
-        self.snap_box = true;
-        self
-    }
-
-    /// How a change of this element's place, size, colour or opacity plays (on the render
-    /// thread); without one it changes at once. Its tones play with `tones` instead when it
-    /// has one.
-    #[must_use]
-    pub fn motion(mut self, m: Motion) -> Self {
-        self.motion = Some(m);
-        self
-    }
-
-    /// How a change of its tones plays (its colour, opacity, corners, shadow and scale: a
-    /// hover fading in), its place and size keeping its `motion` (none: at once). Two tracks,
-    /// as Material's effects and spatial springs and Core Animation's per-property animations:
-    /// a control's hover fade never slides it when its list reflows, so a reflow moves every
-    /// row and every label together (the kit's rows slid for 70 ms while the labels and
-    /// dividers beside them jumped, 2026-11-25).
-    #[must_use]
-    pub fn tones(mut self, m: Motion) -> Self {
-        self.tones = Some(m);
-        self
-    }
-
-    /// Its place follows a scroll: a wheel notch or a key glides it there with `m`; a
-    /// touchpad's fingers and a dragged scrollbar move it with the hand, at once (the scroll
-    /// that last moved, `Ui::set_direct`). Its tones keep their own motion. The content of a
-    /// scroll box (`scroll`) and rows a panel places by its own scroll position carry it.
-    #[must_use]
-    pub fn glide(mut self, m: Motion) -> Self {
-        self.glide = Some(m);
-        self
-    }
-
-    /// How a swipe let go plays (`on_swipe`): flying out, or back to its place. A gesture
-    /// with momentum, so it may settle with a little overshoot where nothing else does; its
-    /// other changes of place keep its `motion` (none: at once).
-    #[must_use]
-    pub fn swipe_motion(mut self, m: Motion) -> Self {
-        self.swipe_motion = Some(m);
-        self
-    }
-
     /// Its key, if it has one.
     pub fn key_name(&self) -> Option<&str> {
         self.key.as_deref()
-    }
-
-    /// How it comes and goes ([`El::away`]) and its motion, if it plays that.
-    pub fn presence(&self) -> Option<(Away, Motion)> {
-        self.away.zip(self.motion)
-    }
-
-    /// Appears from `a` and leaves to it, with its motion (SwiftUI's transitions, Core
-    /// Animation's removal animations): a leaving element stays drawn, under what is there,
-    /// taking no pointer, until it has played out. Without a motion it comes and goes at once.
-    #[must_use]
-    pub fn away(mut self, a: Away) -> Self {
-        self.away = Some(a);
-        self
-    }
-
-    /// Its appearance (from its `away` look) plays with `m` instead of its motion: parts of
-    /// one view arriving one after another (`Motion::after`), while its other changes (hover,
-    /// press) keep their own motion.
-    #[must_use]
-    pub fn enter(mut self, m: Motion) -> Self {
-        self.enter = Some(m);
-        self
-    }
-
-    /// It leaves to `a` instead of its `away` look (which it still appears from): a way out
-    /// unlike its way in (SwiftUI's asymmetric transition).
-    #[must_use]
-    pub fn exit(mut self, a: Away) -> Self {
-        self.exit = Some(a);
-        self
-    }
-
-    /// Its departure (to its `away` look) plays with `m` instead of its motion: what it shows
-    /// gone quickly while its place keeps a slower motion (the island's old content fades out
-    /// before its shrinking edge would cut it).
-    #[must_use]
-    pub fn leave(mut self, m: Motion) -> Self {
-        self.leave = Some(m);
-        self
     }
 
     #[must_use]
@@ -816,16 +575,28 @@ impl<S> El<S> {
         self
     }
 
-    /// What the pointer arriving over it does (marking the tile under it).
+    /// The pointer is on it: told when its place comes into it, whether the pointer moved or
+    /// the element came under it (a panel opened, a card grown under a resting pointer).
+    /// Presence: a card held open while the pointer rests on it (`on_leave` its twin). Never a
+    /// selection: that is `on_pointed`.
     #[must_use]
     pub fn on_hover(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.on_hover = Some(std::rc::Rc::new(f));
         self
     }
 
+    /// The pointer moved onto it: told only for the pointer's own motion, never for a view
+    /// drawn again under a resting pointer or a panel opened under it (`Ui::arrived`).
+    /// Selection: a list's row, a menu's item, which the keys move in too (row C2).
+    #[must_use]
+    pub fn on_pointed(mut self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_pointed = Some(std::rc::Rc::new(f));
+        self
+    }
+
     /// Swiped away sideways (a notification card): pressed and moved sideways it follows the
-    /// pointer (its tap is off); let go past a third of its width it flies out that way on
-    /// its `swipe_motion` (or its motion) and `f` runs; short of that it springs back.
+    /// pointer (its tap is off); let go past a third of its width it is off that way and `f`
+    /// runs; short of that it is back at its place.
     #[must_use]
     pub fn on_swipe(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.on_swipe = Some(std::rc::Rc::new(f));
@@ -843,6 +614,15 @@ impl<S> El<S> {
     #[must_use]
     pub fn on_right_press(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.on_right_press = Some(std::rc::Rc::new(f));
+        self
+    }
+
+    /// Its destructive action (a notification dismissed): Ctrl+D with the keyboard on it, even
+    /// from a search field (Raycast's Remove chord), and Delete or Backspace when no field has
+    /// the keyboard; inside a field those two edit its text (docs/DESIGN.md principle 12).
+    #[must_use]
+    pub fn on_delete(mut self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_delete = Some(std::rc::Rc::new(f));
         self
     }
 
@@ -885,7 +665,17 @@ impl<S> El<S> {
         self
     }
 
-    /// When a drag (`on_drag`) is let go.
+    /// Carried while held (a window taken to another workspace): `f` gets where the pointer is
+    /// from this element's top-left corner, in px, as the button goes down on it and as it
+    /// moves, out of its box too; `on_drag_end` is told when it is let go (in place of a press:
+    /// whether it was a click is the carrier's to say, by how far it went).
+    #[must_use]
+    pub fn on_carry(mut self, f: impl Fn(&mut S, f32, f32) + 'static) -> Self {
+        self.on_carry = Some(std::rc::Rc::new(f));
+        self
+    }
+
+    /// When a drag (`on_drag`) or a carry (`on_carry`) is let go.
     #[must_use]
     pub fn on_drag_end(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.on_drag_end = Some(std::rc::Rc::new(f));
@@ -907,8 +697,7 @@ impl<S> El<S> {
     }
 
     /// Its opacity (it and what it holds) while the pointer is over it, it is held or the
-    /// keyboard is on it, played with its motion: a button that sits a little dimmed and
-    /// brightens when aimed at (the bar's buttons on black).
+    /// keyboard is on it: a button that sits a little dimmed and brightens when aimed at.
     #[must_use]
     pub fn lit_opacity(mut self, o: f32) -> Self {
         self.lit_opacity = Some(o);
@@ -919,48 +708,31 @@ impl<S> El<S> {
     /// black at `alpha`.
     #[must_use]
     pub fn shadow(mut self, blur: f32, fall: f32, alpha: f32) -> Self {
-        self.shadow = (blur, fall, alpha);
+        self.shadow = (blur, fall, alpha, self.shadow.3);
         self
     }
 
-    /// A ripple spreads from where it is pressed, inside its shape and under what it holds,
-    /// towards its farthest corner with `spread`; let go, it fades with `fade`.
+    /// Its shadow cast by its box drawn in from each side (top, right, bottom, left) by these;
+    /// the box itself is never shadowed. A side joined to something casts none there, fading
+    /// in away from it.
     #[must_use]
-    pub fn ripple(mut self, color: [f32; 4], spread: Motion, fade: Motion) -> Self {
-        self.ripple = Some(Ripple {
-            color,
-            spread,
-            fade,
-        });
+    pub fn shadow_inset(mut self, inset: [f32; 4]) -> Self {
+        self.shadow.3 = inset;
         self
     }
 
-    /// Its corners become `r` while held (M3 Expressive's press feedback: a pill tightens into a
-    /// rounded square), playing with its motion.
-    #[must_use]
-    pub fn press_radius(mut self, r: f32) -> Self {
-        self.press_radius = Some(r);
-        self
-    }
-
-    /// Pressed in to `pressed` while held and lifted to `hovered` under the pointer (the kit's
-    /// buttons: 0.96 and 1.01), about its centre, with everything inside it, playing with
-    /// `motion` (its own: a press is quicker than the element's other changes).
-    #[must_use]
-    pub fn press_scale(mut self, pressed: f32, hovered: f32, motion: Option<Motion>) -> Self {
-        self.press_scale = Some(PressScale {
-            pressed,
-            hovered,
-            motion,
-        });
-        self
-    }
-
-    /// Its fill while the keyboard is on it, shown at once (keyboard moves never animate: the
-    /// kit's focus look, one step above hover).
+    /// Its fill while the keyboard is on it (the kit's focus look, one step above hover).
     #[must_use]
     pub fn focus_fill(mut self, rgba: [f32; 4]) -> Self {
         self.focus_fill = Some(rgba);
+        self
+    }
+
+    /// Its edge while the keyboard is on it, `width` wide (the hairline look's keyboard row:
+    /// a strong hairline over its fill, as Raycast marks it).
+    #[must_use]
+    pub fn focus_border(mut self, width: f32, rgba: [f32; 4]) -> Self {
+        self.focus_border = Some((width, rgba));
         self
     }
 
@@ -968,6 +740,7 @@ impl<S> El<S> {
     pub(crate) fn interactive(&self) -> bool {
         self.on_press.is_some()
             || self.on_hover.is_some()
+            || self.on_pointed.is_some()
             || self.on_swipe.is_some()
             || self.on_leave.is_some()
             || self.input.is_some()
@@ -975,6 +748,7 @@ impl<S> El<S> {
             || self.on_middle_press.is_some()
             || self.on_scroll.is_some()
             || self.on_drag.is_some()
+            || self.on_carry.is_some()
             || self.on_adjust.is_some()
             || self.hover_fill.is_some()
             || self.press_fill.is_some()

@@ -19,8 +19,6 @@ pub(crate) enum Command {
     SetLayer(SurfaceId, Layer),
     SetExclusiveZone(SurfaceId, i32),
     SetKeyboardInteractivity(SurfaceId, KeyboardInteractivity),
-    SetSize(SurfaceId, (u32, u32)),
-    SetMargin(SurfaceId, (i32, i32, i32, i32)),
     /// `None`: the whole surface takes the pointer.
     SetInputRegion(SurfaceId, Option<Vec<InputRegionRect>>),
     LockSession,
@@ -139,6 +137,44 @@ impl<M: Send + 'static> Task<M> {
         }
         out
     }
+
+    /// What this task last tells surface `id` to take: its input region (`Some(None)`: all of
+    /// it, as a new surface takes) and its keyboard; `None` for what it leaves as it is. For
+    /// tests, without a compositor: a surface that must take nothing is proved to.
+    #[must_use]
+    pub fn input_given(
+        &self,
+        id: SurfaceId,
+    ) -> (
+        Option<Option<Vec<InputRegionRect>>>,
+        Option<KeyboardInteractivity>,
+    ) {
+        let (mut region, mut keyboard) = (None, None);
+        for job in &self.0 {
+            match job {
+                Job::Command(Command::NewSurface(s, settings)) if *s == id => {
+                    region = Some(None);
+                    keyboard = Some(settings.keyboard_interactivity);
+                }
+                Job::Command(Command::SetInputRegion(s, r)) if *s == id => {
+                    region = Some(r.clone());
+                }
+                Job::Command(Command::SetKeyboardInteractivity(s, k)) if *s == id => {
+                    keyboard = Some(*k);
+                }
+                _ => {}
+            }
+        }
+        (region, keyboard)
+    }
+
+    /// Whether this task takes surface `id` away (for tests, as `input_given`).
+    #[must_use]
+    pub fn destroys(&self, id: SurfaceId) -> bool {
+        self.0
+            .iter()
+            .any(|j| matches!(j, Job::Command(Command::Destroy(s)) if *s == id))
+    }
 }
 
 /// A new layer surface, and its id.
@@ -183,17 +219,6 @@ pub fn set_keyboard_interactivity<M: Send + 'static>(
     k: KeyboardInteractivity,
 ) -> Task<M> {
     Task::command(Command::SetKeyboardInteractivity(id, k))
-}
-
-#[must_use]
-pub fn set_size<M: Send + 'static>(id: SurfaceId, size: (u32, u32)) -> Task<M> {
-    Task::command(Command::SetSize(id, size))
-}
-
-/// Top, right, bottom, left.
-#[must_use]
-pub fn set_margin<M: Send + 'static>(id: SurfaceId, margin: (i32, i32, i32, i32)) -> Task<M> {
-    Task::command(Command::SetMargin(id, margin))
 }
 
 /// Where surface `id` takes the pointer: only `rects`, or (`None`) all of it.

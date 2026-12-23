@@ -15,6 +15,16 @@
 //! shared secret (big-endian, no leading zeros) through HKDF-SHA256 with no salt
 //! and no info into a 16-byte key, then AES-128-CBC with PKCS#7 padding and a fresh 16-byte IV
 //! per message, all base64 in a key file `[sx-aes-1]` with `public`, `secret` and `iv`.
+//!
+//! Two keyring daemons ask this way: GNOME Keyring (through gcr's client) and oo7-daemon (its
+//! own client of the same protocol, oo7 server/src/gnome/prompter.rs). They differ in one
+//! detail: the bytes of the shared secret given to HKDF. gcr hashes the number as it prints,
+//! without leading zeros (gcr 3.41 egg/egg-dh.c `egg_dh_gen_secret`, gcr 4.4 the same);
+//! oo7-daemon pads it to the prime's 192 bytes (server/src/gnome/crypto/native.rs and
+//! openssl.rs, `generate_aes_key_for_secret_exchange`). Once in 256 exchanges the shared secret
+//! starts with a zero byte and the two keys differ, and gcr fixes its key from the first public
+//! key it receives (gcr-secret-exchange.c, `derived`), so no choice of key pair suits both: the
+//! asker's process decides which input the exchange uses ([`KeyInput`]).
 
 use crypto_bigint::{
     Odd, U1536,
@@ -39,19 +49,28 @@ const CALLBACK: &str = "org.gnome.keyring.internal.Prompter.Callback";
 const PRIME: &str = "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA237327FFFFFFFFFFFFFFFF";
 const GROUP: &str = "sx-aes-1";
 
+/// The bytes of the shared secret that HKDF turns into the key (see the module notes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyInput {
+    /// Without leading zeros: gcr's client (GNOME Keyring, pinentry-gnome3).
+    Unpadded,
+    /// Padded to the prime's 192 bytes: oo7-daemon.
+    Padded,
+}
+
 /// One side of a secret exchange: a key pair, and the key shared with the other side once its
 /// public key has arrived.
 pub struct Exchange {
     private: U1536,
     public: U1536,
+    input: KeyInput,
     key: Option<[u8; 16]>,
     #[cfg(test)]
     seen: (usize, u8),
 }
 
 impl Exchange {
-    pub fn new() -> Option<Self> {
-        let params = params();
+    pub fn new(input: KeyInput) -> Option<Self> {
         // A random exponent below p / 2 (as gcr's: the prime's bits, the top one cleared).
         let mut bytes = [0u8; 192];
         getrandom::fill(&mut bytes).ok()?;
@@ -60,15 +79,20 @@ impl Exchange {
         if private == U1536::ZERO {
             return None;
         }
-        let g = FixedMontyForm::new(&U1536::from_u8(2), &params);
+        Some(Self::with_private(private, input))
+    }
+
+    fn with_private(private: U1536, input: KeyInput) -> Self {
+        let g = FixedMontyForm::new(&U1536::from_u8(2), &params());
         let public = g.pow(&private).retrieve();
-        Some(Self {
+        Self {
             private,
             public,
+            input,
             key: None,
             #[cfg(test)]
             seen: (0, 0),
-        })
+        }
     }
 
     /// The first message: this side's public key only.
@@ -98,11 +122,14 @@ impl Exchange {
             let shared = FixedMontyForm::new(&peer, &params())
                 .pow(&self.private)
                 .retrieve();
-            // Without leading zeros: what gcr 3.41 (libgcrypt, the keyring daemon's) and gcr 4.4
-            // (GnuTLS, GNOME Shell's prompter) both derive from, measured against both
-            // (`interoperates_with_gcr`); gcr's newest source pads to the prime's length, which
-            // no installed gcr does (a padded key failed 1 exchange in 256 against both).
-            let ikm = unpadded(&shared);
+            // Unpadded: what gcr 3.41 (libgcrypt, the keyring daemon's) and gcr 4.4 (GnuTLS,
+            // GNOME Shell's prompter) both derive from, measured against both
+            // (`interoperates_with_gcr`; a padded key failed 1 exchange in 256 against both).
+            // Padded: oo7-daemon's (`derives_like_oo7`, from its own test vectors).
+            let ikm = match self.input {
+                KeyInput::Unpadded => unpadded(&shared),
+                KeyInput::Padded => shared.to_be_bytes().as_ref().to_vec(),
+            };
             #[cfg(test)]
             {
                 self.seen = (
@@ -274,8 +301,9 @@ struct Active {
 #[derive(Default)]
 struct Inner {
     active: Option<Active>,
-    /// Askers waiting their turn (one prompt is shown at a time, as gcr's single mode).
-    waiting: std::collections::VecDeque<(String, OwnedObjectPath)>,
+    /// Askers waiting their turn (one prompt is shown at a time, as gcr's single mode), with the
+    /// key input their side of the exchange uses.
+    waiting: std::collections::VecDeque<(String, OwnedObjectPath, KeyInput)>,
 }
 
 struct Prompter {
@@ -301,19 +329,20 @@ impl Prompter {
         callback: OwnedObjectPath,
     ) -> Result<(), PromptError> {
         let sender = sender(&hdr)?;
+        let input = key_input(conn, &sender).await;
         {
             let mut g = self.inner.lock().map_err(|_| failed("busy"))?;
             let same = |s: &str, c: &OwnedObjectPath| s == sender && *c == callback;
             if g.active
                 .as_ref()
                 .is_some_and(|a| same(&a.sender, &a.callback))
-                || g.waiting.iter().any(|(s, c)| same(s, c))
+                || g.waiting.iter().any(|(s, c, _)| same(s, c))
             {
                 return Err(PromptError::InProgress(
                     "Already begun prompting for this prompt callback".into(),
                 ));
             }
-            g.waiting.push_back((sender, callback));
+            g.waiting.push_back((sender, callback, input));
         }
         next(self.inner.clone(), conn.clone());
         Ok(())
@@ -381,7 +410,8 @@ impl Prompter {
         let sender = sender(&hdr)?;
         let stopped = {
             let mut g = self.inner.lock().map_err(|_| failed("busy"))?;
-            g.waiting.retain(|(s, c)| !(*s == sender && *c == callback));
+            g.waiting
+                .retain(|(s, c, _)| !(*s == sender && *c == callback));
             match &g.active {
                 Some(a) if a.sender == sender && a.callback == callback => g.active.take(),
                 _ => None,
@@ -395,6 +425,24 @@ impl Prompter {
         }
         next(self.inner.clone(), conn.clone());
         Ok(())
+    }
+}
+
+/// The key input of an asker's side of the exchange: oo7-daemon pads, every gcr client does not
+/// (module notes). Told by the asker's process name, as the protocol carries no version; gcr's
+/// when it cannot be told (gcr's client was the only asker before oo7).
+async fn key_input(conn: &Connection, sender: &str) -> KeyInput {
+    let pid = async {
+        let bus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+        let name = zbus::names::BusName::try_from(sender).ok()?;
+        bus.get_connection_unix_process_id(name).await.ok()
+    };
+    let Some(pid) = pid.await else {
+        return KeyInput::Unpadded;
+    };
+    match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        Ok(comm) if comm.trim_end() == "oo7-daemon" => KeyInput::Padded,
+        _ => KeyInput::Unpadded,
     }
 }
 
@@ -437,10 +485,10 @@ fn next(inner: Arc<Mutex<Inner>>, conn: Connection) {
         if g.active.is_some() {
             return;
         }
-        let Some((sender, callback)) = g.waiting.pop_front() else {
+        let Some((sender, callback, input)) = g.waiting.pop_front() else {
             return;
         };
-        let Some(exchange) = Exchange::new() else {
+        let Some(exchange) = Exchange::new(input) else {
             log::warn!("keyring: no random numbers for the exchange");
             return;
         };
@@ -576,8 +624,12 @@ fn apply(p: &mut Prompt, props: &HashMap<String, OwnedValue>) {
 pub fn stream() -> impl Stream<Item = Ask> {
     crate::stream::channel(8, async |mut out| {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let Ok(conn) = crate::dbus::connect(crate::dbus::Bus::Session).await else {
-            return;
+        let conn = match crate::dbus::connect(crate::dbus::Bus::Session).await {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("keyring: no prompter, no session bus ({e})");
+                return;
+            }
         };
         let prompter = Prompter {
             inner: Arc::default(),
@@ -619,9 +671,14 @@ mod tests {
     /// Two sides of the exchange agree on the key and pass a secret both ways.
     #[test]
     fn exchange_round_trip() {
-        for _ in 0..20 {
-            let mut a = Exchange::new().unwrap();
-            let mut b = Exchange::new().unwrap();
+        for i in 0..20 {
+            let input = if i % 2 == 0 {
+                KeyInput::Unpadded
+            } else {
+                KeyInput::Padded
+            };
+            let mut a = Exchange::new(input).unwrap();
+            let mut b = Exchange::new(input).unwrap();
             assert_eq!(b.receive(&a.begin()).unwrap(), None);
             let m = b.send(None).unwrap();
             assert_eq!(a.receive(&m).unwrap(), None);
@@ -635,9 +692,56 @@ mod tests {
         }
     }
 
+    /// oo7-daemon's own test vectors (oo7 0.7.3 server/src/gnome/crypto/mod.rs,
+    /// `private_public_pair` and `aes_key_with_leading_zero_in_shared_secret`): the padded input
+    /// derives oo7's keys, and the unpadded one differs exactly when the shared secret starts
+    /// with a zero byte.
+    #[test]
+    fn derives_like_oo7() {
+        const PRIVATE: [u8; 128] = [
+            191, 143, 254, 234, 148, 241, 169, 47, 207, 248, 155, 147, 31, 135, 9, 252, 203, 38,
+            111, 153, 120, 220, 173, 131, 233, 139, 1, 243, 247, 232, 70, 77, 196, 244, 247, 67,
+            232, 254, 100, 194, 155, 37, 248, 243, 70, 206, 170, 133, 192, 248, 253, 74, 74, 194,
+            238, 165, 102, 235, 143, 235, 218, 48, 229, 250, 61, 149, 201, 144, 222, 3, 137, 67,
+            253, 250, 90, 228, 209, 56, 237, 242, 250, 100, 156, 123, 104, 67, 175, 211, 113, 52,
+            152, 107, 69, 13, 70, 30, 89, 146, 193, 149, 62, 100, 247, 37, 57, 44, 71, 49, 101, 29,
+            80, 151, 240, 155, 160, 221, 64, 62, 189, 137, 218, 236, 24, 104, 230, 80, 245, 162,
+        ];
+        const PEER: [u8; 128] = [
+            90, 240, 105, 52, 245, 225, 112, 238, 63, 100, 6, 129, 215, 27, 199, 53, 210, 16, 60,
+            140, 121, 222, 20, 224, 196, 152, 123, 154, 90, 212, 82, 183, 160, 222, 206, 83, 74,
+            110, 121, 218, 76, 194, 34, 71, 194, 230, 224, 31, 24, 169, 58, 157, 181, 207, 104,
+            182, 223, 223, 29, 254, 144, 74, 129, 204, 114, 165, 224, 109, 23, 123, 66, 139, 251,
+            65, 57, 203, 15, 19, 210, 99, 128, 87, 198, 139, 175, 159, 219, 236, 206, 72, 219, 240,
+            169, 220, 93, 148, 166, 176, 153, 89, 164, 13, 56, 145, 246, 167, 238, 221, 190, 117,
+            148, 10, 211, 24, 19, 84, 204, 2, 111, 240, 32, 90, 252, 154, 81, 254, 230, 56,
+        ];
+        let private = {
+            let mut b = [0u8; 192];
+            b[192 - PRIVATE.len()..].copy_from_slice(&PRIVATE);
+            U1536::from_be_slice(&b)
+        };
+        let key = |input, peer: &[u8]| {
+            let mut ex = Exchange::with_private(private, input);
+            ex.receive(&render(&[("public", peer)])).unwrap();
+            ex.key.unwrap()
+        };
+        let plain = [
+            246, 159, 99, 143, 217, 217, 155, 222, 215, 178, 246, 113, 252, 190, 156, 70,
+        ];
+        assert_eq!(key(KeyInput::Padded, &PEER), plain);
+        assert_eq!(key(KeyInput::Unpadded, &PEER), plain);
+        // 273^2: the shared secret starts with a zero byte.
+        let zero = [
+            50, 213, 186, 140, 94, 189, 52, 75, 137, 14, 75, 68, 123, 187, 127, 87,
+        ];
+        assert_eq!(key(KeyInput::Padded, &[1, 35, 33]), zero);
+        assert_ne!(key(KeyInput::Unpadded, &[1, 35, 33]), zero);
+    }
+
     #[test]
     fn rejects_bad_keys() {
-        let mut a = Exchange::new().unwrap();
+        let mut a = Exchange::new(KeyInput::Unpadded).unwrap();
         assert!(a.receive("[sx-aes-1]\npublic=AQ==\n").is_err());
         assert!(a.receive("[other]\npublic=AQ==\n").is_err());
     }
@@ -686,7 +790,7 @@ for line in sys.stdin:
             let mut input = py.stdin.take().unwrap();
             let mut output = std::io::BufReader::new(py.stdout.take().unwrap());
             for i in 0..3000 {
-                let mut ours = Exchange::new().unwrap();
+                let mut ours = Exchange::new(KeyInput::Unpadded).unwrap();
                 writeln!(input, "{}", ours.begin().replace('\n', "\\n")).unwrap();
                 let mut line = String::new();
                 output.read_line(&mut line).unwrap();

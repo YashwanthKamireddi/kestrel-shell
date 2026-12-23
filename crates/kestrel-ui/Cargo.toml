@@ -5,6 +5,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+# The core defines what the shell's design-kit lint (clippy.toml) keeps to the kit
+# (crates/kestrel-kit); its own code uses them freely.
+[lints.clippy]
+disallowed_methods = "allow"
+
 [dependencies]
 log = "0.4"
 rustc-hash = "2"

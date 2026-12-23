@@ -55,8 +55,10 @@ fn keys_faster_than_the_app_and_the_apps_own_change() {
 #[test]
 fn the_mouse_selects_by_drag_word_and_line() {
     kestrel_scene::text::register_fonts(
-        &[include_bytes!("../../../assets/fonts/Rubik-Medium.ttf")],
-        "Rubik",
+        &[include_bytes!(
+            "../../../assets/fonts/kestrel-Inter-Regular.ttf"
+        )],
+        "kestrel Inter",
     );
     let s = S {
         text: "hello world".into(),
@@ -84,17 +86,16 @@ fn the_mouse_selects_by_drag_word_and_line() {
     assert_eq!(ui.field_selection().as_deref(), Some("hello world"));
 }
 
-/// Space and Esc go to the field's own handlers when it sets them (`on_space`, `on_escape`:
-/// Quick Look over the list under a search field), set on the field or a box around it; a
-/// field without them types the space and leaves Esc to the panel.
+/// Space goes to the field's own handler when it sets one (`on_space`: Quick Look over the
+/// list under a search field), set on the field or a box around it; a field without it types
+/// the space.
 #[test]
-fn space_and_escape_go_where_the_field_says() {
+fn space_goes_where_the_field_says() {
     let s = S::default();
     let wrapped = |on: bool| {
         let r = kestrel_ui::row().child(view(&s));
         if on {
             r.on_space(|s: &mut S| s.text = "space".into())
-                .on_escape(|s: &mut S| s.text = "escape".into())
         } else {
             r
         }
@@ -102,11 +103,9 @@ fn space_and_escape_go_where_the_field_says() {
     let mut ui: Ui<S> = Ui::new();
     let _ = ui.commit(&wrapped(false), 300.0, 40.0);
     assert!(ui.focus_field());
-    assert!(ui.field_space().is_none() && ui.field_escape().is_none());
+    assert!(ui.field_space().is_none());
     let _ = ui.commit(&wrapped(true), 300.0, 40.0);
     let mut out = S::default();
     ui.field_space().expect("Space is the field's")(&mut out);
     assert_eq!(out.text, "space");
-    ui.field_escape().expect("Esc is the field's")(&mut out);
-    assert_eq!(out.text, "escape");
 }

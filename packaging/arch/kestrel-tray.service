@@ -14,7 +14,13 @@ StartLimitIntervalSec=0
 Type=simple
 ExecStart=/usr/bin/kestrel tray
 Restart=always
-RestartSec=1
+# Back at once after a crash, slowing to 5 s if it keeps ending (as kestrel.service).
+RestartSec=100ms
+RestartSteps=5
+RestartMaxDelaySec=5s
+# A freeze restarts it too: its loop pings every 10 s (src/watchdog.rs).
+WatchdogSec=20
+NotifyAccess=main
 Slice=session.slice
 MemoryLow=8M
 

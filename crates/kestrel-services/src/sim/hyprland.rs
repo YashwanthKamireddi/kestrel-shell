@@ -278,6 +278,12 @@ impl Run {
                         let r = self.w.recorder.map(|p| (p, "/tmp/r.mp4".to_string(), None));
                         next.extend(self.t.recorder_found(r));
                     }
+                    Do::FindLayout => {
+                        let l = Some(self.w.layout.to_string());
+                        next.extend(self.t.layout_found(l));
+                    }
+                    // The world has no key-binding modes, configuration or layers.
+                    Do::FindSubmapExit(_) | Do::FindConfigErrors | Do::KeepLayerRules => {}
                 }
             }
             todo = next;

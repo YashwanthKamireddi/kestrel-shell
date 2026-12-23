@@ -1,5 +1,6 @@
 //! The render thread's own way onto the screen: a `wl_surface` it alone commits, paced by
-//! frame callbacks on its own event queue, drawn into three shared-memory buffers.
+//! frame callbacks on its own event queue, drawn on the GPU (EGL) or, for the screen tests and
+//! the moments before the GPU is up, into three shared-memory buffers.
 //!
 //! wayland-client allows several event queues on one connection. This one carries only what
 //! the render thread needs (frame callbacks, buffer releases, `wl_shm`), so a logic thread
@@ -25,9 +26,6 @@ use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
 };
 
-use wayland_protocols::wp::alpha_modifier::v1::client::{
-    wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1, wp_alpha_modifier_v1::WpAlphaModifierV1,
-};
 use wayland_protocols::wp::color_management::v1::client::{
     wp_color_management_surface_feedback_v1::{self, WpColorManagementSurfaceFeedbackV1},
     wp_color_management_surface_v1::WpColorManagementSurfaceV1,
@@ -42,17 +40,58 @@ use wayland_protocols::wp::presentation_time::client::{
     wp_presentation_feedback::{self, WpPresentationFeedback},
 };
 
+use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
+
 use crate::geom::Px;
 use crate::thread::{Frame, FrameClock, Sink};
 
-/// Three buffers: drawing never waits for the compositor to release the one on screen (the
-/// same reason as the vendored softbuffer's third buffer).
+/// Three shared-memory buffers for a surface drawn on the CPU: drawing never waits for the
+/// compositor to release the one on screen (the same reason as the vendored softbuffer's third
+/// buffer). A surface on the GPU has none.
 const BUFFERS: usize = 3;
+
+/// A still surface's shared-memory buffers ([`Target::still`]): one on screen, one to draw the
+/// next picture into while the compositor still holds it. A still changes seldom; three
+/// full-screen buffers for the wallpaper held 25 MB, a third of it never used.
+const STILL_BUFFERS: usize = 2;
+
+/// A surface's shared-memory buffers at `width` × `height`. None can be made (no shm global,
+/// no file descriptors or memory left): the process ends with the error, to be started again
+/// (QA 2026-12-05: a failure kept the old size, the next frame copied past the buffer's end
+/// and panicked; or no buffers at all froze the surface, retrying once a second, unsaid).
+fn shm_buffers(
+    shm: Option<&wl_shm::WlShm>,
+    width: u32,
+    height: u32,
+    count: usize,
+    qh: &QueueHandle<Events>,
+) -> Vec<Buffer> {
+    let Some(shm) = shm else {
+        log::error!("the compositor has no wl_shm; ending, to be started again");
+        std::process::exit(1);
+    };
+    match (0..count)
+        .map(|_| Buffer::new(shm, width, height, qh))
+        .collect::<std::io::Result<Vec<_>>>()
+    {
+        Ok(b) => b,
+        Err(e) => {
+            log::error!("{width}x{height} shared-memory buffers: {e}; ending, to be started again");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// GPU frames failing in a row on one surface before kestrel ends with the error.
+const GL_FAILURES: u32 = 3;
 
 /// How long a frame callback is waited for. A surface the compositor does not show (another
 /// workspace, a closed output) gets none; past this the render thread draws anyway, so it
 /// never hangs, at one frame a second at most.
-const FRAME_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const FRAME_WAIT: Duration = Duration::from_secs(1);
 
 /// What this queue's events change.
 #[derive(Default)]
@@ -64,8 +103,6 @@ struct Events {
     effects: Option<ExtBackgroundEffectManagerV1>,
     /// It said it can blur.
     can_blur: bool,
-    /// The compositor's surface opacity (`wp-alpha-modifier-v1`), if it has it.
-    alpha: Option<WpAlphaModifierV1>,
     frame_done: bool,
     /// The compositor's presentation feedback (`wp_presentation`), if it has it, and the clock
     /// its times are on.
@@ -82,6 +119,14 @@ struct Events {
     info: DescriptionInfo,
     /// The compositor prefers another description for the surface (its output changed).
     preferred_changed: bool,
+    /// Watched frames answered (`Frame::watch`, `Sink::lit`): each one's number and when it
+    /// lit (none: discarded).
+    lit: Vec<(u64, Option<Instant>)>,
+    /// One-colour buffers made by the compositor (`wp-single-pixel-buffer-v1`) and the scaling
+    /// of a buffer to the surface's size (`wp-viewporter`): a still that shows nothing is a
+    /// transparent pixel stretched over it, with no memory of its own ([`Target::show`]).
+    single_pixel: Option<WpSinglePixelBufferManagerV1>,
+    viewporter: Option<WpViewporter>,
 }
 
 /// What a compositor's colour manager takes (its `supported_*` events).
@@ -155,14 +200,17 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Events {
                 "ext_background_effect_manager_v1" if state.effects.is_none() => {
                     state.effects = Some(registry.bind(name, 1, qh, ()));
                 }
-                "wp_alpha_modifier_v1" if state.alpha.is_none() => {
-                    state.alpha = Some(registry.bind(name, 1, qh, ()));
-                }
                 "wp_color_manager_v1" if state.cm.is_none() => {
                     state.cm = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wp_presentation" if state.presentation.is_none() => {
                     state.presentation = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_single_pixel_buffer_manager_v1" if state.single_pixel.is_none() => {
+                    state.single_pixel = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_viewporter" if state.viewporter.is_none() => {
+                    state.viewporter = Some(registry.bind(name, 1, qh, ()));
                 }
                 _ => {}
             }
@@ -190,9 +238,11 @@ impl Dispatch<ExtBackgroundEffectManagerV1, ()> for Events {
 wayland_client::delegate_noop!(Events: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(Events: ignore wl_region::WlRegion);
 wayland_client::delegate_noop!(Events: ignore ExtBackgroundEffectSurfaceV1);
-wayland_client::delegate_noop!(Events: ignore WpAlphaModifierV1);
 wayland_client::delegate_noop!(Events: ignore WpColorManagementSurfaceV1);
 wayland_client::delegate_noop!(Events: ignore WpImageDescriptionCreatorParamsV1);
+wayland_client::delegate_noop!(Events: ignore WpSinglePixelBufferManagerV1);
+wayland_client::delegate_noop!(Events: ignore WpViewporter);
+wayland_client::delegate_noop!(Events: ignore WpViewport);
 
 impl Dispatch<WpColorManagerV1, ()> for Events {
     fn event(
@@ -292,7 +342,6 @@ impl Dispatch<WpImageDescriptionInfoV1, ()> for Events {
         }
     }
 }
-wayland_client::delegate_noop!(Events: ignore WpAlphaModifierSurfaceV1);
 
 impl Dispatch<wl_shm::WlShm, ()> for Events {
     fn event(
@@ -384,6 +433,34 @@ impl Dispatch<WpPresentationFeedback, ()> for Events {
                     refresh: (refresh > 0).then(|| Duration::from_nanos(u64::from(refresh))),
                 });
             }
+        }
+    }
+}
+
+/// A watched frame's feedback (`Frame::watch`): its number, answered in `Events::lit`.
+impl Dispatch<WpPresentationFeedback, u64> for Events {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        seq: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                ..
+            } => {
+                let shown =
+                    Duration::new((u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo), tv_nsec);
+                let at = state.clock.and_then(|c| on_our_clock(c, shown));
+                state.lit.push((*seq, at));
+            }
+            wp_presentation_feedback::Event::Discarded => state.lit.push((*seq, None)),
+            _ => {}
         }
     }
 }
@@ -513,8 +590,6 @@ pub struct Target {
     /// This surface's blur object (its only one: a second is a protocol error), made at the
     /// first frame.
     blur: Option<ExtBackgroundEffectSurfaceV1>,
-    /// Its opacity object while it is drawn see-through (`set_alpha`; its only one, as blur).
-    alpha: Option<WpAlphaModifierSurfaceV1>,
     /// The blur region last sent (`None`: none sent yet; the first frame always sends one, as
     /// an empty region means "blur nothing" where no region would let a compositor rule blur
     /// the whole surface).
@@ -523,17 +598,32 @@ pub struct Target {
     /// then (made again if the GPU fails).
     gl: Option<Box<crate::gpu::GlSurface>>,
     /// The GPU cannot draw this surface: the CPU does, for good.
-    cpu_only: bool,
+    /// GPU frames failed in a row (`GL_FAILURES` of them end kestrel).
+    gl_failures: u32,
     /// Its colour management objects (`screen`, `describe_hdr`), made when first needed.
     feedback: Option<WpColorManagementSurfaceFeedbackV1>,
     colour: Option<WpColorManagementSurfaceV1>,
     /// Raised when its render thread is told to stop: every wait for the compositor ends at
     /// once (`split` makes it).
     stop: Option<Arc<Stop>>,
+    /// Sets the surface's role's place ([`Target::placed`]).
+    placer: Option<Placer>,
+    /// It shows still pictures ([`Target::still`]): two buffers, and nothing at all shown as a
+    /// stretched transparent pixel.
+    still: bool,
+    /// The surface's scaling ([`Target::show`] of nothing), made when first needed: a surface
+    /// may have only one.
+    viewport: Option<WpViewport>,
+    /// The transparent pixel shown for nothing, and whether it is on screen now.
+    blank: Option<(wl_buffer::WlBuffer, bool)>,
     /// Keeps the surface alive while this target draws it ([`Target::leased`]). Last, so it is
     /// let go after everything above that uses the surface.
     lease: Option<Box<dyn std::any::Any + Send>>,
 }
+
+/// Sets a surface's role's place ([`crate::Place`]: a layer surface's size and margins) without
+/// committing it.
+pub type Placer = Box<dyn Fn(crate::Place) + Send>;
 
 /// The globals a target needs, for one connection: bound once, on a queue kept for the
 /// connection's life. Each target used to make its own registry and bind them on its own queue;
@@ -546,11 +636,12 @@ struct Globals {
     compositor: Option<wl_compositor::WlCompositor>,
     effects: Option<ExtBackgroundEffectManagerV1>,
     can_blur: bool,
-    alpha: Option<WpAlphaModifierV1>,
     cm: Option<WpColorManagerV1>,
     cm_can: CmSupport,
     presentation: Option<WpPresentation>,
     clock: Option<u32>,
+    single_pixel: Option<WpSinglePixelBufferManagerV1>,
+    viewporter: Option<WpViewporter>,
 }
 
 /// Binds the connection's globals (and with `gpu`, starts the GPU's root) on a thread of their
@@ -601,11 +692,12 @@ fn globals(conn: &Connection) -> std::io::Result<Globals> {
         compositor: events.compositor,
         effects: events.effects,
         can_blur: events.can_blur,
-        alpha: events.alpha,
         cm: events.cm,
         cm_can: events.cm_can,
         presentation: events.presentation,
         clock: events.clock,
+        single_pixel: events.single_pixel,
+        viewporter: events.viewporter,
     };
     if g.cm.is_some() {
         log::info!("colour management: the compositor takes {:?}", g.cm_can);
@@ -634,7 +726,6 @@ impl Target {
             compositor: g.compositor.clone(),
             effects: g.effects.clone(),
             can_blur: g.can_blur,
-            alpha: g.alpha.clone(),
             frame_done: false,
             presentation: g.presentation.clone(),
             clock: g.clock,
@@ -644,13 +735,13 @@ impl Target {
             described: None,
             info: DescriptionInfo::default(),
             preferred_changed: false,
+            lit: Vec::new(),
+            single_pixel: g.single_pixel.clone(),
+            viewporter: g.viewporter.clone(),
         };
-        let Some(shm) = events.shm.clone() else {
+        if events.shm.is_none() {
             return Err(std::io::Error::other("no wl_shm"));
-        };
-        let buffers = (0..BUFFERS)
-            .map(|_| Buffer::new(&shm, width, height, &qh))
-            .collect::<std::io::Result<Vec<_>>>()?;
+        }
         Ok(Target {
             conn: conn.clone(),
             queue,
@@ -659,7 +750,11 @@ impl Target {
             surface,
             width,
             height,
-            buffers,
+            // Made when the CPU first draws (`present`, `show`), on the thread that draws: a
+            // surface the GPU draws from its first frame (a panel opening) never has any. Made
+            // here, three memfds, maps and shm pools (in the compositor too) were made on the
+            // UI thread for every opening and let go at its first frame.
+            buffers: Vec::new(),
             history: Vec::with_capacity(BUFFERS),
             unshown: Vec::new(),
             waiting: false,
@@ -667,15 +762,26 @@ impl Target {
             starved: false,
             owns_blur: false,
             blur: None,
-            alpha: None,
             blurred: None,
             gl: None,
-            cpu_only: false,
+            gl_failures: 0,
             feedback: None,
             colour: None,
             stop: None,
+            placer: None,
+            still: false,
+            viewport: None,
+            blank: None,
             lease: None,
         })
+    }
+
+    /// How this target's surface is placed (`Sink::place`): a layer surface's size and margins,
+    /// set with the frame drawn for them.
+    #[must_use]
+    pub fn placed(mut self, placer: Placer) -> Target {
+        self.placer = Some(placer);
+        self
     }
 
     /// Holds `lease` for as long as this target lives: whoever destroys the surface waits for
@@ -683,6 +789,15 @@ impl Target {
     #[must_use]
     pub fn leased(mut self, lease: impl Send + 'static) -> Target {
         self.lease = Some(Box::new(lease));
+        self
+    }
+
+    /// This target shows still pictures (the wallpaper, the frame's strips, the space
+    /// reservations, the click catcher: [`Target::show`]), never frames: two buffers, and a
+    /// surface that shows nothing costs none (`STILL_BUFFERS`, `blank`).
+    #[must_use]
+    pub fn still(mut self) -> Target {
+        self.still = true;
         self
     }
 
@@ -828,7 +943,7 @@ impl Target {
             self.cpu_again();
             return true;
         }
-        if self.cpu_only || !crate::gpu::enabled() {
+        if !crate::gpu::enabled() {
             return true;
         }
         match crate::gpu::GlSurface::make(&self.surface, self.width, self.height) {
@@ -840,11 +955,12 @@ impl Target {
                 self.starved = false;
                 false
             }
+            // The GPU is still starting (its root, once, ~0.4 s at start): the CPU's frames
+            // until then, the one time it draws outside the screen tests.
             crate::gpu::Made::NotYet => true,
-            crate::gpu::Made::Never => {
-                self.cpu_only = true;
-                true
-            }
+            // No CPU drawing in its place (a call, 2026-12-05): kestrel ends with the error
+            // and systemd starts it again.
+            crate::gpu::Made::Never => crate::gpu::fatal("the GPU can't draw this surface"),
         }
     }
 
@@ -853,39 +969,65 @@ impl Target {
     fn present_gl(&mut self, frame: &Frame<'_>) -> bool {
         self.blur_region(crate::blur::region(frame.draw_list));
         self.surface.frame(&self.qh, ());
+        self.watch(frame.watch);
         let Some(gl) = self.gl.as_mut() else {
             return false;
         };
         match gl.present(frame) {
             Ok(()) => {
                 self.waiting = true;
+                self.gl_failures = 0;
                 let _ = self.conn.flush();
                 true
             }
-            // The GPU was reset: the CPU draws until a new root is ready (`pixels` asks for
-            // one at every frame meanwhile), then the surface moves back as it did at start.
-            Err(crate::gpu::Failed::Reset) => {
-                self.gl = None;
-                self.cpu_again();
-                false
-            }
+            // The GPU was reset: kestrel starts again on a fresh GPU state (it drew on the CPU
+            // until a new root was made: a fallback, gone by a call, 2026-12-05).
+            Err(crate::gpu::Failed::Reset) => crate::gpu::fatal("the GPU was reset"),
+            // This surface's GPU state is made again at its next frame; failing every time,
+            // kestrel ends with the error (it stayed on the CPU for good before).
             Err(crate::gpu::Failed::Other(e)) => {
-                log::warn!("gpu: this surface goes back to the CPU: {e}");
+                self.gl_failures += 1;
+                if self.gl_failures >= GL_FAILURES {
+                    crate::gpu::fatal(&format!(
+                        "a surface failed on the GPU {GL_FAILURES} times: {e}"
+                    ));
+                }
+                log::error!("gpu: a surface's frame failed ({e}); its GPU state is made again");
                 self.gl = None;
-                self.cpu_only = true;
-                self.cpu_again();
                 false
             }
         }
     }
 
-    /// Shared-memory buffers again, for the CPU's frames after the GPU's.
-    fn cpu_again(&mut self) {
-        if let Some(shm) = self.events.shm.clone() {
-            self.buffers = (0..BUFFERS)
-                .filter_map(|_| Buffer::new(&shm, self.width, self.height, &self.qh).ok())
-                .collect();
+    /// Asks when the commit about to be made reaches the screen, answered as `seq`
+    /// (`Events::lit`).
+    fn watch(&self, seq: Option<u64>) {
+        if let (Some(seq), Some(p)) = (seq, &self.events.presentation) {
+            p.feedback(&self.surface, &self.qh, seq);
         }
+    }
+
+    /// Whether it can say when a frame lit: the compositor has presentation feedback, on this
+    /// process's clock (`on_our_clock`).
+    fn can_watch(&self) -> bool {
+        self.events.presentation.is_some() && self.events.clock == Some(1)
+    }
+
+    /// Shared-memory buffers again, for the CPU's frames after the GPU's.
+    /// How many shared-memory buffers it draws into (`BUFFERS`, `STILL_BUFFERS`).
+    fn buffer_count(&self) -> usize {
+        if self.still { STILL_BUFFERS } else { BUFFERS }
+    }
+
+    fn cpu_again(&mut self) {
+        let n = self.buffer_count();
+        self.buffers = shm_buffers(
+            self.events.shm.as_ref(),
+            self.width,
+            self.height,
+            n,
+            &self.qh,
+        );
         self.history.clear();
         self.starved = false;
     }
@@ -896,6 +1038,8 @@ impl Target {
         if self.gl.is_some() {
             return self.present_gl(&frame);
         }
+        // The CPU's first frame on this surface (`Target::new`).
+        self.ensure_buffers();
         // This frame's damage, with that of frames drawn but never shown.
         let mut damage = std::mem::take(&mut self.unshown);
         damage.extend_from_slice(frame.damage);
@@ -945,7 +1089,8 @@ impl Target {
             surface.damage_buffer(d.x0, d.y0, d.x1 - d.x0, d.y1 - d.y0);
         }
         surface.frame(&self.qh, ());
-        surface.commit();
+        self.watch(frame.watch);
+        self.surface.commit();
         self.waiting = true;
         let _ = self.conn.flush();
         true
@@ -1070,15 +1215,25 @@ impl Target {
     /// Describes what is drawn as the HDR clip it is (PQ with `meta`'s HDR10 metadata, or
     /// HLG; BT.2020 primaries), so the compositor shows it as it is on an HDR screen; false:
     /// it cannot be (the compositor does not take that transfer). The next commit applies it.
-    pub(crate) fn describe_hdr(&mut self, meta: &Hdr10) -> bool {
+    pub(crate) fn describe_hdr(&mut self, meta: &Hdr10) -> Result<(), String> {
         use wp_color_manager_v1::{Primaries, RenderIntent, TransferFunction};
         let c = self.events.cm_can;
         let Some(cm) = self.events.cm.clone() else {
-            return false;
+            return Err("the compositor has no colour management (wp_color_manager_v1)".into());
         };
-        let tf_ok = if meta.hlg { c.hlg } else { c.pq };
-        if !(c.parametric && tf_ok && c.bt2020 && c.perceptual) {
-            return false;
+        // Which part is missing is said (the journal claimed an SDR screen: QA 2026-12-05).
+        let missing: Vec<&str> = [
+            (!c.parametric, "parametric descriptions"),
+            (meta.hlg && !c.hlg, "the HLG transfer"),
+            (!meta.hlg && !c.pq, "the PQ transfer"),
+            (!c.bt2020, "BT.2020 primaries"),
+            (!c.perceptual, "the perceptual intent"),
+        ]
+        .into_iter()
+        .filter_map(|(gone, what)| gone.then_some(what))
+        .collect();
+        if !missing.is_empty() {
+            return Err(format!("the compositor has no {}", missing.join(", ")));
         }
         let params = cm.create_parametric_creator(&self.qh, ());
         params.set_tf_named(if meta.hlg {
@@ -1120,7 +1275,10 @@ impl Target {
         }
         if self.events.described != Some(true) {
             desc.destroy();
-            return false;
+            return Err(match self.events.described {
+                Some(_) => "the compositor refused the clip's description".into(),
+                None => "the compositor did not answer the clip's description".into(),
+            });
         }
         let qh = self.qh.clone();
         let surface = self
@@ -1128,7 +1286,7 @@ impl Target {
             .get_or_insert_with(|| cm.get_surface(&self.surface, &qh, ()));
         surface.set_image_description(&desc, RenderIntent::Perceptual);
         desc.destroy();
-        true
+        Ok(())
     }
 
     /// What is drawn is the default (sRGB) again.
@@ -1145,7 +1303,7 @@ impl Target {
         self.starved = false;
     }
 
-    /// Shared-memory buffers again, if they were let go (a still picture to show).
+    /// Shared-memory buffers, if there are none (never made, or let go for the GPU's).
     pub(crate) fn ensure_buffers(&mut self) {
         if self.buffers.is_empty() {
             self.cpu_again();
@@ -1154,6 +1312,13 @@ impl Target {
 }
 
 impl Target {
+    /// The blur region of a target that shows still pictures ([`Target::show`]), in whole
+    /// pixels of the surface: applied with the next picture shown, as a frame's goes with its
+    /// frame. Only on a target made [`Target::with_blur`].
+    pub fn set_blur(&mut self, region: Vec<Px>) {
+        self.blur_region(region);
+    }
+
     /// Sends `region` as the surface's blur region if it changed; the next commit applies it.
     fn blur_region(&mut self, region: Vec<Px>) {
         if !self.owns_blur || self.blurred.as_ref() == Some(&region) {
@@ -1256,6 +1421,17 @@ impl Target {
     /// transparent (its pages are not even made until touched), for a surface that only takes
     /// input or only reserves space. False when no buffer is free.
     pub fn show(&mut self, picture: Option<&tiny_skia::Pixmap>) -> bool {
+        if picture.is_none() && self.show_blank() {
+            return true;
+        }
+        // A picture after nothing: the surface takes the buffer's own size again.
+        if let Some((_, on)) = self.blank.as_mut().filter(|(_, on)| *on) {
+            *on = false;
+            if let Some(v) = &self.viewport {
+                v.set_destination(-1, -1);
+            }
+        }
+        self.ensure_buffers();
         self.dispatch(Duration::ZERO);
         let Some(i) = self
             .buffers
@@ -1292,30 +1468,41 @@ impl Target {
         true
     }
 
-    /// Draws the whole surface at `opacity` (0 to 1), blended by the compositor on its GPU
-    /// (`wp-alpha-modifier-v1`): nothing is redrawn here, so a still picture can fade in or
-    /// out for the cost of a commit a frame. Committed now (`commit`), or with the next
-    /// picture shown. At 1 the opacity object goes (opaque is the surface's own state). False
-    /// when the compositor cannot.
-    pub fn set_alpha(&mut self, opacity: f32, commit: bool) -> bool {
-        let Some(manager) = self.events.alpha.as_ref() else {
+    /// A still showing nothing ([`Target::still`]): the compositor's transparent pixel, stretched
+    /// to the surface's size, and its shared-memory buffers let go once it is on screen (a
+    /// full-screen click catcher held three of 8 MB for nothing). False where the compositor
+    /// has neither protocol: the caller shows an empty buffer as before.
+    fn show_blank(&mut self) -> bool {
+        if !self.still {
+            return false;
+        }
+        let (Some(pixels), Some(viewporter)) = (&self.events.single_pixel, &self.events.viewporter)
+        else {
             return false;
         };
-        if opacity >= 1.0 {
-            if let Some(a) = self.alpha.take() {
-                // Its removal takes effect with the next commit: the surface opaque again.
-                a.destroy();
-            }
-        } else {
-            let a = self
-                .alpha
-                .get_or_insert_with(|| manager.get_surface(&self.surface, &self.qh, ()));
-            a.set_multiplier((opacity.clamp(0.0, 1.0) as f64 * f64::from(u32::MAX)) as u32);
-        }
-        if commit {
-            self.surface.commit();
-            let _ = self.conn.flush();
-        }
+        let viewport = self
+            .viewport
+            .get_or_insert_with(|| viewporter.get_viewport(&self.surface, &self.qh, ()));
+        viewport.set_destination(self.width as i32, self.height as i32);
+        let (buffer, on) = self.blank.get_or_insert_with(|| {
+            let buffer = pixels.create_u32_rgba_buffer(
+                0,
+                0,
+                0,
+                0,
+                &self.qh,
+                Arc::new(AtomicBool::new(true)),
+            );
+            (buffer, false)
+        });
+        *on = true;
+        self.surface.attach(Some(buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        self.surface.commit();
+        let _ = self.conn.flush();
+        // Nothing shown from them again until a picture: made anew then.
+        self.buffers.clear();
+        self.history.clear();
         true
     }
 
@@ -1328,19 +1515,17 @@ impl Target {
             self.height = height;
             return;
         }
-        let Some(shm) = self.events.shm.clone() else {
+        // None made yet: made at the new size when the CPU first draws.
+        if self.buffers.is_empty() {
+            self.width = width;
+            self.height = height;
+            self.history.clear();
+            self.starved = false;
             return;
-        };
-        let Ok(buffers) = (0..BUFFERS)
-            .map(|_| Buffer::new(&shm, width, height, &self.qh))
-            .collect::<std::io::Result<Vec<_>>>()
-        else {
-            return;
-        };
-        for b in &self.buffers {
-            b.buffer.destroy();
         }
-        self.buffers = buffers;
+        // The old buffers go with their `Drop` (destroyed twice before); new ones or the error.
+        let n = self.buffer_count();
+        self.buffers = shm_buffers(self.events.shm.as_ref(), width, height, n, &self.qh);
         self.width = width;
         self.height = height;
         self.history.clear();
@@ -1361,10 +1546,26 @@ impl Sink for TargetSink {
         lock(&self.0).resize(width, height);
     }
 
+    fn can_watch(&mut self) -> bool {
+        lock(&self.0).can_watch()
+    }
+
+    fn lit(&mut self, out: &mut Vec<(u64, Option<Instant>)>) {
+        let mut t = lock(&self.0);
+        t.dispatch(Duration::ZERO);
+        out.append(&mut t.events.lit);
+    }
+
     fn commit(&mut self) {
         let t = lock(&self.0);
         t.surface.commit();
         let _ = t.conn.flush();
+    }
+
+    fn place(&mut self, place: crate::Place) {
+        if let Some(p) = &lock(&self.0).placer {
+            p(place);
+        }
     }
 
     fn touch(&mut self) {

@@ -5,7 +5,9 @@
 //!
 //! Fonts: the shell registers its own once ([`register_fonts`]). Each thread that shapes text
 //! (the render thread drawing, the logic thread measuring) has its own `FontSystem` holding only
-//! those fonts, so neither ever waits on the other; the font bytes are shared, not copied.
+//! those fonts, so neither ever waits on the other; the font bytes are shared, not copied. What
+//! they shape is shared too (`SHAPES`): a label laid out by the logic thread is drawn from the
+//! same shape.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -28,8 +30,11 @@ pub fn register_fonts(fonts: &[&'static [u8]], family: &str) {
     let _ = FAMILY.set(family.to_string());
     // The system's fonts indexed on a thread of their own from now: ~11-45 ms of reading font
     // files that held up the first bar's layout on the UI thread (the journal's `Configured`
-    // at every start). Whoever needs it first waits only for what is left.
-    let _ = std::thread::Builder::new()
+    // at every start). Whoever needs it first waits only for what is left. A thread that can't
+    // be made at start ends the process with the error (systemd starts it again): unsaid, the
+    // fonts were never ready, a waiter blocked for good and text in other scripts never got a
+    // font (QA 2026-12-05).
+    let made = std::thread::Builder::new()
         .name("kestrel-fonts".into())
         .spawn(|| {
             let full = Arc::new(full_database());
@@ -43,6 +48,10 @@ pub fn register_fonts(fonts: &[&'static [u8]], family: &str) {
                 ready.notify_all();
             }
         });
+    if let Err(e) = made {
+        log::error!("fonts: the thread indexing the system's fonts not created: {e}; ending");
+        std::process::exit(1);
+    }
 }
 
 /// The system's fonts joined the shell's (`GENERATION` 1): each thread's font system starts over
@@ -108,12 +117,14 @@ fn full_database() -> cosmic_text::fontdb::Database {
     db
 }
 
-/// The fonts a new font system starts from: all of them once indexed, the shell's own before.
-fn font_system() -> FontSystem {
-    let db = FULL
-        .lock()
-        .ok()
-        .and_then(|f| f.clone())
+/// The fonts a new font system of font set `set` starts from: all of them once indexed (set 1),
+/// the shell's own before. Chosen by the set, never by whether `FULL` is filled yet: every
+/// thread's system of one set is a copy of the same database, so a font id names the same face
+/// on every thread, and a run shaped on one thread can be drawn on another (`SHAPES`).
+fn font_system(set: u64) -> FontSystem {
+    let db = (set >= 1)
+        .then(|| FULL.lock().ok().and_then(|f| f.clone()))
+        .flatten()
         .unwrap_or_else(own_database);
     FontSystem::new_with_locale_and_db("en-US".into(), (*db).clone())
 }
@@ -139,9 +150,15 @@ fn renewed() -> bool {
     true
 }
 
-/// Memory is short: this thread's measured sizes go (measured again as text is laid out).
+/// Memory is short: this thread's measured sizes and the shaped runs kept for every thread go
+/// (measured and shaped again as text is laid out and drawn).
 pub fn forget_sizes() {
     SIZES.with(|m| *m.borrow_mut() = HashMap::new());
+    let mut s = shapes();
+    *s = Shapes {
+        fonts: s.fonts,
+        ..Shapes::default()
+    };
 }
 
 /// Whether any font is registered: cosmic-text panics shaping with an empty font database,
@@ -150,12 +167,107 @@ fn have_fonts() -> bool {
     FONTS.get().is_some_and(|f| !f.is_empty())
 }
 
-fn with_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
+/// `f` with this thread's font system and the font set it is from.
+fn with_system<R>(f: impl FnOnce(&mut FontSystem, u64) -> R) -> R {
     renewed();
+    let set = SEEN.get();
     SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
-        f(s.get_or_insert_with(font_system))
+        f(s.get_or_insert_with(|| font_system(set)), set)
     })
+}
+
+/// A run shaped and laid out: what measuring and drawing both read.
+pub(crate) struct Shaped {
+    buffer: Buffer,
+}
+
+/// Runs shaped so far, by what they are (`Key`), for every thread: the logic thread shapes each
+/// label to lay it out, and the render thread drawing that label takes the same shape instead
+/// of shaping it again (a panel's first frame shaped all its text anew: 4-5 ms for a hundred
+/// labels on a thread whose fonts were loaded, 10 ms on a new one; measured 2026-12-02). The
+/// idea of iced's one process-wide font system (`graphics/src/text.rs`), without one lock
+/// around all shaping: the lock is held to look up and insert, never to shape.
+///
+/// Bounded in two generations (a cheap least-recently-used): runs go into `new`; one found in
+/// `old` moves to `new`; when `new` holds `SHAPES_KEPT`, it becomes `old` and the previous
+/// `old` goes. At most twice `SHAPES_KEPT` shapes.
+#[derive(Default)]
+struct Shapes {
+    /// The font set they were shaped with (`GENERATION`): font ids are only good within one.
+    fonts: u64,
+    new: HashMap<Key, Arc<Shaped>>,
+    old: HashMap<Key, Arc<Shaped>>,
+}
+
+const SHAPES_KEPT: usize = 512;
+
+/// Runs longer than this (bytes) are shaped where they are needed and not kept: a
+/// notification's body is rarely drawn twice, and its shape is large.
+const SHAPE_LONGEST: usize = 256;
+
+static SHAPES: std::sync::LazyLock<std::sync::Mutex<Shapes>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl Shapes {
+    fn get(&mut self, key: &Key, fonts: u64) -> Option<Arc<Shaped>> {
+        if self.fonts != fonts {
+            return None;
+        }
+        if let Some(s) = self.new.get(key) {
+            return Some(s.clone());
+        }
+        let s = self.old.remove(key)?;
+        self.put(key.clone(), s.clone());
+        Some(s)
+    }
+
+    fn put(&mut self, key: Key, shaped: Arc<Shaped>) {
+        if self.new.len() >= SHAPES_KEPT {
+            self.old = std::mem::take(&mut self.new);
+        }
+        self.new.insert(key, shaped);
+    }
+
+    fn insert(&mut self, key: Key, shaped: Arc<Shaped>, fonts: u64) {
+        if self.fonts != fonts {
+            // A thread still on the old font set keeps its shape to itself; a newer set
+            // replaces the old set's shapes.
+            if fonts < self.fonts {
+                return;
+            }
+            *self = Shapes {
+                fonts,
+                ..Shapes::default()
+            };
+        }
+        self.put(key, shaped);
+    }
+}
+
+fn shapes() -> std::sync::MutexGuard<'static, Shapes> {
+    SHAPES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `run` shaped with `fs` (this thread's system, of font set `fonts`): the shape kept for every
+/// thread if there is one, else shaped here and kept.
+fn shaped(run: &TextRun, fs: &mut FontSystem, fonts: u64) -> Arc<Shaped> {
+    if run.text.len() > SHAPE_LONGEST {
+        return Arc::new(Shaped {
+            buffer: run.shape(fs),
+        });
+    }
+    let key = Key::of(run);
+    if let Some(s) = shapes().get(&key, fonts) {
+        return s;
+    }
+    let s = Arc::new(Shaped {
+        buffer: run.shape(fs),
+    });
+    shapes().insert(key, s.clone(), fonts);
+    s
 }
 
 /// A run of text: what it says and how it is set. Its colour is the layer's fill. One line,
@@ -179,6 +291,9 @@ pub struct TextRun {
     /// Tracking: space added after every character, in ems (negative: tighter). Optical
     /// tracking, as Apple's system font sets it per size (bigger text tighter); 0 unless set.
     pub tracking: f32,
+    /// One line cut at its end with "…" when its box is narrower than it (`cut`), and willing
+    /// to be laid out that narrow: a row's title or detail stays inside the row, however long.
+    pub truncate: bool,
 }
 
 impl TextRun {
@@ -192,7 +307,15 @@ impl TextRun {
             leading: None,
             tabular: false,
             tracking: 0.0,
+            truncate: false,
         }
+    }
+
+    /// Cut with "…" to the width it is laid out at (see `truncate`).
+    #[must_use]
+    pub fn truncated(mut self) -> TextRun {
+        self.truncate = true;
+        self
     }
 
     /// With `em` of tracking after every character (see `tracking`).
@@ -237,11 +360,20 @@ impl TextRun {
         if self.tracking != 0.0 {
             attrs = attrs.letter_spacing(self.tracking);
         }
-        buffer.set_size(fs, self.wrap, None);
+        buffer.set_size(self.wrap, None);
         if self.wrap.is_some() {
-            buffer.set_wrap(fs, cosmic_text::Wrap::WordOrGlyph);
+            buffer.set_wrap(cosmic_text::Wrap::WordOrGlyph);
         }
-        buffer.set_text(fs, &self.text, &attrs, Shaping::Advanced, None);
+        // A run that is not wrapped is one line, whatever it was handed: a line break in it
+        // (a browser's title that is a whole post, a window title, a device's name) is a space,
+        // so it never spills out of its row over what is above and below it (a screenshot
+        // 2026-12-17). Each break is one byte, as its space is: a cut's positions still match.
+        if self.wrap.is_none() && self.text.contains(['\n', '\r', '\t']) {
+            let one = self.text.replace(['\n', '\r', '\t'], " ");
+            buffer.set_text(&one, &attrs, Shaping::Advanced, None);
+        } else {
+            buffer.set_text(&self.text, &attrs, Shaping::Advanced, None);
+        }
         buffer.shape_until_scroll(fs, false);
         buffer
     }
@@ -262,8 +394,9 @@ pub fn measure(run: &TextRun) -> (f32, f32) {
     if let Some(hit) = SIZES.with(|m| m.borrow().get(&key).copied()) {
         return hit;
     }
-    let size = with_system(|fs| {
-        let buffer = run.shape(fs);
+    let size = with_system(|fs, fonts| {
+        let shaped = shaped(run, fs, fonts);
+        let buffer = &shaped.buffer;
         // Tracking follows every character, the last one too: a line's ink ends one tracking
         // before its advance does (CSS's trailing letter-spacing), so that one is not counted
         // and centred text stays centred.
@@ -287,6 +420,53 @@ pub fn measure(run: &TextRun) -> (f32, f32) {
         m.insert(key, size);
     });
     size
+}
+
+/// `run` cut at its end with "…" to fit `width` (Core Text's tail truncation, CSS's
+/// `text-overflow: ellipsis`), or `None` when it fits as it is. Cut where the shaped glyph
+/// that would run past the room starts (a whole cluster, never inside a letter), then checked
+/// by measuring what is drawn, a character back at a time while it is still too wide.
+pub fn cut(run: &TextRun, width: f32) -> Option<TextRun> {
+    let (w, _) = measure(run);
+    if w <= width + 0.5 || !have_fonts() {
+        return None;
+    }
+    let ellipsis = measure(&TextRun {
+        text: "\u{2026}".into(),
+        ..run.clone()
+    })
+    .0;
+    let room = (width - ellipsis).max(0.0);
+    // An unwrapped run is shaped as one line (`shape`): all of it is the line cut.
+    let line = if run.wrap.is_none() {
+        run.text.as_str()
+    } else {
+        run.text.lines().next().unwrap_or("")
+    };
+    let mut end = with_system(|fs, fonts| {
+        let shaped = shaped(run, fs, fonts);
+        shaped
+            .buffer
+            .layout_runs()
+            .next()
+            .and_then(|r| r.glyphs.iter().find(|g| g.x + g.w > room).map(|g| g.start))
+            .unwrap_or(line.len())
+            .min(line.len())
+    });
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    loop {
+        let head = line[..end].trim_end();
+        let shown = TextRun {
+            text: format!("{head}\u{2026}"),
+            ..run.clone()
+        };
+        if head.is_empty() || measure(&shown).0 <= width + 0.5 {
+            return Some(shown);
+        }
+        end = head.char_indices().next_back().map_or(0, |(i, _)| i);
+    }
 }
 
 /// What a measured size depends on.
@@ -328,7 +508,6 @@ pub fn picture(run: &Arc<TextRun>, pad: u32) -> Option<Pixmap> {
         (pad as f32, pad as f32),
         1.0,
         [1.0, 1.0, 1.0, 1.0],
-        None,
         &mut out,
         None,
     );
@@ -339,7 +518,7 @@ pub fn picture(run: &Arc<TextRun>, pad: u32) -> Option<Pixmap> {
 /// rasteriser: what the CPU painter and the GPU's glyph atlas both draw from.
 #[derive(Default)]
 pub(crate) struct Shaper {
-    shaped: HashMap<usize, (Arc<TextRun>, Buffer)>,
+    shaped: HashMap<usize, (Arc<TextRun>, Arc<Shaped>)>,
     swash: Option<SwashCache>,
     /// The font set its shapes are from (`GENERATION`).
     fonts: u64,
@@ -347,7 +526,7 @@ pub(crate) struct Shaper {
 
 impl Shaper {
     /// Calls `each` with every glyph of `run` laid out with its line's top-left at `at`,
-    /// `scale` times its size (rounded to 1/64 so a press animation makes only a few sizes):
+    /// `scale` times its size (rounded to 1/64, so scales close together share their glyphs):
     /// the glyph's key, and the pixel its placement is measured from (the glyph image's top
     /// left is `x + placement.left`, `y - placement.top`). `each` gets the font system and
     /// rasteriser too, to make the glyph's image.
@@ -368,13 +547,13 @@ impl Shaper {
         }
         let key = Arc::as_ptr(run) as usize;
         let Self { shaped, swash, .. } = self;
-        with_system(|fs| {
-            let (_, buffer) = shaped
+        with_system(|fs, fonts| {
+            let (_, s) = shaped
                 .entry(key)
-                .or_insert_with(|| (run.clone(), run.shape(fs)));
+                .or_insert_with(|| (run.clone(), self::shaped(run, fs, fonts)));
             let swash = swash.get_or_insert_with(SwashCache::new);
             let scale = (scale * 64.0).round() / 64.0;
-            for line in buffer.layout_runs() {
+            for line in s.buffer.layout_runs() {
                 let dy = (line.line_y * scale).round() as i32;
                 for glyph in line.glyphs {
                     let physical = glyph.physical((x, y), scale);
@@ -397,37 +576,27 @@ impl Shaper {
 pub(crate) struct Painter {
     shaper: Shaper,
     glyphs: HashMap<(cosmic_text::CacheKey, [u8; 3]), (Vec<u8>, cosmic_text::Placement)>,
+    /// Each text colour's coverage correction (`Gamma::table`), made once per colour, not per
+    /// glyph image.
+    tables: HashMap<[u8; 3], [u8; 256]>,
     /// The font set its glyph images are from (`font_set`).
     fonts: u64,
 }
 
 impl Painter {
     /// Draws `run` with its line's top-left at `at`, `scale` times its size (sharp: glyphs are
-    /// rasterised at that size), in `color` (straight RGBA, 0..1), inside `mask`; `turn`:
-    /// degrees about a point (smoothly sampled then).
-    #[allow(clippy::too_many_arguments)]
+    /// rasterised at that size), in `color` (straight RGBA, 0..1), inside `mask`.
     pub(crate) fn draw(
         &mut self,
         run: &Arc<TextRun>,
         at: (f32, f32),
         scale: f32,
         color: [f32; 4],
-        turn: Option<(f32, (f32, f32))>,
         pixmap: &mut Pixmap,
         mask: Option<&Mask>,
     ) {
-        let (transform, quality) = match turn {
-            Some((deg, (px, py))) => (
-                Transform::from_rotate_at(deg, px, py),
-                tiny_skia::FilterQuality::Bilinear,
-            ),
-            None => (Transform::identity(), tiny_skia::FilterQuality::Nearest),
-        };
-        let rgb = [
-            (color[0] * 255.0).round() as u8,
-            (color[1] * 255.0).round() as u8,
-            (color[2] * 255.0).round() as u8,
-        ];
+        let (transform, quality) = (Transform::identity(), tiny_skia::FilterQuality::Nearest);
+        let rgb = rgb8(color);
         // A new font set: glyph keys name its font ids, so images kept from the old set could
         // be another font's glyph under the same key.
         let set = font_set();
@@ -435,8 +604,13 @@ impl Painter {
             self.fonts = set;
             self.glyphs.clear();
         }
-        let glyphs = &mut self.glyphs;
-        self.shaper.glyphs(run, at, scale, |fs, swash, key, x, y| {
+        let Self {
+            shaper,
+            glyphs,
+            tables,
+            ..
+        } = self;
+        shaper.glyphs(run, at, scale, |fs, swash, key, x, y| {
             let entry = glyphs.entry((key, rgb));
             let (data, placement) = match entry {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -444,7 +618,10 @@ impl Painter {
                     let Some(image) = swash.get_image_uncached(fs, key) else {
                         return;
                     };
-                    e.insert((rasterise(&image, rgb), image.placement))
+                    let table = tables
+                        .entry(rgb)
+                        .or_insert_with(|| Gamma::of_rgb(rgb).table());
+                    e.insert((rasterise(&image, rgb, table), image.placement))
                 }
             };
             if placement.width == 0 || placement.height == 0 {
@@ -476,16 +653,127 @@ impl Painter {
         if self.glyphs.len() > 4096 {
             self.glyphs.clear();
         }
+        // A colour's table is 256 bytes; text takes a few inks, but a fading colour takes many.
+        if self.tables.len() > 64 {
+            self.tables.clear();
+        }
     }
 }
 
-/// A glyph image as premultiplied RGBA in `rgb`.
-fn rasterise(image: &cosmic_text::SwashImage, rgb: [u8; 3]) -> Vec<u8> {
+/// The text colour's correction of glyph coverage: Skia's mask gamma
+/// (`src/core/SkMaskGamma.cpp`, `SkTMaskGamma_build_correcting_lut`, BSD), with Skia's own
+/// defaults (`include/core/SkTypes.h`: `SK_GAMMA_EXPONENT` 0, the sRGB curve;
+/// `SK_GAMMA_CONTRAST` 0.5).
+///
+/// kestrel blends in sRGB space (tiny-skia, and the GPU's `premul(colour) * coverage`), so a
+/// glyph's edge pixel half covered by near-white text on a dark surface came out at sRGB 0.5,
+/// 21 % luminance instead of 50 %: light text was drawn thinner than its weight, and every word
+/// was set a weight heavier to make up for it (DESIGN-SYSTEM §0.2 fact 3). Skia guesses the
+/// background as the text's opposite luminance, works out the colour the pixel should have
+/// had if covered in linear light, and gives the blend the coverage that produces it; then it
+/// adds `CONTRAST`, tapering to nothing as the text gets lighter, so dark text on light keeps
+/// its stems. The same correction on both paths: the CPU's glyph images (`rasterise`) and the
+/// GPU's mask glyphs (`gpu/shader.rs`, `text_cover`, from [`Gamma::packed`]).
+///
+/// Skia rounds the luminance to eight steps to bound its table cache; here it is exact (the
+/// CPU keeps glyphs per colour anyway, and the GPU computes per pixel). Colour glyphs (emoji)
+/// are drawn as they are, as Skia's are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Gamma {
+    /// The text's luminance, sRGB-encoded (Skia's `src`).
+    src: f32,
+    /// It in linear light (`linSrc`).
+    lin_src: f32,
+    /// The guessed background's, `1 - src`, in linear light (`linDst`).
+    lin_dst: f32,
+    /// `CONTRAST` tapered by the background's luminance (`adjustedContrast`).
+    contrast: f32,
+}
+
+/// Skia's `SK_GAMMA_CONTRAST`: "a good compromise. With lower values small text appears
+/// washed out (though correctly so)".
+const CONTRAST: f32 = 0.5;
+
+impl Gamma {
+    /// The correction for text in `color` (straight, 0..1; its alpha plays no part, as in
+    /// Skia), from its 8-bit channels: what the CPU keeps its glyph images by.
+    pub(crate) fn of(color: [f32; 4]) -> Gamma {
+        Gamma::of_rgb(rgb8(color))
+    }
+
+    fn of_rgb(rgb: [u8; 3]) -> Gamma {
+        // `SkComputeLuminance`: BT.709's weights in 1.8 fixed point, on the encoded channels
+        // (`SkScalerContext::PreprocessRec` for 8-bit masks).
+        let lum = (u32::from(rgb[0]) * 54 + u32::from(rgb[1]) * 183 + u32::from(rgb[2]) * 19) >> 8;
+        let src = lum as f32 / 255.0;
+        let lin_dst = srgb_to_linear(1.0 - src);
+        Gamma {
+            src,
+            lin_src: srgb_to_linear(src),
+            lin_dst,
+            contrast: CONTRAST * lin_dst,
+        }
+    }
+
+    /// For the GPU's instance (`text_cover` reads them in this order).
+    pub(crate) fn packed(self) -> [f32; 4] {
+        [self.src, self.lin_src, self.lin_dst, self.contrast]
+    }
+
+    /// `correct` for every 8-bit coverage: what the CPU's glyph images are made with.
+    fn table(self) -> [u8; 256] {
+        std::array::from_fn(|i| (self.correct(i as f32 / 255.0) * 255.0).round() as u8)
+    }
+
+    /// Coverage `a` (0..1) as the blend must be given it.
+    pub(crate) fn correct(self, a: f32) -> f32 {
+        let srca = a + (1.0 - a) * self.contrast * a;
+        let dst = 1.0 - self.src;
+        // Text and its guessed background alike: only the contrast, as Skia (the division
+        // below is unstable there).
+        if (self.src - dst).abs() < 1.0 / 256.0 {
+            return srca;
+        }
+        let out = linear_to_srgb(self.lin_src * srca + (1.0 - srca) * self.lin_dst);
+        ((out - dst) / (self.src - dst)).clamp(0.0, 1.0)
+    }
+}
+
+/// The sRGB curve (`SkSRGBColorSpaceLuminance`).
+fn srgb_to_linear(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(l: f32) -> f32 {
+    if l <= 0.003_130_8 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// A straight colour's 8-bit channels.
+fn rgb8(color: [f32; 4]) -> [u8; 3] {
+    [
+        (color[0] * 255.0).round() as u8,
+        (color[1] * 255.0).round() as u8,
+        (color[2] * 255.0).round() as u8,
+    ]
+}
+
+/// A glyph image as premultiplied RGBA in `rgb`, its coverage corrected for that colour by
+/// `table` (`Gamma::table`).
+fn rasterise(image: &cosmic_text::SwashImage, rgb: [u8; 3], table: &[u8; 256]) -> Vec<u8> {
     let n = image.placement.width as usize * image.placement.height as usize;
     let mut out = Vec::with_capacity(n * 4);
     match image.content {
         cosmic_text::SwashContent::Mask => {
             for &a in image.data.iter().take(n) {
+                let a = table[usize::from(a)];
                 let c = tiny_skia::ColorU8::from_rgba(rgb[0], rgb[1], rgb[2], a).premultiply();
                 out.extend([c.red(), c.green(), c.blue(), c.alpha()]);
             }
@@ -509,16 +797,40 @@ mod tests {
     fn fonts() {
         register_fonts(
             &[
-                include_bytes!("../../../assets/fonts/Rubik-Medium.ttf"),
+                include_bytes!("../../../assets/fonts/kestrel-Inter-Regular.ttf"),
+                include_bytes!("../../../assets/fonts/kestrel-Inter-SemiBold.ttf"),
+                include_bytes!("../../../assets/fonts/kestrel-InterDisplay-Regular.ttf"),
+                include_bytes!("../../../assets/fonts/kestrel-InterDisplay-SemiBold.ttf"),
                 include_bytes!("../../../assets/fonts/kestrel-icons.ttf"),
             ],
-            "Rubik",
+            "kestrel Inter",
+        );
+    }
+
+    /// A run that is not wrapped is one line whatever it holds (a title that is a whole post),
+    /// and is cut as one; a wrapped run keeps its breaks.
+    #[test]
+    fn an_unwrapped_run_is_one_line() {
+        fonts();
+        let one = TextRun::new("Day one\n\nI looked at my director", 13.0, 400);
+        let (_, h) = measure(&one);
+        assert_eq!(h, one.line_height(), "one line tall");
+        let cut = cut(&one, 60.0).expect("cut");
+        assert!(
+            cut.text.ends_with('\u{2026}') && cut.text.len() > 4,
+            "{:?}",
+            cut.text
+        );
+        let para = one.clone().wrapped(1000.0, 1.3);
+        assert!(
+            measure(&para).1 > one.line_height(),
+            "a paragraph keeps its lines"
         );
     }
 
     /// The family of the font that drew each glyph of `run`.
     fn drawn_by(run: &TextRun) -> Vec<String> {
-        with_system(|fs| {
+        with_system(|fs, _| {
             let buffer = run.shape(fs);
             let ids: Vec<_> = buffer
                 .layout_runs()
@@ -535,14 +847,16 @@ mod tests {
         })
     }
 
-    /// kestrel's icons and text come from kestrel's own fonts at every weight asked: a font
-    /// weight that did not match exactly once handed the icons' code points to other installed
-    /// fonts (a Nerd Font's magnet for the thermometer, 2026-11-23).
+    /// kestrel's icons and text come from kestrel's own fonts at every weight asked, with the
+    /// system's fonts in too: a font weight that did not match exactly once handed the icons'
+    /// code points to other installed fonts (a Nerd Font's magnet for the thermometer,
+    /// 2026-11-23), and the system's own Inter (36 cuts) must never stand in for kestrel's.
     #[test]
     fn icons_and_text_are_drawn_by_kestrels_own_fonts() {
         fonts();
-        for weight in [400, 500, 600, 700] {
-            // Thermometer, CPU, memory stick (src/ui/icon.rs).
+        wait_for_system_fonts();
+        for weight in [300, 400, 500, 600, 700] {
+            // Thermometer, CPU, memory stick (crates/kestrel-kit/src/ui/icon.rs).
             let mut icons = TextRun::new("\u{f076}\u{e322}\u{f7a3}", 16.0, weight);
             icons.family = Some("kestrel Icons".into());
             let by = drawn_by(&icons);
@@ -550,12 +864,40 @@ mod tests {
                 !by.is_empty() && by.iter().all(|f| f == "kestrel Icons"),
                 "icons at weight {weight} drawn by {by:?}"
             );
-            let by = drawn_by(&TextRun::new("Settings 12:05", 13.0, weight));
+            let by = drawn_by(&TextRun::new("Settings Il1 12:05", 13.0, weight));
             assert!(
-                !by.is_empty() && by.iter().all(|f| f == "Rubik"),
+                !by.is_empty() && by.iter().all(|f| f == "kestrel Inter"),
                 "text at weight {weight} drawn by {by:?}"
             );
+            let mut display = TextRun::new("21:45 Il1", 48.0, weight);
+            display.family = Some("kestrel Inter Display".into());
+            let by = drawn_by(&display);
+            assert!(
+                !by.is_empty() && by.iter().all(|f| f == "kestrel Inter Display"),
+                "display text at weight {weight} drawn by {by:?}"
+            );
         }
+    }
+
+    /// A label measured on one thread (the logic thread laying it out) is drawn on another (a
+    /// render thread) from the same shape, not shaped again.
+    #[test]
+    fn a_run_measured_on_one_thread_is_drawn_from_its_shape_on_another() {
+        fonts();
+        // One font set on both threads (shapes are kept within one).
+        wait_for_system_fonts();
+        let run = Arc::new(TextRun::new("Shaped once 4711", 13.0, 500));
+        measure(&run);
+        let kept = with_system(|fs, set| shaped(&run, fs, set));
+        let drawn = std::thread::spawn(move || {
+            let mut s = Shaper::default();
+            s.glyphs(&run, (0.0, 0.0), 1.0, |_, _, _, _, _| {});
+            s.shaped.values().next().map(|(_, s)| s.clone())
+        })
+        .join()
+        .ok()
+        .flatten();
+        assert!(drawn.is_some_and(|d| Arc::ptr_eq(&d, &kept)));
     }
 
     #[test]
@@ -571,7 +913,6 @@ mod tests {
             (10.0, 10.0),
             1.0,
             [1.0, 1.0, 1.0, 1.0],
-            None,
             &mut pixmap,
             None,
         );
@@ -588,5 +929,113 @@ mod tests {
             }
         }
         assert!(ink > 50, "drew {ink} pixels");
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore]
+    fn open_costs() {
+        register_fonts(
+            &[
+                include_bytes!("../../../assets/fonts/kestrel-Inter-Regular.ttf"),
+                include_bytes!("../../../assets/fonts/kestrel-icons.ttf"),
+            ],
+            "kestrel Inter",
+        );
+        wait_for_system_fonts();
+        let words = [
+            "Wi-Fi",
+            "Bluetooth",
+            "Do Not Disturb",
+            "Night Light",
+            "Airplane mode",
+            "Volume",
+            "Brightness",
+            "Battery 82%",
+            "Connected",
+            "Not connected",
+            "Settings",
+            "Power",
+            "Headphones",
+            "Speakers",
+            "Microphone",
+            "Screen recording",
+            "Dark style",
+            "12:30 PM",
+            "Monday, 2 December",
+            "Calendar",
+            "No events",
+            "Weather 21°",
+            "Clipboard",
+            "Files",
+        ];
+        let runs = move || -> Vec<Arc<TextRun>> {
+            (0..100)
+                .map(|i| {
+                    let w = words[i % words.len()];
+                    let mut r = TextRun::new(
+                        format!("{w} {}", i / words.len()),
+                        13.0 + (i % 3) as f32,
+                        [400, 500, 600][i % 3],
+                    );
+                    if i % 10 == 0 {
+                        r = TextRun::new("\u{f076}\u{e322}", 16.0, 400);
+                        r.family = Some("kestrel Icons".into());
+                    }
+                    Arc::new(r)
+                })
+                .collect()
+        };
+        let shape_all = |runs: &[Arc<TextRun>]| {
+            let mut s = Shaper::default();
+            let mut n = 0;
+            for r in runs {
+                s.glyphs(r, (0.0, 0.0), 1.0, |_, _, _, _, _| n += 1);
+            }
+            n
+        };
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let spawned = std::thread::spawn(Instant::now).join().unwrap();
+        eprintln!(
+            "thread spawn to running: {:.3} ms",
+            (spawned - t).as_secs_f64() * 1e3
+        );
+        let t = Instant::now();
+        let fs = font_system(1);
+        eprintln!("font system from {} faces: {:.3} ms", fs.db().len(), ms(t));
+        drop(fs);
+        for round in 0..3 {
+            std::thread::spawn(move || {
+                forget_sizes();
+                let t = Instant::now();
+                let n = shape_all(&runs());
+                eprintln!(
+                    "{round} new thread, nothing kept, 100 runs ({n} glyphs): {:.3} ms",
+                    ms(t)
+                );
+                forget_sizes();
+                let t = Instant::now();
+                shape_all(&runs());
+                eprintln!("{round} same thread, nothing kept: {:.3} ms", ms(t));
+                let t = Instant::now();
+                shape_all(&runs());
+                eprintln!("{round} same thread, shapes kept: {:.3} ms", ms(t));
+            })
+            .join()
+            .unwrap();
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                shape_all(&runs());
+                eprintln!("{round} new thread, shapes kept: {:.3} ms", ms(t));
+            })
+            .join()
+            .unwrap();
+        }
     }
 }

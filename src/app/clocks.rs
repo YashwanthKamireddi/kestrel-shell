@@ -1,9 +1,13 @@
-//! The timer, stopwatch and alarms in the shell (`crate::clocks` is their arithmetic): asked
-//! for from the launcher, `kestrel timer …` or their card's buttons; kept in state.toml by the
-//! disk writer; rung when due (a pop-up in the island, the alarm sound, an entry in the list).
+//! The timer, stopwatch, alarms and focus session in the shell (`crate::clocks` is their
+//! arithmetic): asked for from the launcher, `kestrel timer …`, `kestrel focus 50m` or their
+//! rows' buttons in Desk › Now; kept in state.toml by the disk writer; rung when due
+//! (`Said::Rang`; a focus session's end alone, `Said::Break`).
+//! While a focus session runs, the notifications are held as in Do not disturb, an agent's
+//! "needs you" aside (`App::news`), and the bar's badges are hidden (`App::focusing`).
 
 use super::*;
 use crate::clocks::{Ask, Which};
+use crate::panels::desk::clock_icon;
 
 impl App {
     /// Does `ask` and keeps the result. A card about something now gone closes.
@@ -15,94 +19,108 @@ impl App {
         }
         let kept = self.clocks.clone();
         crate::state::update(|s| s.clocks = kept);
-        if self.clock_card.is_some_and(|w| !self.clocks.has(w)) {
-            self.clock_card = None;
-            self.osd_expanded = false;
-            self.expand_grace = None;
-        }
     }
 
-    /// The pointer on (or a click on) one of them in the island: its card grows out of the
-    /// island, as a pop-up's does.
-    pub(crate) fn clock_card_open(&mut self, w: Which) {
+    /// The island's attention on a finishing timer (`kestrel attention`, a key): its home
+    /// opens, Desk › Now, where each clock is one row with its buttons (the island's own
+    /// card for them went at parity: DESIGN-SYSTEM §10 #11).
+    pub(crate) fn clock_card_open(&mut self, w: Which) -> Task<Message> {
         if !self.clocks.has(w) {
-            return;
+            return Task::none();
         }
-        self.clock_card = Some(w);
-        if self.expandable() {
-            self.osd_expanded = true;
-            self.expand_grace = None;
-        }
+        Task::done(Message::Command(crate::api::Command::Open(
+            crate::api::Route::Desk(panels::desk::DeskPage::Now),
+        )))
     }
 
     /// What is due now rings: once each, then gone.
     pub(crate) fn clocks_due(&mut self) {
         let now = crate::clocks::now_ms();
-        let (timer, alarms) = self.clocks.take_due(now);
-        if timer.is_none() && alarms.is_empty() {
+        let due = self.clocks.take_due(now);
+        if due.is_empty() {
             return;
         }
+        let (timer, alarms) = (due.timer, due.alarms);
         let kept = self.clocks.clone();
         crate::state::update(|s| s.clocks = kept);
-        if self.clock_card.is_some_and(|w| !self.clocks.has(w)) {
-            self.clock_card = None;
-        }
-        let twelve = self.config.clock.format == config::ClockFormat::H12;
-        let (icon, name, title, detail) = match (timer, alarms.last()) {
-            (Some(total), _) => (
-                Icon::Hourglass,
-                "hourglass",
-                "Timer".to_string(),
-                crate::clocks::words(total),
-            ),
-            (None, Some(at)) => (
-                Icon::Alarm,
-                "alarm",
-                "Alarm".to_string(),
-                crate::clocks::clock_text(*at, twelve),
-            ),
-            (None, None) => return,
+        // In the shell's one form for a length and a time of day (`ui::fmt`): the cards had
+        // their own ("1 h 5 min 3 s", "9:00 AM" with a plain space: CONSISTENCY-2026-12-16 A12).
+        let span = |ms: u64| {
+            crate::ui::fmt::span(std::time::Duration::from_millis(ms))
+                .as_str()
+                .to_string()
         };
-        log::info!("clocks: {title} {detail} rang");
-        // Heard whatever else is set (do not disturb, a fullscreen app): it was asked for.
-        services::sounds::play(
-            &services::sounds::Sound::Named("alarm-clock-elapsed".into()),
-            self.config.sound.alert_volume(),
-        );
-        // In the list, to be found if it rang unseen; the bell says something came.
-        self.remember(name, title.clone(), detail.clone(), None, Vec::new());
-        let centre_open = self
-            .panel
-            .as_ref()
-            .is_some_and(|p| p.open && p.kind == PanelKind::Notifications);
-        if !centre_open {
-            self.unread = true;
-            self.unseen += 1;
-        }
-        // The island says it, for longer than a flash (it has to be noticed).
-        self.new_moment();
-        self.put_flash(Flash {
+        let format = self.config.clock.format;
+        let at_time = |ms: u64| {
+            use chrono::TimeZone;
+            chrono::Local
+                .timestamp_millis_opt(ms as i64)
+                .single()
+                .map(|t| crate::ui::fmt::time(&t, format).as_str().to_string())
+                .unwrap_or_default()
+        };
+        // Every one that fell due: each waits in the island's slot until dismissed (a timer and
+        // an alarm due together, or alarms on waking, rang as one, the rest lost: QA
+        // 2026-12-05).
+        let mut rang: Vec<Ring> = Vec::new();
+        let ring = |icon, title: &str, detail| Ring {
             icon,
-            title,
+            title: title.into(),
             detail,
-            until: Instant::now() + tok::HOLD_FLASH_LONG,
-            action: None,
-            card: None,
-        });
+        };
+        if let Some(total) = timer {
+            rang.push(ring(clock_icon(Which::Timer), "Timer", span(total)));
+        }
+        // A focus session's end: the break card, a nudge with no sound and no entry. Ending
+        // with a timer or an alarm, it is named with them instead (the island holds one card).
+        if let Some(total) = due.focus {
+            log::info!("clocks: a focus session of {} ended", span(total));
+            if timer.is_none() && alarms.is_empty() {
+                self.say(Said::Break(format!("{} of focus", span(total))));
+                return;
+            }
+            rang.push(ring(
+                clock_icon(Which::Focus),
+                "Focus",
+                format!("{} ended", span(total)),
+            ));
+        }
+        for at in &alarms {
+            rang.push(ring(clock_icon(Which::Alarm), "Alarm", at_time(*at)));
+        }
+        for r in &rang {
+            log::info!("clocks: {} {} rang", r.title, r.detail);
+        }
+        // Heard, in the list, and on the island for longer than a flash (it has to be noticed):
+        // `rule`'s row for `Said::Rang`.
+        self.say(Said::Rang(rang));
     }
 
-    /// Whether the island shows a running timer or stopwatch to anyone now: on a screen with
-    /// no fullscreen window, the island at rest (no pop-up has it) or its card open.
+    /// A focus session is under way: the notifications are held (an agent's "needs you"
+    /// aside) and the bar's badges hidden, whatever Do not disturb is set to.
+    pub(crate) fn focusing(&self) -> bool {
+        self.clocks.focusing()
+    }
+
+    /// Whether the Desk is open on `page` (the notifications list, what plays…).
+    pub(crate) fn desk_on(&self, page: panels::desk::DeskPage) -> bool {
+        self.panel
+            .as_ref()
+            .is_some_and(|p| p.open && p.kind == PanelKind::Desk)
+            && self.panels.desk.page() == page
+    }
+
+    /// Whether the island shows a running timer, stopwatch or focus session to anyone now: on
+    /// a screen with no fullscreen window, the island at rest (no pop-up has it).
     pub(crate) fn clocks_shown(&self) -> bool {
-        if !self.config.bar.contains("island") || self.clocks.ticking().is_none() {
+        if !self.config.bar.contains("island") || self.clocks.ticking().is_empty() {
             return false;
         }
-        let card = self.osd_expanded && self.clock_card.is_some() && self.expandable();
-        let at_rest = !crate::modules::island::taken(self);
+        let at_rest = !self.island_taken();
         let seen = self
             .outputs
             .iter()
             .any(|o| !self.hypr.fullscreen.contains(&o.name));
-        seen && (card || at_rest)
+        seen && at_rest
     }
 }

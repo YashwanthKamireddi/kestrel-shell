@@ -10,10 +10,9 @@ impl App {
     /// listens to the sound while they are not: a pop-up over the island kept 30 readings a
     /// second going for bars nobody saw.
     pub(crate) fn vis_shown(&self) -> bool {
-        !crate::motion::still()
-            && self.config.bar.visualiser
+        self.config.bar.visualiser
             && self.config.bar.contains("island")
-            && !crate::modules::island::taken(self)
+            && !self.island_taken()
             && self.media.main().is_some_and(|p| p.playing)
     }
 

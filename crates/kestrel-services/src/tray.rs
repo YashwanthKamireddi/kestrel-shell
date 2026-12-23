@@ -214,13 +214,10 @@ async fn read_item(c: &Connection, key: &str) -> Option<Item> {
     let theme_path = s(take("IconThemePath"));
     let pixmap = take("IconPixmap");
     let icon = if !icon_name.is_empty() {
+        // The app's own theme path first (the spec): flat, a theme folder, or a folder of
+        // themes (`…/icons/hicolor/22x22/apps/<name>.png`); only the flat layout was looked at.
         let from_theme_path = (!theme_path.is_empty())
-            .then(|| {
-                ["png", "svg"]
-                    .iter()
-                    .map(|e| std::path::Path::new(&theme_path).join(format!("{icon_name}.{e}")))
-                    .find(|p| p.is_file())
-            })
+            .then(|| crate::icons::lookup_in(std::path::Path::new(&theme_path), &icon_name))
             .flatten();
         match from_theme_path {
             Some(p) => Some(TrayIcon::Name(p.to_string_lossy().into_owned())),
@@ -258,10 +255,17 @@ async fn read_item(c: &Connection, key: &str) -> Option<Item> {
     })
 }
 
+/// Clicks the item: first handing it a token for the window the click brings up
+/// (`ProvideXdgActivationToken`, KDE's addition to the item interface, which Qt's and
+/// KStatusNotifierItem's items take; an item without it answers with an error, ignored).
 pub async fn activate(bus: String, path: String, secondary: bool) {
+    let token = crate::activation::token().await;
     let r = async {
         let c = dbus::session().await?;
         let p = dbus::proxy(&c, &bus, &path, ITEM).await?;
+        if let Some(t) = token {
+            let _ = p.call::<_, _, ()>("ProvideXdgActivationToken", &(t,)).await;
+        }
         p.call::<_, _, ()>(
             if secondary {
                 "SecondaryActivate"
@@ -738,13 +742,29 @@ pub fn watcher() -> impl Stream<Item = State> {
 /// As `stream`, being `role`.
 pub fn stream_as(role: Role) -> impl Stream<Item = State> {
     crate::stream::channel(4, async move |mut out| {
-        let Ok(c) = dbus::connect(dbus::Bus::Session).await else {
-            return;
+        let c = match dbus::connect(dbus::Bus::Session).await {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("tray: no session bus ({e})");
+                return;
+            }
         };
-        if role == Role::Host && !watcher_up(&c).await {
-            // Nothing in the tray until the watcher is there; then this starts over as its host.
-            let _ = out.send(State::default()).await;
-            return;
+        if role == Role::Host {
+            match watcher_up(&c).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Nothing in the tray until the watcher is there; then this starts over
+                    // as its host.
+                    let _ = out.send(State::default()).await;
+                    return;
+                }
+                // Ends without a reading: the supervisor tries again and health shows why.
+                // Before, an error read as "no watcher yet" and showed an empty tray.
+                Err(e) => {
+                    log::error!("tray: can't tell whether the watcher is there ({e})");
+                    return;
+                }
+            }
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let items = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -863,29 +883,23 @@ pub fn stream_as(role: Role) -> impl Stream<Item = State> {
 }
 
 /// Whether the watcher is on the bus; if not, waits until it comes (false then: start over and
-/// be its host).
-async fn watcher_up(c: &Connection) -> bool {
-    let Ok(bus) = zbus::fdo::DBusProxy::new(c).await else {
-        return false;
-    };
-    let Ok(mut came) = bus
+/// be its host). An error when the bus can't be asked: a failed "has an owner?" read as no,
+/// and the wait for a watcher that was already there never ended.
+async fn watcher_up(c: &Connection) -> zbus::Result<bool> {
+    let bus = zbus::fdo::DBusProxy::new(c).await?;
+    let mut came = bus
         .receive_name_owner_changed_with_args(&[(0, WATCHER)])
-        .await
-    else {
-        return false;
-    };
-    let name = zbus::names::BusName::try_from(WATCHER).ok();
-    if let Some(n) = name
-        && bus.name_has_owner(n).await.unwrap_or(false)
-    {
-        return true;
+        .await?;
+    let name = zbus::names::BusName::try_from(WATCHER)?;
+    if bus.name_has_owner(name).await? {
+        return Ok(true);
     }
     while let Some(change) = came.next().await {
         if change.args().is_ok_and(|a| a.new_owner().is_some()) {
             break;
         }
     }
-    false
+    Ok(false)
 }
 
 fn tokio_stream_unbounded<T>(mut rx: mpsc::UnboundedReceiver<T>) -> impl Stream<Item = T> {

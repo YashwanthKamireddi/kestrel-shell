@@ -69,14 +69,26 @@ pub struct Options {
     /// Where in the clip to start (a clip opened again where it was let go: `position`). The
     /// pictures between the key picture before it and it are decoded, not shown.
     pub start: Duration,
+    /// `start` is where the clip was at this moment, and it plays on meanwhile: the first
+    /// picture shown is the one due when it is ready, however long the decoder took to get
+    /// there (the lock screen taking the desktop's clip over, and handing it back). A fixed
+    /// allowance put the lock's first picture a second behind the desktop's: 4K pictures from a
+    /// key picture 5 s back take that long (journal 2026-12-04).
+    pub running_since: Option<Instant>,
 }
+
+/// How far a running start (`Options::running_since`) moves on at most: a decoder that cannot
+/// catch up shows what it has by then.
+const CATCH_UP: Duration = Duration::from_secs(3);
 
 impl Default for Options {
     fn default() -> Options {
         Options {
             looped: true,
-            render_node: PathBuf::from("/dev/dri/renderD128"),
+            // The one default render node (`caps::default_node`), as playback's "auto".
+            render_node: crate::caps::default_node(),
             start: Duration::ZERO,
+            running_since: None,
         }
     }
 }
@@ -333,6 +345,10 @@ fn source(path: &Path) -> Result<Source, String> {
              are)"
             } else if e.contains("no video track") {
                 "it has no video in it"
+            } else if e.starts_with("its stream's header") {
+                "kestrel can't read its video stream's header, so can't tell whether it plays"
+            } else if e.contains("has no pictures") {
+                "it has no pictures in it"
             } else if e.starts_with("not an MP4") {
                 "it is not a video kestrel reads (MP4, MOV, MKV, WebM or GIF)"
             } else {
@@ -459,6 +475,11 @@ impl Player {
             // a first picture that was not the clip's first).
             let t = if s.current.is_none() {
                 s.clock.at = Some(now);
+                // From the first picture's own time (a running start skips past `start`;
+                // left at `start`, the clip stood still until the clock reached it).
+                if let Some(pts) = s.ready.front().map(|f| f.pts) {
+                    s.clock.media = s.clock.media.max(pts);
+                }
                 s.clock.media
             } else {
                 s.clock.tick(now)
@@ -642,8 +663,17 @@ struct Run<'a> {
     /// Pictures shown before this time in the first loop are decoded, not shown (a start
     /// after a seek: the pictures from the key picture to the one asked for).
     skip_before: Duration,
+    /// `Options::running_since`: `skip_before` moves on with the clock from then.
+    running_since: Option<Instant>,
+    /// The way to the start asked for: when decoding began, pictures decoded and not shown,
+    /// pictures left out (said once the first one shows).
+    catch_up: Option<(Instant, u32, u32)>,
+    /// The codec (which pictures nothing refers to: `disposable`).
+    codec: crate::demux::Codec,
     /// The show times of the samples sent and not yet shown, earliest first.
     pending: std::collections::BinaryHeap<std::cmp::Reverse<Duration>>,
+    /// The layout this GPU's decoder takes (`Tiling::for_node`).
+    tiling: Tiling,
     /// How the pool's buffers are made (format, size, tiling, generation), to add one more.
     made: Option<(crate::buffers::Format, cros_codecs::Resolution, Tiling, u64)>,
     /// Buffers added to the pool beyond its size (`grow`).
@@ -651,12 +681,39 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    /// Pictures before this time in the first loop are decoded only as far as later ones need
+    /// them, and not shown.
+    fn target(&self) -> Duration {
+        self.skip_before
+            + self
+                .running_since
+                .map_or(Duration::ZERO, |t| t.elapsed().min(CATCH_UP))
+    }
+
     /// Takes every event the decoder has: finished pictures to `ready` (waiting, without
     /// polling, while enough are already there), a new stream format to a new pool.
     fn events(&mut self, dec: &mut DynStatelessVideoDecoder<Pooled>) -> Result<bool, String> {
         while let Some(event) = dec.next_event() {
             match event {
                 DecoderEvent::FrameReady(h) => {
+                    let early = self.offset.is_zero() && {
+                        let pts = self.pending.peek().map(|std::cmp::Reverse(t)| *t);
+                        pts.is_some_and(|t| t < self.target())
+                    };
+                    // On the way to the start asked for: not shown, and not waited for (its
+                    // buffer goes back to the pool once the decoder no longer references it;
+                    // later decodes on this context are ordered after it). Waiting for each
+                    // made the catch-up one picture at a time.
+                    if early {
+                        if let Some(std::cmp::Reverse(t)) = self.pending.pop() {
+                            self.last = self.last.max(t);
+                        }
+                        if let Some(c) = self.catch_up.as_mut() {
+                            c.1 += 1;
+                        }
+                        drop(h);
+                        continue;
+                    }
                     // The picture is finished before anyone samples it (the GPU would wait on
                     // the buffer's implicit fence anyway; here it never blocks a renderer).
                     h.sync().map_err(|e| {
@@ -670,11 +727,18 @@ impl Run<'_> {
                     // ffmpeg's best-effort timestamps). The handle's own is the time of the
                     // sample that decoded it, wrong for an AV1 `show_existing_frame` (its
                     // hidden frame's, earlier: such pictures were dropped as late).
+                    // A picture with no sample time left is a decode accounting error: the clip
+                    // fails saying so (the handle's known-wrong time stood in: QA 2026-12-05).
                     let pts = self
                         .pending
                         .pop()
                         .map(|std::cmp::Reverse(t)| t)
-                        .unwrap_or(Duration::from_nanos(h.timestamp()) + self.offset);
+                        .ok_or_else(|| {
+                            plain(
+                                "the GPU decoder gave more pictures than the clip has",
+                                "a decoded picture with no sample time left",
+                            )
+                        })?;
                     let size = h.display_resolution();
                     let clip = pts.saturating_sub(self.offset);
                     let frame = Frame {
@@ -686,11 +750,13 @@ impl Run<'_> {
                     };
                     self.last = self.last.max(clip);
                     drop(h);
-                    // Decoded on the way to the start asked for: not shown (its buffer goes
-                    // back to the pool once the decoder no longer references it).
-                    if self.offset.is_zero() && pts < self.skip_before {
-                        drop(frame);
-                        continue;
+                    if let Some((t, decoded, left)) = self.catch_up.take() {
+                        log::info!(
+                            "video: at {:.3} s in {} ms ({decoded} pictures decoded on the \
+                             way, {left} left out)",
+                            clip.as_secs_f64(),
+                            t.elapsed().as_millis()
+                        );
                     }
                     if !self.shared.deliver(frame) {
                         return Ok(false);
@@ -728,25 +794,19 @@ impl Run<'_> {
                         self.gbm
                             .frame(format, info.coded_resolution, tiling, generation)
                     };
-                    // The decoder's own tiling if VA-API takes it, else linear: tried on the
-                    // first buffer, since a refused import mid-decode is a panic in
-                    // cros-codecs.
-                    let mut first = None;
-                    for tiling in [Tiling::Intel, Tiling::Linear] {
-                        match make(tiling).and_then(|b| b.va_takes(&self.display).map(|()| b)) {
-                            Ok(b) => {
-                                first = Some((tiling, b));
-                                break;
-                            }
-                            Err(e) => log::info!("video: {tiling:?} buffers not taken: {e}"),
-                        }
-                    }
-                    let (tiling, first) = first.ok_or_else(|| {
-                        plain(
-                            "the GPU decoder does not take kestrel's picture buffers",
-                            "VA-API takes no decode buffer",
-                        )
-                    })?;
+                    // The decoder's own layout for this GPU, checked on the first buffer (a
+                    // refused import mid-decode is a panic in cros-codecs). Refused, the clip
+                    // fails saying so: linear buffers stood in, at more memory traffic on every
+                    // picture, said at info only (QA 2026-12-05).
+                    let tiling = self.tiling;
+                    let first = make(tiling)
+                        .and_then(|b| b.va_takes(&self.display).map(|()| b))
+                        .map_err(|e| {
+                            plain(
+                                "the GPU decoder does not take kestrel's picture buffers",
+                                format!("VA-API refused {tiling:?} decode buffers: {e}"),
+                            )
+                        })?;
                     self.made = Some((format, info.coded_resolution, tiling, generation));
                     self.grown = 0;
                     let mut fresh = Vec::with_capacity(want);
@@ -859,6 +919,33 @@ fn ahead(step: Duration) -> usize {
     n.clamp(AHEAD_MIN, AHEAD_MAX)
 }
 
+/// Whether nothing refers to this picture, so a decoder may leave it out: H.264 slices with
+/// `nal_ref_idc` 0 (the standard's own rule, 7.4.1). Other codecs: never (an HEVC
+/// sub-layer non-reference picture may still be referred to by a higher sub-layer).
+fn disposable(codec: crate::demux::Codec, annex_b: &[u8]) -> bool {
+    if codec != crate::demux::Codec::H264 {
+        return false;
+    }
+    let mut slices = 0;
+    let mut i = 0;
+    while i + 3 < annex_b.len() {
+        if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
+            let head = annex_b[i + 3];
+            let kind = head & 0x1f;
+            if (1..=5).contains(&kind) {
+                if head & 0x60 != 0 {
+                    return false;
+                }
+                slices += 1;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    slices > 0
+}
+
 fn decode(mut demux: Demuxer, shared: &Arc<Shared>, options: &Options) -> Result<Status, String> {
     let t0 = Instant::now();
     let info = demux.info().clone();
@@ -904,7 +991,12 @@ fn decode(mut demux: Demuxer, shared: &Arc<Shared>, options: &Options) -> Result
         step,
         ahead: ahead(step),
         skip_before: options.start,
+        running_since: options.running_since,
+        catch_up: (!options.start.is_zero()).then(|| (Instant::now(), 0, 0)),
+        codec: info.codec,
         pending: Default::default(),
+        tiling: Tiling::for_node(node)
+            .map_err(|e| plain("kestrel could not tell which GPU decodes the clip", e))?,
         made: None,
         grown: 0,
     };
@@ -936,6 +1028,20 @@ fn decode(mut demux: Demuxer, shared: &Arc<Shared>, options: &Options) -> Result
             run.last = Duration::ZERO;
             continue;
         };
+        // On the way to the start asked for, a picture no other refers to is not decoded at all
+        // (most of a clip's B pictures: the catch-up from a key picture takes a fraction).
+        if run.offset.is_zero()
+            && !packet.key
+            && packet.pts < run.target()
+            && disposable(run.codec, &packet.data)
+        {
+            // Its time still counts toward the loop's length.
+            run.last = run.last.max(packet.pts);
+            if let Some(c) = run.catch_up.as_mut() {
+                c.2 += 1;
+            }
+            continue;
+        }
         let ts = packet.pts.as_nanos() as u64;
         run.pending.push(std::cmp::Reverse(packet.pts + run.offset));
         let mut rest = &packet.data[..];

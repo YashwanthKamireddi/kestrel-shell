@@ -4,16 +4,17 @@
 //! are anti-aliased analytically in one pass, without paths.
 //!
 //! Every formula follows what the CPU path (`compositor::draw`) draws, so both look the same:
-//! fill then ripple then border, in that order, each over the last; colours straight, made
+//! fill then border, the border over the fill; colours straight, made
 //! premultiplied here; gradients mixed straight, then premultiplied (as Skia does).
 
 /// What an instance draws (`params.x`).
 pub(crate) mod kind {
-    /// A rect or rounded rect: fill (or gradient), ripple, border.
+    /// A rect or rounded rect: fill (or gradient), border.
     pub const FILL: f32 = 0.0;
     /// A picture in a rounded box (the image texture).
     pub const IMAGE: f32 = 1.0;
-    /// A glyph's coverage from the mask atlas, in the instance's colour.
+    /// A glyph's coverage from the mask atlas, in the instance's colour, corrected for that
+    /// colour (`text_cover`).
     pub const MASK: f32 = 2.0;
     /// A colour glyph (emoji) from the colour atlas.
     pub const COLOR: f32 = 3.0;
@@ -37,10 +38,8 @@ layout(location = 2) in vec4 a_radii;
 layout(location = 3) in vec4 a_color;
 layout(location = 4) in vec4 a_color2;
 layout(location = 5) in vec4 a_border;
-layout(location = 6) in vec4 a_ripple;
-layout(location = 7) in vec4 a_ripple_color;
-layout(location = 8) in vec4 a_params;
-layout(location = 9) in vec4 a_uv;
+layout(location = 6) in vec4 a_params;
+layout(location = 7) in vec4 a_uv;
 // The surface's size, from a buffer each context binds itself: a uniform's value belongs to
 // the program, which every render thread shares, so a plain uniform raced between threads
 // (one surface drew with another's size: cleared, nothing drawn; the flicker, 2026-11-23).
@@ -53,8 +52,6 @@ flat out vec4 v_radii;
 flat out vec4 v_color;
 flat out vec4 v_color2;
 flat out vec4 v_border;
-flat out vec4 v_ripple;
-flat out vec4 v_ripple_color;
 flat out vec4 v_params;
 flat out vec4 v_uv;
 void main() {
@@ -67,8 +64,6 @@ void main() {
     v_color = a_color;
     v_color2 = a_color2;
     v_border = a_border;
-    v_ripple = a_ripple;
-    v_ripple_color = a_ripple_color;
     v_params = a_params;
     v_uv = a_uv;
     // Pixels from the top left; GL's clip space from the bottom left.
@@ -86,8 +81,6 @@ flat in vec4 v_radii;
 flat in vec4 v_color;
 flat in vec4 v_color2;
 flat in vec4 v_border;
-flat in vec4 v_ripple;
-flat in vec4 v_ripple_color;
 flat in vec4 v_params;
 flat in vec4 v_uv;
 uniform sampler2D u_mask;
@@ -99,23 +92,20 @@ const float TAU = 6.283185307179586;
 
 vec4 premul(vec4 c) { return vec4(c.rgb * c.a, c.a); }
 
-// A glyph's texel `t` (its own pixels), nothing outside its slot.
-vec4 glyph_texel(sampler2D atlas, ivec2 t) {
-    if (t.x < 0 || t.y < 0 || float(t.x) >= v_rect.z || float(t.y) >= v_rect.w) return vec4(0.0);
-    return texelFetch(atlas, ivec2(v_uv.xy) + t, 0);
+// A glyph's coverage `a` as the blend must be given it for the text's colour: Skia's mask gamma
+// (SkMaskGamma.cpp, sRGB, contrast 0.5), the same formula as the CPU's (`text::Gamma::correct`),
+// from what the instance carries in `v_color2` (`text::Gamma::packed`: the text's luminance,
+// it and the guessed background's in linear light, the tapered contrast).
+float srgb_encode(float l) {
+    return l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1.0 / 2.4) - 0.055;
 }
-
-// A glyph turned by v_params.y radians about (v_params.z, v_params.w): the screen point `p`
-// turned back into the glyph's own pixels and read between its four nearest texels.
-vec4 turned(sampler2D atlas, vec2 p) {
-    float c = cos(v_params.y), s = sin(v_params.y);
-    vec2 d = p - v_params.zw;
-    vec2 q = vec2(c * d.x + s * d.y, -s * d.x + c * d.y) + v_params.zw - v_rect.xy - 0.5;
-    vec2 i = floor(q), f = q - i;
-    ivec2 b = ivec2(i);
-    vec4 a = mix(glyph_texel(atlas, b), glyph_texel(atlas, b + ivec2(1, 0)), f.x);
-    vec4 e = mix(glyph_texel(atlas, b + ivec2(0, 1)), glyph_texel(atlas, b + ivec2(1, 1)), f.x);
-    return mix(a, e, f.y);
+float text_cover(float a) {
+    float src = v_color2.x;
+    float dst = 1.0 - src;
+    float srca = a + (1.0 - a) * v_color2.w * a;
+    if (abs(src - dst) < 1.0 / 256.0) return srca;
+    float o = srgb_encode(v_color2.y * srca + (1.0 - srca) * v_color2.z);
+    return clamp((o - dst) / (src - dst), 0.0, 1.0);
 }
 
 // How much of the pixel a shape covers, from its signed distance at the pixel's centre.
@@ -123,7 +113,7 @@ float cover(float d) { return clamp(0.5 - d, 0.0, 1.0); }
 
 // A box of half size `b` centred on the origin, corners `r` (top left, top right, bottom
 // right, bottom left; y down), already fitted to the box. Each corner is a superellipse of
-// exponent n inside its r x r square (`compositor::corner_power`: 4, continuous as Hyprland's
+// exponent n inside its r x r square (`compositor::corner_power`: 4, continuous as the user's
 // windows' corners, easing to a circle's 2 as the corner becomes a capsule's end); its distance
 // is the n-norm's over the norm's gradient, exact on the edge, so anti-aliasing is one pixel.
 float sd_box(vec2 p, vec2 b, vec4 r) {
@@ -137,17 +127,6 @@ float sd_box(vec2 p, vec2 b, vec4 r) {
         return rr * (s - 1.0) / length(g);
     }
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rr;
-}
-
-// The press ripple over `c`: solid to 0.3 of its radius, gone by 0.5.
-vec4 ripple(vec4 c) {
-    if (v_ripple.z <= 0.0) {
-        return c;
-    }
-    float f = length(v_pos - v_ripple.xy) / v_ripple.z;
-    float a = v_ripple_color.a * (1.0 - clamp((f - 0.3) / 0.2, 0.0, 1.0));
-    vec4 r = vec4(v_ripple_color.rgb * a, a);
-    return r + c * (1.0 - r.a);
 }
 
 // Evan Wallace's rounded-box shadow, as Zed's GPUI draws it: the box convolved with a
@@ -196,7 +175,7 @@ void main() {
                                        : (v_pos.y - v_rect.y) / v_rect.w;
             fill = mix(v_color, v_color2, clamp(t, 0.0, 1.0));
         }
-        vec4 c = ripple(premul(fill)) * cov;
+        vec4 c = premul(fill) * cov;
         float bw = v_params.y;
         if (bw > 0.0) {
             // The border is the band inside the edge, `bw` deep, drawn over the fill.
@@ -206,15 +185,11 @@ void main() {
         o_color = c;
     } else if (k == 1) {
         vec2 uv = (v_pos - v_rect.xy) / v_rect.zw;
-        vec4 c = ripple(texture(u_image, uv) * v_color.a);
+        vec4 c = texture(u_image, uv) * v_color.a;
         o_color = c * cover(sd_box(p, half_size, v_radii));
-    } else if (k == 2 && v_params.y != 0.0) {
-        o_color = premul(v_color) * turned(u_mask, v_pos).r;
-    } else if (k == 3 && v_params.y != 0.0) {
-        o_color = turned(u_glyphs, v_pos) * v_color.a;
     } else if (k == 2) {
         ivec2 t = ivec2(v_uv.xy + floor(v_pos - v_rect.xy));
-        o_color = premul(v_color) * texelFetch(u_mask, t, 0).r;
+        o_color = premul(v_color) * text_cover(texelFetch(u_mask, t, 0).r);
     } else if (k == 3) {
         ivec2 t = ivec2(v_uv.xy + floor(v_pos - v_rect.xy));
         o_color = texelFetch(u_glyphs, t, 0) * v_color.a;
@@ -268,13 +243,29 @@ void main() {
         // centred on the opposite corner.
         float s = min(v_rect.z, v_rect.w);
         float dsq = sd_box(p, vec2(s * 0.5), vec4(0.0));
-        float dc = s - length(p + v_params.zw * s * 0.5);
+        // The continuous corner's quarter (superellipse, exponent 4, as every rounded box's
+        // corner and the compositor's windows), not a circle.
+        vec2 u = abs(p + v_params.zw * s * 0.5) / s;
+        float m = pow(pow(u.x, 4.0) + pow(u.y, 4.0), 0.25);
+        vec2 g = pow(u / max(m, 1e-4), vec2(3.0));
+        float dc = s * (1.0 - m) / max(length(g), 1e-4);
         o_color = premul(v_color) * cover(max(dsq, dc));
     } else if (k == 7) {
         float sigma = v_params.y;
-        float corner = min(v_radii.x, min(half_size.x, half_size.y));
-        float a = sigma < 0.5 ? cover(sd_box(p, half_size, vec4(corner)))
+        float largest = max(max(v_radii.x, v_radii.y), max(v_radii.z, v_radii.w));
+        float corner = min(largest, min(half_size.x, half_size.y));
+        float a = sigma < 0.5 ? cover(sd_box(p, half_size, v_radii))
                               : shadow(p, half_size, sigma, corner);
+        // Never under the box that casts it (`v_params.z` above the shadow's), in its own
+        // shape, each corner its own, as CSS's box-shadow: seen through a see-through box, it
+        // darkened the glass near its edges; with one radius for all four, a sliver at each
+        // square corner showed as a second curve.
+        // The box left out is the whole one, the shadow's grown back by its insets
+        // (`v_color2`: top, right, bottom, left).
+        vec4 ins = v_color2;
+        vec2 whole = half_size + 0.5 * vec2(ins.w + ins.y, ins.x + ins.z);
+        vec2 q = p + vec2(0.5 * (ins.w - ins.y), v_params.z + 0.5 * (ins.x - ins.z));
+        a *= 1.0 - cover(sd_box(q, whole, v_radii));
         o_color = vec4(0.0, 0.0, 0.0, v_color.a * a);
     } else {
         o_color = texelFetch(u_image, ivec2(floor(v_pos - v_uv.xy)), 0);

@@ -42,8 +42,37 @@ impl PartialEq for Pixels {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Image {
+    /// As the spec gives it: a path, a `file://` URI or a theme icon's name (`file_of`).
     Path(String),
     Rgba(Pixels),
+}
+
+/// What a notification kestrel makes itself is about, tagged where it is made: what it may do
+/// (come through Do not disturb, be a Notifications row) is read from this, never inferred
+/// from its app name or its buttons (an `kestrel-agent:` button let a failed or finished
+/// agent's notice through Do not disturb as if it waited on an approval).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Own {
+    /// Anything else (an app's, or kestrel's own system notices).
+    #[default]
+    None,
+    /// An agent waiting on the user (an approval, a question).
+    AgentWaiting,
+    /// An agent's turn done.
+    AgentDone,
+    /// An agent failed.
+    AgentFailed,
+    /// A capture of the user's own (a screenshot, a recording saved): its card or banner said it at
+    /// once, so it is history to find, never a row arriving in an open Desk (that reflowed the
+    /// Desk under a screenshot of it: a report 2026-12-15).
+    Capture,
+}
+
+impl Own {
+    /// One of an agent's (the Desk's Agents shows the session itself).
+    pub fn agent(self) -> bool {
+        matches!(self, Own::AgentWaiting | Own::AgentDone | Own::AgentFailed)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +97,49 @@ pub struct Notification {
     /// It updates one already shown (`replaces_id`): a progress or a changed message, which
     /// does not sound again.
     pub replaced: bool,
+    /// The spec's `resident` hint: it stays after one of its actions is invoked (a reminder
+    /// with "Snooze"), until dismissed or closed by its app.
+    pub resident: bool,
+    /// It shows a progress (the spec's `value` hint: a download, a copy): its updates never
+    /// sound.
+    pub progress: bool,
+    /// The spec's `transient` hint: it shows as a banner but is never kept in the list or the
+    /// history (a volume change, a screenshot taken: passing news).
+    pub transient: bool,
+    /// The spec's `category` hint ("im.received", "email.arrived", "device.added"), empty when
+    /// it gives none: what kind of thing it is (the Desk groups by it).
+    pub category: String,
+    /// kestrel's own tag (`Own`); an app's is always `Own::None`.
+    pub own: Own,
+    /// The connection that sent it (its unique bus name): a reply goes to it alone.
+    pub sender: String,
+    /// It can be answered in place (KDE's inline reply, which Telegram, KDE Connect and the
+    /// Chromium apps use): its `inline-reply` action, kept out of its buttons.
+    pub reply: Option<Reply>,
+}
+
+/// An inline reply a notification asks for (plasma-workspace libnotificationmanager:
+/// notification.cpp, server_p.cpp): its button's words (the `inline-reply` action's label),
+/// and the field's placeholder (`x-kde-reply-placeholder-text`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    pub label: String,
+    pub placeholder: String,
+}
+
+/// The `inline-reply` action taken out of `actions` as its own `Reply` (the first only, as
+/// KDE's server takes it).
+fn take_reply(
+    actions: &mut Vec<(String, String)>,
+    hints: &HashMap<String, OwnedValue>,
+) -> Option<Reply> {
+    let i = actions.iter().position(|(k, _)| k == "inline-reply")?;
+    let (_, label) = actions.remove(i);
+    let placeholder = hints
+        .get("x-kde-reply-placeholder-text")
+        .and_then(|v| String::try_from(v.clone()).ok())
+        .unwrap_or_default();
+    Some(Reply { label, placeholder })
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +153,31 @@ pub enum Reason {
     Expired = 1,
     Dismissed = 2,
     Closed = 3,
+    /// The spec's "undefined/reserved": a duplicate never shown (`SAME_WITHIN`).
+    Undefined = 4,
+}
+
+/// A notification the same as one taken this recently (its app, words and buttons) is one
+/// card, not two: a web app open in several tabs sends each message once per tab. The
+/// duplicate is never shown and its sender hears it closed (Omarchy's two-second rule).
+const SAME_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The notifications taken in the last `SAME_WITHIN`: what each says (hashed) and when.
+static RECENT: Mutex<Vec<(u64, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// Whether a new notification saying `what` repeats one taken within `SAME_WITHIN`; if not,
+/// it is remembered.
+fn repeats(what: u64) -> bool {
+    let now = std::time::Instant::now();
+    let mut recent = RECENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    recent.retain(|(_, at)| now.duration_since(*at) < SAME_WITHIN);
+    if recent.iter().any(|(k, _)| *k == what) {
+        return true;
+    }
+    recent.push((what, now));
+    false
 }
 
 /// The server's connection while it runs, for the signals the shell sends (closed, an
@@ -122,6 +219,19 @@ impl Ids {
             }
         }
     }
+}
+
+/// The last id given out, kept with the history so a restarted shell goes on from it.
+pub fn last_id() -> u32 {
+    ids().last
+}
+
+/// After a restart: ids go on from `last`, and `kept` (restored notifications whose apps may
+/// still be running, and still close, update or answer them by id) are never given again.
+pub fn resume(last: u32, kept: impl IntoIterator<Item = u32>) {
+    let mut ids = ids();
+    ids.last = ids.last.max(last);
+    ids.shown.extend(kept);
 }
 
 /// The ids the shell shows now, after every change to its list: a new notification never gets
@@ -226,10 +336,58 @@ fn image_from_hints(hints: &HashMap<String, OwnedValue>) -> Option<Image> {
             && let Ok(p) = String::try_from(v.clone())
             && !p.is_empty()
         {
-            return Some(Image::Path(p.trim_start_matches("file://").to_string()));
+            // Kept as given (a file, a URI or a theme icon's name): `file_of` reads it.
+            return Some(Image::Path(p));
         }
     }
     None
+}
+
+/// A notification's icon or picture as the spec gives it (`app_icon`, the `image-path` hint),
+/// as a file: a `file://` URI (its `%XX` escapes decoded) or an absolute path is that file;
+/// anything else is the name of an icon in the icon theme ("gtk-dialog-info"), found as every
+/// icon is (`icons::lookup`: an .svg or a .png). The one reading for both, done where it is
+/// drawn, so a name kept in the history is found again when the theme has it. None: a name in
+/// no theme.
+pub fn file_of(p: &str) -> Option<std::path::PathBuf> {
+    if p.is_empty() {
+        return None;
+    }
+    let file = match p.strip_prefix("file://") {
+        Some(uri) => unescape(uri),
+        None => p.to_string(),
+    };
+    let path = std::path::Path::new(&file);
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    crate::icons::lookup(&file)
+}
+
+/// A URI's path with its `%XX` escapes decoded ("My%20Pictures" is "My Pictures"); an escape
+/// that is not two hex digits is kept as written.
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (
+            b[i],
+            b.get(i + 1).copied().and_then(hex),
+            b.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[interface(name = "org.freedesktop.Notifications")]
@@ -245,7 +403,30 @@ impl Server {
         actions: Vec<String>,
         hints: HashMap<String, OwnedValue>,
         expire_timeout: i32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> u32 {
+        let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
+        // A repeat of one just taken: its own id (never shown), and closed at its sender once
+        // it has that id (the reply goes first).
+        if replaces_id == 0 {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (&app_name, &summary, &body, &actions).hash(&mut h);
+            if repeats(h.finish()) {
+                let id = {
+                    let mut ids = ids();
+                    let id = ids.next();
+                    ids.shown.remove(&id);
+                    id
+                };
+                log::debug!("notification from {app_name:?} repeats one shown: {id} closed");
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    closed(id, Reason::Undefined).await;
+                });
+                return id;
+            }
+        }
         let id = {
             let mut ids = ids();
             if replaces_id > 0 {
@@ -264,6 +445,24 @@ impl Server {
             .and_then(|v| String::try_from(v.clone()).ok())
             .unwrap_or_default();
         let sound = sound_from_hints(&hints);
+        let resident = hints
+            .get("resident")
+            .and_then(|v| bool::try_from(v.clone()).ok())
+            .unwrap_or(false);
+        let transient = hints
+            .get("transient")
+            .and_then(|v| bool::try_from(v.clone()).ok())
+            .unwrap_or(false);
+        let category = hints
+            .get("category")
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .unwrap_or_default();
+        let mut actions: Vec<(String, String)> = actions
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| (c[0].clone(), c[1].clone()))
+            .collect();
+        let reply = take_reply(&mut actions, &hints);
         let n = Notification {
             id,
             desktop: desktop.clone(),
@@ -279,17 +478,20 @@ impl Server {
             },
             summary,
             body: clean_body(&body),
-            actions: actions
-                .chunks(2)
-                .filter(|c| c.len() == 2)
-                .map(|c| (c[0].clone(), c[1].clone()))
-                .collect(),
+            actions,
             image: image_from_hints(&hints),
             urgency,
             timeout: expire_timeout,
             time: SystemTime::now(),
             sound,
             replaced: replaces_id > 0,
+            resident,
+            progress: hints.contains_key("value"),
+            transient,
+            category,
+            own: Own::None,
+            sender,
+            reply,
         };
         let _ = self.tx.send(Event::Added(Box::new(n)));
         id
@@ -312,6 +514,7 @@ impl Server {
             "icon-static",
             "persistence",
             "sound",
+            "inline-reply",
         ]
     }
 
@@ -326,9 +529,27 @@ impl Server {
         reason: u32,
     ) -> zbus::Result<()>;
 
+    /// KDE's inline reply: what was typed, sent to the notification's sender alone (a targeted
+    /// signal, as plasma-workspace's `sendReplyText`), never broadcast on the bus.
+    #[zbus(signal)]
+    async fn notification_replied(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        text: &str,
+    ) -> zbus::Result<()>;
+
     #[zbus(signal)]
     async fn action_invoked(emitter: &SignalEmitter<'_>, id: u32, action: &str)
     -> zbus::Result<()>;
+
+    /// The spec's (1.2) token for the window an action brings up, sent just before
+    /// `ActionInvoked`: GLib, Qt and Firefox activate their window with it.
+    #[zbus(signal)]
+    async fn activation_token(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        token: &str,
+    ) -> zbus::Result<()>;
 }
 
 /// Bodies may carry a little markup; kestrel shows plain text.
@@ -343,11 +564,12 @@ fn clean_body(s: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // `&amp;` last: decoded first, the text "&amp;lt;" became "<" instead of "&lt;".
+    out.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
         // Chat apps send Markdown (Discord's **bold**): the marks are noise as plain text.
         .replace("**", "")
         .replace("~~", "")
@@ -376,10 +598,71 @@ pub async fn closed(id: u32, reason: Reason) {
     }
 }
 
-pub async fn invoke(id: u32, action: String) {
+/// Tell the sender one of its actions was chosen, with a token to bring its window forward
+/// (`crate::activation`: the user pressed it); a notification that is not `resident` goes with it,
+/// and its sender is told so.
+pub async fn invoke(id: u32, action: String, resident: bool) {
+    let token = crate::activation::token().await;
     if let Some(e) = emitter().await {
+        if let Some(t) = token {
+            let _ = Server::activation_token(&e, id, &t).await;
+        }
         let _ = Server::action_invoked(&e, id, &action).await;
-        let _ = Server::notification_closed(&e, id, Reason::Dismissed as u32).await;
+        if !resident {
+            let _ = Server::notification_closed(&e, id, Reason::Dismissed as u32).await;
+        }
+    }
+}
+
+/// Answers notification `id` in place with `text`, to its `sender` alone, and closes it, as
+/// KDE's server does after a reply.
+pub async fn reply(id: u32, sender: String, text: String) {
+    let Some(e) = emitter().await else {
+        return;
+    };
+    let Ok(to) = zbus::names::BusName::try_from(sender) else {
+        log::warn!("notification {id}: no sender to send its reply to");
+        return;
+    };
+    let e = e.set_destination(to);
+    if let Err(err) = Server::notification_replied(&e, id, &text).await {
+        log::warn!("notification {id}: its reply was not sent ({err})");
+    }
+    closed(id, Reason::Dismissed).await;
+}
+
+/// Sends a notification from a process of kestrel's own (the idle manager, the lock) to the
+/// desktop's notification server, as any app does (`Notify`): for a failure the user must
+/// hear about. Its own failure is logged.
+pub async fn tell(app: &str, summary: &str, body: &str) {
+    let sent = async {
+        let c = crate::dbus::session().await?;
+        let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> =
+            [("urgency", zbus::zvariant::Value::U8(2))].into();
+        crate::dbus::proxy(
+            &c,
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+        )
+        .await?
+        .call::<_, _, u32>(
+            "Notify",
+            &(
+                app,
+                0u32,
+                "dialog-error",
+                summary,
+                body,
+                Vec::<&str>::new(),
+                hints,
+                -1i32,
+            ),
+        )
+        .await
+    };
+    if let Err(e) = sent.await {
+        log::error!("notification not sent ({summary}): {e}");
     }
 }
 
@@ -391,7 +674,6 @@ pub fn stream() -> impl Stream<Item = Event> {
         let conn = async {
             crate::dbus::builder(crate::dbus::Bus::Session, crate::dbus::CALL_TIMEOUT)?
                 .serve_at("/org/freedesktop/Notifications", server)?
-                .name("org.freedesktop.Notifications")?
                 .build()
                 .await
         }
@@ -399,10 +681,14 @@ pub fn stream() -> impl Stream<Item = Event> {
         let conn = match conn {
             Ok(c) => c,
             Err(e) => {
-                log::warn!("notifications: another server owns the name ({e})");
+                log::error!("notifications: the bus connection could not be made ({e})");
                 return;
             }
         };
+        if let Err(e) = crate::dbus::own(&conn, "org.freedesktop.Notifications").await {
+            log::error!("notifications: {e}");
+            return;
+        }
         *SERVER
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
@@ -427,6 +713,44 @@ pub fn stream() -> impl Stream<Item = Event> {
 
 #[cfg(test)]
 mod tests {
+    /// KDE's inline reply: the `inline-reply` action becomes the reply (its label, the hint's
+    /// placeholder), out of the buttons; the other actions stay in order.
+    #[test]
+    fn an_inline_reply_is_taken_out_of_the_buttons() {
+        use std::collections::HashMap;
+        let pair = |k: &str, l: &str| (k.to_string(), l.to_string());
+        let mut actions = vec![
+            pair("default", "Open"),
+            pair("inline-reply", "Reply"),
+            pair("mute", "Mute chat"),
+        ];
+        let hints: HashMap<String, zbus::zvariant::OwnedValue> = [(
+            "x-kde-reply-placeholder-text".to_string(),
+            zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from("Message Ana"))
+                .unwrap(),
+        )]
+        .into();
+        let r = super::take_reply(&mut actions, &hints).unwrap();
+        assert_eq!(
+            (r.label.as_str(), r.placeholder.as_str()),
+            ("Reply", "Message Ana")
+        );
+        assert_eq!(
+            actions,
+            [pair("default", "Open"), pair("mute", "Mute chat")]
+        );
+        assert!(super::take_reply(&mut actions, &HashMap::new()).is_none());
+    }
+
+    /// The same words twice at once are one card; different words, or later, are not.
+    #[test]
+    fn a_repeat_within_two_seconds_is_one() {
+        use super::repeats;
+        assert!(!repeats(0xdead_0001));
+        assert!(repeats(0xdead_0001), "the same, at once");
+        assert!(!repeats(0xdead_0002), "different words");
+    }
+
     #[test]
     fn image_data_from_any_sender_cannot_panic() {
         use super::decode_rgba;

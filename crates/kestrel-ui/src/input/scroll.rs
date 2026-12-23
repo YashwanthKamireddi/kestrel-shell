@@ -17,24 +17,12 @@ pub(crate) struct Scroll {
     pub(crate) offsets: crate::layout::Offsets,
     /// The scroll boxes of the last commit, in paint order: id, box, farthest offset.
     scrollers: Vec<(Id, Rect, f32)>,
-    /// The last scroll followed a hand directly (a touchpad's fingers, a dragged scrollbar):
-    /// what glides (`El::glide`) moves at once, 1:1, until a wheel notch or a key scrolls.
-    pub(crate) direct: bool,
 }
 
 impl<S> Ui<S> {
-    /// Whether the scroll now under way follows a hand directly (a touchpad's pixels, a
-    /// dragged scrollbar: true) or steps (a wheel's notches, keys: false). Set before the
-    /// scroll's handler runs; what glides (`El::glide`) moves at once while it is true.
-    pub fn set_direct(&mut self, direct: bool) {
-        self.scroll.direct = direct;
-    }
-
     /// The wheel over (`x`, `y`) moves the innermost scroll box there by `dy` pixels (positive:
-    /// on down the content); `direct`: a touchpad's fingers, followed 1:1. True when it moved
-    /// (commit again).
-    pub fn scroll_view(&mut self, x: f32, y: f32, dy: f32, direct: bool) -> bool {
-        self.scroll.direct = direct;
+    /// on down the content). True when it moved (commit again).
+    pub fn scroll_view(&mut self, x: f32, y: f32, dy: f32) -> bool {
         let Some((id, _, max)) = self
             .scroll
             .scrollers
@@ -51,7 +39,6 @@ impl<S> Ui<S> {
     /// The keys move the view's first scroll box by `dy` pixels, or (`to_end`: `Some`) to its
     /// start or end. True when it moved.
     pub fn scroll_keys(&mut self, dy: f32, to_end: Option<bool>) -> bool {
-        self.scroll.direct = false;
         let Some((id, _, max)) = self.scroll.scrollers.first().copied() else {
             return false;
         };
@@ -71,10 +58,9 @@ impl<S> Ui<S> {
         // KESTREL_TRACE: every scroll step, to find a scroll that moves where it should not.
         if kestrel_scene::tracing() {
             log::info!(
-                "{:.1} scroll {}: {now:.1} + {dy:.1} -> {to:.1} (max {max:.1}, direct {})",
+                "{:.1} scroll {}: {now:.1} + {dy:.1} -> {to:.1} (max {max:.1})",
                 kestrel_scene::trace_ms(),
                 self.path(id),
-                self.scroll.direct
             );
         }
         self.scroll.offsets.insert(id, to);
@@ -126,9 +112,11 @@ impl<S> Ui<S> {
             clamped = false;
         }
         // An element to keep in view (`El::reveal`) partly out of its scroll box: the box
-        // moves just enough to show it whole.
+        // moves just enough to show it whole. So does the keyboard's place, once after it moved
+        // (Tab down a long page scrolls it, as GTK's and a browser's do).
+        let keyed = self.take_reveal();
         for (n, l) in laid.iter().enumerate() {
-            if !l.el.reveal {
+            if !l.el.reveal && keyed != Some(l.id) {
                 continue;
             }
             let mut up = l.parent;
@@ -187,13 +175,10 @@ mod scroll_tests {
         let v = list();
         let _ = ui.commit(&v, 200.0, 400.0);
         // The box is 100 tall over 300 of rows: it scrolls at most 200.
-        assert!(ui.scroll_view(10.0, 10.0, 120.0, false));
+        assert!(ui.scroll_view(10.0, 10.0, 120.0));
         let _ = ui.commit(&v, 200.0, 400.0);
-        assert!(ui.scroll_view(10.0, 10.0, 500.0, false));
-        assert!(
-            !ui.scroll_view(10.0, 10.0, 10.0, false),
-            "already at the end"
-        );
+        assert!(ui.scroll_view(10.0, 10.0, 500.0));
+        assert!(!ui.scroll_view(10.0, 10.0, 10.0), "already at the end");
         let _ = ui.commit(&v, 200.0, 400.0);
         // Scrolled to the end: rows 4 and 5 show; a press at the box's top lands on row 4.
         ui.button_down(10.0, 10.0);
@@ -237,7 +222,7 @@ mod shrink_reveal_tests {
     fn reveal_after_the_content_shrank_shows_the_marked_row() {
         let mut ui: Ui<u32> = Ui::new();
         let _ = ui.commit(&grid(20, None), 200.0, 400.0);
-        assert!(ui.scroll_view(10.0, 10.0, 900.0, false));
+        assert!(ui.scroll_view(10.0, 10.0, 900.0));
         let _ = ui.commit(&grid(20, None), 200.0, 400.0);
         // Now 6 rows (max offset 200), row 5 (250..300) kept in view.
         let _ = ui.commit(&grid(6, Some(5)), 200.0, 400.0);

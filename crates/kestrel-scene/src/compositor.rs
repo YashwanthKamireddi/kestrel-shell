@@ -1,4 +1,4 @@
-//! The render side's work for one frame: step animations from the frame clock, flatten the
+//! The render side's work for one frame: step the drivers to the frame's time, flatten the
 //! tree into a draw list, find what changed since the last frame (damage), and draw only that.
 //!
 //! Single-threaded and clock-agnostic: the render thread ([`crate::thread`]) drives it with a
@@ -9,11 +9,10 @@ use std::time::Instant;
 
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, GradientStop, LinearGradient, Mask, Paint,
-    PathBuilder, Pattern, Pixmap, Point, RadialGradient, Shader, SpreadMode, Transform,
+    PathBuilder, Pattern, Pixmap, Point, Shader, SpreadMode, Transform,
 };
 
 use crate::geom::{Px, Rect, add_damage};
-use crate::motion::Clock;
 use crate::scene::{Content, LayerId, Op, Prop, Scene};
 
 /// Damage areas kept apart before they collapse into one.
@@ -29,7 +28,7 @@ pub enum Kind {
     Image,
     Ring,
     Fillet,
-    Shape,
+    Ink,
 }
 
 /// One layer as drawn in a frame, everything resolved to screen space. Two frames with equal
@@ -51,8 +50,6 @@ pub struct DrawCmd {
     pub clip: Px,
     /// The pixels it can touch: its box (plus anti-aliasing) inside `clip`.
     pub bounds: Px,
-    /// Inside a retired layer, playing out its exit: shown, never hit.
-    pub leaving: bool,
     /// What is behind its shape is blurred (`Op::Blur`).
     pub blur: bool,
     /// Its fill's second colour (opacity applied) and direction (`Op::Gradient`).
@@ -60,18 +57,16 @@ pub struct DrawCmd {
     /// The total scale it is drawn at (its own and everything above it), for text and strokes.
     pub scale: f32,
     /// A drop shadow drawn under it: blur, fall (down) and black's alpha (opacity in it).
-    pub shadow: Option<(f32, f32, f32)>,
-    /// A press ripple drawn with its fill: centre (screen), radius, and straight RGBA with the
-    /// layer's opacity and the ripple's strength in alpha.
-    pub ripple: Option<(f32, f32, f32, [f32; 4])>,
+    /// Its shadow: blur, fall, alpha, and the casting box's insets (top, right, bottom, left:
+    /// `Prop::ShadowTop`…).
+    pub shadow: Option<(f32, f32, f32, [f32; 4])>,
     /// A concave corner's filled corner (`Content::Fillet`).
     pub corner: Option<crate::scene::Corner>,
-    /// A shape's morph progress and turn in degrees (`Content::Shape`).
-    pub shape: Option<(f32, f32)>,
-    /// How full a ring is as it is drawn now (`Prop::Fraction`, `Content::Ring`).
+    /// How full a ring is (`Content::Ring`), its arc from the top.
     pub fraction: f32,
-    /// Text turned about its box's centre, in degrees (`Prop::Rotation`; a glyph's wiggle).
-    pub turn: f32,
+    /// The revision of the marks it draws (`Content::Ink`): what changed since another is
+    /// that one's damage, not its box.
+    pub ink: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -83,7 +78,6 @@ struct Visit {
     k: f32,
     opacity: f32,
     clip: Px,
-    leaving: bool,
 }
 
 pub struct Compositor {
@@ -97,7 +91,6 @@ pub struct Compositor {
     /// Full-size, never written: only its rectangle hint (vendored tiny-skia patch) is used, so
     /// a clip is a scan clip with no per-pixel mask stage.
     mask: Mask,
-    clock: Clock,
     frame_no: u64,
     /// A transaction was applied since the last frame.
     changed: bool,
@@ -110,6 +103,18 @@ pub struct Compositor {
 }
 
 impl Compositor {
+    /// Whether `new` takes a `width` × `height` target (not zero, not too large for a pixmap),
+    /// without making one.
+    pub fn fits(width: u32, height: u32) -> bool {
+        width > 0
+            && height > 0
+            && i32::try_from(width)
+                .ok()
+                .and_then(|w| w.checked_mul(4))
+                .and_then(|row| (row as usize).checked_mul(height as usize))
+                .is_some()
+    }
+
     /// A transparent `width` × `height` target. `None` for a zero or huge size.
     pub fn new(width: u32, height: u32) -> Option<Self> {
         Some(Self {
@@ -118,7 +123,6 @@ impl Compositor {
             height,
             pixmap: Pixmap::new(width, height)?,
             mask: Mask::new(width, height)?,
-            clock: Clock::new(),
             frame_no: 0,
             changed: false,
             cmds: Vec::new(),
@@ -163,14 +167,10 @@ impl Compositor {
         }
     }
 
-    /// Something to draw on the next frame: an animation running, or a change not yet shown.
+    /// Something to draw on the next frame: a change not yet shown, or a driver on its way
+    /// (`Op::Drive`).
     pub fn busy(&self) -> bool {
-        self.changed || !self.scene.uncovered.is_empty() || self.scene.animating()
-    }
-
-    /// The next frame starts from rest: its step is one refresh, not the time spent parked.
-    pub fn reset_clock(&mut self) {
-        self.clock.reset();
+        self.changed || !self.scene.uncovered.is_empty() || self.scene.driven()
     }
 
     /// Draws the frame shown at `now`. Returns whether anything changed (damage is non-empty).
@@ -178,13 +178,11 @@ impl Compositor {
         self.frame_for(now, true)
     }
 
-    /// The frame shown at `now`: animations stepped, its draw list and damage worked out, and,
-    /// when `pixels`, drawn on the CPU into [`Compositor::pixmap`]. Without (a GPU target draws
-    /// the draw list itself) nothing is rasterised. Returns whether anything changed.
+    /// The frame shown at `now`: drivers stepped to it, its draw list and damage worked out,
+    /// and, when `pixels`, drawn on the CPU into [`Compositor::pixmap`]. Without (a GPU target
+    /// draws the draw list itself) nothing is rasterised. Returns whether anything changed.
     pub fn frame_for(&mut self, now: Instant, pixels: bool) -> bool {
-        let dt = self.clock.tick(now);
-        self.scene.advance(dt, now);
-        self.scene.reap();
+        self.scene.drive(now);
         self.frame_no += 1;
         self.changed = false;
         // Pixels given up for a GPU target: back at full size, and all of them drawn again.
@@ -249,7 +247,6 @@ impl Compositor {
                 k: 1.0,
                 opacity: 1.0,
                 clip: screen,
-                leaving: false,
             });
         }
         while let Some(v) = self.stack.pop() {
@@ -257,18 +254,12 @@ impl Compositor {
                 continue;
             };
             l.seen = frame;
-            let leaving = v.leaving || l.retired;
             let opacity = v.opacity * l.get(Prop::Opacity).clamp(0.0, 1.0);
-            let width = if l.edges {
-                l.get(Prop::Right) - l.get(Prop::X)
-            } else {
-                l.get(Prop::Width)
-            };
             // Laid out in its parent's (scaled) space, then scaled about its own centre.
             let laid = Rect::new(
                 v.x + l.get(Prop::X) * v.k,
                 v.y + l.get(Prop::Y) * v.k,
-                width.max(0.0) * v.k,
+                l.get(Prop::Width).max(0.0) * v.k,
                 l.get(Prop::Height).max(0.0) * v.k,
             );
             let own = l.get(Prop::Scale).max(0.0);
@@ -300,10 +291,10 @@ impl Compositor {
                 Content::Rect => Some(Kind::Rect),
                 Content::RoundedRect => Some(Kind::RoundedRect),
                 Content::Text(_) => Some(Kind::Text),
-                Content::Image(_) => Some(Kind::Image),
+                Content::Image(_) | Content::Frame(_) => Some(Kind::Image),
                 Content::Ring(_) => Some(Kind::Ring),
                 Content::Fillet(_) => Some(Kind::Fillet),
-                Content::Shape(_) => Some(Kind::Shape),
+                Content::Ink(_) => Some(Kind::Ink),
             };
             let cmd = kind.and_then(|kind| {
                 let color = [
@@ -321,12 +312,19 @@ impl Compositor {
                                 l.get(Prop::ShadowBlur).max(0.0) * k,
                                 l.get(Prop::ShadowY) * k,
                                 a,
+                                [
+                                    Prop::ShadowTop,
+                                    Prop::ShadowRight,
+                                    Prop::ShadowBottom,
+                                    Prop::ShadowLeft,
+                                ]
+                                .map(|p| l.get(p).max(0.0) * k),
                             )
                         },
                     )
                 };
                 let reach = match shadow {
-                    Some((blur, y, _)) => {
+                    Some((blur, y, _, _)) => {
                         let r = crate::shadow::reach(blur);
                         Rect::new(
                             rect.x - r,
@@ -335,31 +333,20 @@ impl Compositor {
                             rect.h + 2.0 * r + y.abs(),
                         )
                     }
-                    // Turned text reaches past its box: the circle round its corners.
-                    None if kind == Kind::Text && l.get(Prop::Rotation) != 0.0 => {
-                        let r = rect.w.hypot(rect.h) / 2.0;
-                        let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-                        Rect::new(cx - r, cy - r, 2.0 * r, 2.0 * r)
-                    }
-                    // A turned or overshooting shape reaches past its square.
-                    None if kind == Kind::Shape => {
-                        let m = rect.w.min(rect.h) * 0.3;
-                        Rect::new(rect.x - m, rect.y - m, rect.w + 2.0 * m, rect.h + 2.0 * m)
-                    }
                     None => rect,
                 };
                 let bounds = Px::around(reach, AA_MARGIN).intersect(&clip);
-                let rippling = l.get(Prop::RippleAlpha) > 0.0 && l.get(Prop::RippleRadius) > 0.0;
-                // A clear box with a border is still seen: its border (a selection ring).
+                // A clear box with a border is still seen: its border (a selection ring); so is
+                // one with a shadow: its shadow (a see-through card's, cast by a clear box under
+                // it, never under itself).
                 let bordered = l.get(Prop::BorderWidth) > 0.0 && l.get(Prop::BorderAlpha) > 0.0;
                 let visible = !bounds.is_empty()
                     && opacity > 0.0
-                    // A ring shows its track (and a dial its ticks and needle) whatever its
-                    // reading's colour.
-                    && (matches!(kind, Kind::Image | Kind::Ring)
+                    // A ring shows its track whatever its reading's colour.
+                    && (matches!(kind, Kind::Image | Kind::Ring | Kind::Ink)
                         || color[3] > 0.0
-                        || rippling
-                        || bordered);
+                        || bordered
+                        || shadow.is_some());
                 visible.then_some(DrawCmd {
                     layer: LayerId {
                         index: v.index,
@@ -380,18 +367,6 @@ impl Compositor {
                     border: l.get(Prop::BorderWidth).max(0.0) * k,
                     scale: k,
                     shadow,
-                    ripple: {
-                        let (strength, r) = (l.get(Prop::RippleAlpha), l.get(Prop::RippleRadius));
-                        (strength > 0.0 && r > 0.0).then(|| {
-                            let c = l.ripple_color;
-                            (
-                                rect.x + l.get(Prop::RippleX) * k,
-                                rect.y + l.get(Prop::RippleY) * k,
-                                r * k,
-                                [c[0], c[1], c[2], c[3] * strength.min(1.0) * opacity],
-                            )
-                        })
-                    },
                     border_color: [
                         l.get(Prop::BorderRed).clamp(0.0, 1.0),
                         l.get(Prop::BorderGreen).clamp(0.0, 1.0),
@@ -402,7 +377,6 @@ impl Compositor {
                     opacity,
                     clip,
                     bounds,
-                    leaving,
                     blur: l.blur,
                     gradient: l.gradient.map(|g| {
                         let [r, gr, b, a] = g.to;
@@ -415,22 +389,44 @@ impl Compositor {
                         Content::Fillet(c) => Some(c),
                         _ => None,
                     },
-                    shape: (kind == Kind::Shape)
-                        .then(|| (l.get(Prop::Morph), l.get(Prop::Rotation))),
-                    fraction: l.get(Prop::Fraction),
-                    turn: if kind == Kind::Text {
-                        l.get(Prop::Rotation)
-                    } else {
-                        0.0
+                    fraction: match &l.content {
+                        Content::Ring(r) => r.value,
+                        _ => 0.0,
+                    },
+                    ink: match &l.content {
+                        Content::Ink(i) => i.revision(),
+                        // A new picture published: this layer drawn again.
+                        Content::Frame(f) => f.revision(),
+                        _ => 0,
                     },
                 })
             });
             if cmd != l.last || l.dirty {
-                if let Some(old) = l.last {
-                    add_damage(&mut self.damage, old.bounds, DAMAGE_CAP);
-                }
-                if let Some(new) = cmd {
-                    add_damage(&mut self.damage, new.bounds, DAMAGE_CAP);
+                // Only its marks changed: what they changed is the damage (a stroke's tip),
+                // not its whole box.
+                let marks = match (&l.content, cmd, l.last) {
+                    (Content::Ink(ink), Some(new), Some(old))
+                        if !l.dirty
+                            && DrawCmd {
+                                ink: old.ink,
+                                ..new
+                            } == old =>
+                    {
+                        ink.changed_since(old.ink)
+                            .map(|a| ink_area(new.rect, ink.size(), a).intersect(&new.bounds))
+                    }
+                    _ => None,
+                };
+                match marks {
+                    Some(d) => add_damage(&mut self.damage, d, DAMAGE_CAP),
+                    None => {
+                        if let Some(old) = l.last {
+                            add_damage(&mut self.damage, old.bounds, DAMAGE_CAP);
+                        }
+                        if let Some(new) = cmd {
+                            add_damage(&mut self.damage, new.bounds, DAMAGE_CAP);
+                        }
+                    }
                 }
             }
             l.last = cmd;
@@ -441,20 +437,14 @@ impl Compositor {
             // Children inside a fully transparent or clipped-away layer are not visited; the
             // sweep below takes back what they showed.
             if opacity > 0.0 && !clip.is_empty() {
-                let (ox, oy) = if l.centred {
-                    (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
-                } else {
-                    (rect.x, rect.y)
-                };
                 for &c in l.children.iter().rev() {
                     self.stack.push(Visit {
                         index: c,
-                        x: ox,
-                        y: oy,
+                        x: rect.x,
+                        y: rect.y,
                         k,
                         opacity,
                         clip,
-                        leaving,
                     });
                 }
             }
@@ -506,6 +496,7 @@ impl Compositor {
                     &mut self.shadows,
                     &self.scene,
                     &cmd,
+                    cmd.bounds.intersect(&d),
                 );
             }
         }
@@ -525,13 +516,9 @@ impl Compositor {
         &self.cmds
     }
 
-    /// A property as last drawn (the presentation value).
+    /// A property as last drawn.
     pub fn value(&self, id: LayerId, prop: Prop) -> Option<f32> {
         self.scene.layer(id).map(|l| l.get(prop))
-    }
-
-    pub fn velocity(&self, id: LayerId, prop: Prop) -> Option<f32> {
-        self.scene.layer(id).map(|l| l.ch[prop as usize].velocity())
     }
 
     /// Redraws everything on the next frame (a new buffer with unknown contents).
@@ -544,7 +531,55 @@ impl Compositor {
     }
 }
 
-/// Draws one command inside the mask's rectangle.
+/// Where marks' area `a` (their picture's pixels, the picture `size` big) lands on a layer
+/// drawn at `rect`, in whole pixels with a pixel of anti-aliasing.
+pub(crate) fn ink_area(rect: Rect, size: (u32, u32), a: crate::ink::Area) -> Px {
+    if a[2] <= a[0] || a[3] <= a[1] {
+        return Px::EMPTY;
+    }
+    let (sx, sy) = (rect.w / size.0 as f32, rect.h / size.1 as f32);
+    Px::around(
+        Rect::new(
+            rect.x + a[0] * sx,
+            rect.y + a[1] * sy,
+            (a[2] - a[0]) * sx,
+            (a[3] - a[1]) * sy,
+        ),
+        AA_MARGIN,
+    )
+}
+
+/// Marks (`Content::Ink`) drawn over the layer's box, their picture's pixels scaled to it,
+/// only those reaching into `area`.
+pub(crate) fn draw_ink(
+    pixmap: &mut Pixmap,
+    mask: Option<&Mask>,
+    path_builder: &mut Option<PathBuilder>,
+    text: &mut crate::text::Painter,
+    cmd: &DrawCmd,
+    ink: &crate::ink::Ink,
+    area: Px,
+) {
+    let (w, h) = ink.size();
+    let tf = Transform::from_row(
+        cmd.rect.w / w as f32,
+        0.0,
+        0.0,
+        cmd.rect.h / h as f32,
+        cmd.rect.x,
+        cmd.rect.y,
+    );
+    let visible = [
+        area.x0 as f32,
+        area.y0 as f32,
+        area.x1 as f32,
+        area.y1 as f32,
+    ];
+    ink.paint(pixmap, mask, tf, cmd.opacity, visible, text, path_builder);
+}
+
+/// Draws one command inside the mask's rectangle (`area`).
+#[allow(clippy::too_many_arguments)]
 fn draw(
     pixmap: &mut Pixmap,
     mask: &Mask,
@@ -553,31 +588,41 @@ fn draw(
     shadows: &mut crate::shadow::Shadows,
     scene: &Scene,
     cmd: &DrawCmd,
+    area: Px,
 ) {
     // Nothing with no area to draw (a meter's fill at 0, a layer shrunk to nothing): tiny-skia
     // only warns about an empty path, hundreds of times a day in the journal.
     if cmd.kind != Kind::Text && (cmd.rect.w <= 0.0 || cmd.rect.h <= 0.0) {
         return;
     }
-    if let Some((blur, y, alpha)) = cmd.shadow {
+    if let Some((blur, y, alpha, [top, right, bottom, left])) = cmd.shadow {
         let r = cmd.radius.iter().copied().fold(0.0, f32::max);
-        let below = Rect::new(cmd.rect.x, cmd.rect.y + y, cmd.rect.w, cmd.rect.h);
-        shadows.draw(pixmap, mask, below, r, blur, alpha);
+        let below = Rect::new(
+            cmd.rect.x + left,
+            cmd.rect.y + y + top,
+            (cmd.rect.w - left - right).max(0.0),
+            (cmd.rect.h - top - bottom).max(0.0),
+        );
+        // Never under its own box, as CSS's box-shadow: seen through a see-through box (frosted
+        // glass), the shadow under it darkened the glass, most near its edges.
+        let size = (pixmap.width(), pixmap.height());
+        let outside = outside_of(size, area, cmd.rect, cmd.radius);
+        shadows.draw(
+            pixmap,
+            outside.as_ref().unwrap_or(mask),
+            below,
+            r,
+            blur,
+            alpha,
+        );
     }
     if cmd.kind == Kind::Text {
         if let Some(Content::Text(run)) = scene.layer(cmd.layer).map(|l| &l.content) {
-            let turn = (cmd.turn != 0.0).then(|| {
-                (
-                    cmd.turn,
-                    (cmd.rect.x + cmd.rect.w / 2.0, cmd.rect.y + cmd.rect.h / 2.0),
-                )
-            });
             text.draw(
                 run,
                 (cmd.rect.x, cmd.rect.y),
                 cmd.scale,
                 cmd.color,
-                turn,
                 pixmap,
                 Some(mask),
             );
@@ -596,9 +641,9 @@ fn draw(
         }
         return;
     }
-    if cmd.kind == Kind::Shape {
-        if let Some(Content::Shape(m)) = scene.layer(cmd.layer).map(|l| &l.content) {
-            draw_shape(pixmap, mask, path_builder, cmd, m);
+    if cmd.kind == Kind::Ink {
+        if let Some(Content::Ink(ink)) = scene.layer(cmd.layer).map(|l| &l.content) {
+            draw_ink(pixmap, Some(mask), path_builder, text, cmd, ink, area);
         }
         return;
     }
@@ -675,9 +720,9 @@ fn draw(
         Kind::Rect => [0.0; 4],
         Kind::RoundedRect | Kind::Image => cmd.radius,
         // Drawn above, from its glyphs or as strokes.
-        Kind::Text | Kind::Ring | Kind::Fillet | Kind::Shape => return,
+        Kind::Text | Kind::Ring | Kind::Fillet | Kind::Ink => return,
     };
-    if radius.iter().all(|r| *r <= 0.0) && cmd.border <= 0.0 && cmd.ripple.is_none() {
+    if radius.iter().all(|r| *r <= 0.0) && cmd.border <= 0.0 {
         pixmap.fill_rect(r, &paint, Transform::identity(), Some(mask));
         return;
     }
@@ -692,22 +737,6 @@ fn draw(
                 Transform::identity(),
                 Some(mask),
             );
-            if let Some((x, y, r, c)) = cmd.ripple
-                && let Some(spot) = ripple(x, y, r, c)
-            {
-                let paint = Paint {
-                    shader: spot,
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                pixmap.fill_path(
-                    &path,
-                    &paint,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    Some(mask),
-                );
-            }
             *path_builder = Some(path.clear());
             if cmd.border > 0.0 && cmd.kind != Kind::Image {
                 stroke_border(pixmap, mask, path_builder, cmd, radius);
@@ -717,27 +746,16 @@ fn draw(
     }
 }
 
-/// A press ripple's paint: a spot at (`x`, `y`) solid to 0.3 of `r`, gone by 0.5.
-fn ripple(x: f32, y: f32, r: f32, c: [f32; 4]) -> Option<Shader<'static>> {
-    let solid = Color::from_rgba(c[0], c[1], c[2], c[3].clamp(0.0, 1.0))?;
-    let clear = Color::from_rgba(c[0], c[1], c[2], 0.0)?;
-    RadialGradient::new(
-        Point::from_xy(x, y),
-        Point::from_xy(x, y),
-        r,
-        vec![
-            GradientStop::new(0.0, solid),
-            GradientStop::new(0.3, solid),
-            GradientStop::new(0.5, clear),
-            GradientStop::new(1.0, clear),
-        ],
-        SpreadMode::Pad,
-        Transform::identity(),
-    )
+/// The handle length of a cubic through a superellipse quarter of exponent `n`'s ends and its
+/// diagonal point, 2^(-1/n), as a share of the radius (0.5523 for a circle).
+pub(crate) fn corner_handle(n: f32) -> f32 {
+    (8.0 * 2f32.powf(-1.0 / n) - 4.0) / 3.0
 }
 
-/// A concave corner in `cmd`'s box: filled at `corner`, cut by a quarter circle of the box's
-/// size centred on the opposite corner.
+/// A concave corner in `cmd`'s box: filled at `corner`, cut by a quarter of the continuous
+/// corner (`CONTINUOUS`, the superellipse every rounded box and the compositor's windows use:
+/// Hyprland's `rounding_power` 4) of the box's size centred on the opposite corner, so a join
+/// turns as the corners beside it do (a circle there met squircles: a report 2026-12-16).
 fn draw_fillet(
     pixmap: &mut Pixmap,
     mask: &Mask,
@@ -745,7 +763,7 @@ fn draw_fillet(
     cmd: &DrawCmd,
     corner: crate::scene::Corner,
 ) {
-    const K: f32 = 0.552_284_8;
+    let k = corner_handle(CONTINUOUS);
     let [r, g, b, a] = cmd.color;
     let Some(color) = Color::from_rgba(r, g, b, a) else {
         return;
@@ -763,8 +781,8 @@ fn draw_fillet(
     pb.move_to(p.0, p.1);
     let p = at(s, 0.0);
     pb.line_to(p.0, p.1);
-    // The arc of the circle centred on (s, s), from (s, 0) round to (0, s).
-    let (c1, c2, e) = (at(s - s * K, 0.0), at(0.0, s - s * K), at(0.0, s));
+    // The quarter centred on (s, s), from (s, 0) round to (0, s).
+    let (c1, c2, e) = (at(s - s * k, 0.0), at(0.0, s - s * k), at(0.0, s));
     pb.cubic_to(c1.0, c1.1, c2.0, c2.1, e.0, e.1);
     pb.close();
     if let Some(path) = pb.finish() {
@@ -789,223 +807,6 @@ fn draw_fillet(
 /// A ring gauge in `cmd`'s box (as the shell's `ui::ring`): the track all round, then the arc
 /// from the top, clockwise, with round ends, in many short straight steps (one nearly full arc
 /// showed a glitch where it met its own start).
-/// A dial (`scene::Dial`) in the largest square centred in the box: the track over its sweep,
-/// the reading's arc in the layer's colour, ticks inside it, the redline over its end, and a
-/// needle from the centre to the reading with a hub. Everything scales with the box.
-pub(crate) fn draw_dial(
-    pixmap: &mut Pixmap,
-    mask: &Mask,
-    path_builder: &mut Option<PathBuilder>,
-    cmd: &DrawCmd,
-    ring: &crate::scene::Ring,
-    d: &crate::scene::Dial,
-) {
-    let (cx, cy) = (cmd.rect.x + cmd.rect.w / 2.0, cmd.rect.y + cmd.rect.h / 2.0);
-    let size = cmd.rect.w.min(cmd.rect.h);
-    let width = ring.width * cmd.scale;
-    let r = size / 2.0 - width / 2.0 - 0.5;
-    if r <= 0.0 {
-        return;
-    }
-    let op = cmd.opacity;
-    let paint = |c: [f32; 4]| {
-        Color::from_rgba(c[0], c[1], c[2], c[3] * op).map(|c| Paint {
-            shader: Shader::SolidColor(c),
-            anti_alias: true,
-            ..Paint::default()
-        })
-    };
-    // Angles in radians, clockwise from the top; the sweep is centred on the top, open below.
-    let sweep = d.sweep.clamp(0.05, 1.0) * std::f32::consts::TAU;
-    let start = -sweep / 2.0;
-    let at = |t: f32| start + sweep * t.clamp(0.0, 1.0);
-    let point = |a: f32, rr: f32| (cx + rr * a.sin(), cy - rr * a.cos());
-    let mut pb = path_builder.take().unwrap_or_default();
-    // An arc from t0 to t1 of the sweep, as short line segments (smooth at any size).
-    let arc =
-        |pb: PathBuilder, t0: f32, t1: f32, rr: f32| -> (PathBuilder, Option<tiny_skia::Path>) {
-            let mut pb = pb;
-            let (a0, a1) = (at(t0), at(t1));
-            let steps = (((a1 - a0).abs() * rr) / 2.0).ceil().max(2.0) as usize;
-            for i in 0..=steps {
-                let (x, y) = point(a0 + (a1 - a0) * i as f32 / steps as f32, rr);
-                if i == 0 {
-                    pb.move_to(x, y);
-                } else {
-                    pb.line_to(x, y);
-                }
-            }
-            match pb.finish() {
-                Some(p) => (PathBuilder::new(), Some(p)),
-                None => (PathBuilder::new(), None),
-            }
-        };
-    let stroke = |w: f32, round: bool| tiny_skia::Stroke {
-        width: w,
-        line_cap: if round {
-            tiny_skia::LineCap::Round
-        } else {
-            tiny_skia::LineCap::Butt
-        },
-        ..tiny_skia::Stroke::default()
-    };
-    let mut draw =
-        |pb: PathBuilder, t0: f32, t1: f32, rr: f32, c: [f32; 4], w: f32, round: bool| {
-            let (pb, path) = arc(pb, t0, t1, rr);
-            if let (Some(path), Some(p)) = (path, paint(c)) {
-                pixmap.stroke_path(
-                    &path,
-                    &p,
-                    &stroke(w, round),
-                    Transform::identity(),
-                    Some(mask),
-                );
-            }
-            pb
-        };
-    let value = cmd.fraction.clamp(0.0, 1.0);
-    let red = d.redline.filter(|r| *r < 1.0);
-    // The track, the redline over its end, the reading over both.
-    pb = draw(pb, 0.0, 1.0, r, ring.track, width, true);
-    if let Some(rl) = red {
-        pb = draw(pb, rl, 1.0, r, d.redline_color, width, false);
-    }
-    if value > 0.002 {
-        pb = draw(pb, 0.0, value, r, cmd.color, width, true);
-    }
-    // Ticks inside the track.
-    let n = u32::from(d.major.max(1)) * u32::from(d.minor.max(1));
-    let inner = r - width / 2.0 - size * 0.04;
-    // The sweep's two ends have no tick: the track shows where it ends, and the dial's open
-    // bottom stays clear for its figure.
-    for i in 1..n {
-        let t = i as f32 / n as f32;
-        let major = i % u32::from(d.minor.max(1)) == 0;
-        let len = size * if major { 0.12 } else { 0.07 };
-        let a = at(t);
-        let (x0, y0) = point(a, inner);
-        let (x1, y1) = point(a, inner - len);
-        let c = if red.is_some_and(|rl| t >= rl - 1e-4) {
-            d.redline_color
-        } else if major {
-            d.tick
-        } else {
-            d.minor_tick
-        };
-        pb.move_to(x0, y0);
-        pb.line_to(x1, y1);
-        if let Some(path) = pb.finish() {
-            if let Some(p) = paint(c) {
-                let w = size * if major { 0.035 } else { 0.025 };
-                pixmap.stroke_path(
-                    &path,
-                    &p,
-                    &stroke(w, true),
-                    Transform::identity(),
-                    Some(mask),
-                );
-            }
-            pb = path.clear();
-        } else {
-            pb = PathBuilder::new();
-        }
-    }
-    // The needle and its hub.
-    let a = at(value);
-    let (nx, ny) = point(a, inner - size * 0.04);
-    let (tx, ty) = point(a + std::f32::consts::PI, size * 0.04);
-    pb.move_to(tx, ty);
-    pb.line_to(nx, ny);
-    if let Some(path) = pb.finish() {
-        if let Some(p) = paint(d.needle) {
-            pixmap.stroke_path(
-                &path,
-                &p,
-                &stroke(size * 0.045, true),
-                Transform::identity(),
-                Some(mask),
-            );
-        }
-        pb = path.clear();
-    } else {
-        pb = PathBuilder::new();
-    }
-    pb.push_circle(cx, cy, size * 0.055);
-    if let Some(path) = pb.finish() {
-        if let Some(p) = paint(d.needle) {
-            pixmap.fill_path(
-                &path,
-                &p,
-                tiny_skia::FillRule::Winding,
-                Transform::identity(),
-                Some(mask),
-            );
-        }
-        pb = path.clear();
-    } else {
-        pb = PathBuilder::new();
-    }
-    *path_builder = Some(pb);
-}
-
-/// A Material shape in the largest square centred in the box, at its morph's progress, turned
-/// about the shape's own centre.
-pub(crate) fn draw_shape(
-    pixmap: &mut Pixmap,
-    mask: &Mask,
-    path_builder: &mut Option<PathBuilder>,
-    cmd: &DrawCmd,
-    m: &crate::shape::ShapeMorph,
-) {
-    let [r, g, b, a] = cmd.color;
-    let Some(color) = Color::from_rgba(r, g, b, a) else {
-        return;
-    };
-    let (t, degrees) = cmd.shape.unwrap_or((1.0, 0.0));
-    let s = cmd.rect.w.min(cmd.rect.h);
-    if s <= 0.0 || m.pairs.is_empty() {
-        return;
-    }
-    let ox = cmd.rect.x + (cmd.rect.w - s) / 2.0;
-    let oy = cmd.rect.y + (cmd.rect.h - s) / 2.0;
-    let (sin, cos) = degrees.to_radians().sin_cos();
-    let (px, py) = m.centre_at(t);
-    let place = |x: f32, y: f32| {
-        let (dx, dy) = (x - px, y - py);
-        (
-            ox + (px + dx * cos - dy * sin) * s,
-            oy + (py + dx * sin + dy * cos) * s,
-        )
-    };
-    let mut pb = path_builder.take().unwrap_or_default();
-    let mut first = true;
-    m.cubics_at(t, |c| {
-        if first {
-            let p = place(c[0], c[1]);
-            pb.move_to(p.0, p.1);
-            first = false;
-        }
-        let (c0, c1, e) = (place(c[2], c[3]), place(c[4], c[5]), place(c[6], c[7]));
-        pb.cubic_to(c0.0, c0.1, c1.0, c1.1, e.0, e.1);
-    });
-    pb.close();
-    if let Some(path) = pb.finish() {
-        let paint = Paint {
-            shader: Shader::SolidColor(color),
-            anti_alias: true,
-            ..Paint::default()
-        };
-        pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            Some(mask),
-        );
-        *path_builder = Some(path.clear());
-    }
-}
-
 fn draw_ring(
     pixmap: &mut Pixmap,
     mask: &Mask,
@@ -1013,10 +814,6 @@ fn draw_ring(
     cmd: &DrawCmd,
     ring: &crate::scene::Ring,
 ) {
-    if let Some(d) = ring.dial {
-        draw_dial(pixmap, mask, path_builder, cmd, ring, &d);
-        return;
-    }
     let (cx, cy) = (cmd.rect.x + cmd.rect.w / 2.0, cmd.rect.y + cmd.rect.h / 2.0);
     let width = ring.width * cmd.scale;
     // A ring as thick as its radius is a pie: filled wedges, no round ends.
@@ -1195,7 +992,7 @@ pub fn fit_radii(r: [f32; 4], w: f32, h: f32) -> [f32; 4] {
 
 /// How round a corner is: the exponent `n` of the superellipse `|x|^n + |y|^n = r^n` its
 /// curve follows inside its `r` x `r` square. Corners are continuous, as Apple's shapes and
-/// Hyprland's windows (`rounding_power = 4`) are, so the shell's cards and the
+/// Hyprland's windows (`rounding_power = 4`, the user's config) are, so the shell's cards and the user's
 /// windows are one family: `CONTINUOUS` (4). A capsule's ends stay half circles (2), as
 /// Apple's capsules do: the exponent eases to 2 as the radius nears half the box's short side,
 /// so a box growing into a pill changes smoothly. The GPU program uses the same rule
@@ -1222,13 +1019,51 @@ pub fn corner_inset(r: f32, n: f32, d: f32) -> f32 {
     r - r * (1.0 - u.powf(n)).max(0.0).powf(1.0 / n)
 }
 
+/// The area `area` of a `size` surface with the rounded box `rect` taken out of it, as a mask
+/// (what a box's shadow may cover: the compositor's own mask is only a rectangle hint, its
+/// data never written).
+fn outside_of(size: (u32, u32), area: Px, rect: Rect, radius: [f32; 4]) -> Option<Mask> {
+    let mut pb = PathBuilder::new();
+    rounded_rect(&mut pb, rect, radius);
+    let path = pb.finish()?;
+    // Drawn as every shape is (a pixmap's anti-aliased fill), its coverage the alpha.
+    let mut inside = Pixmap::new(size.0, size.1)?;
+    let paint = Paint {
+        shader: Shader::SolidColor(Color::BLACK),
+        anti_alias: true,
+        ..Paint::default()
+    };
+    inside.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+    let mut out = Mask::new(size.0, size.1)?;
+    let w = size.0 as usize;
+    let (x0, x1) = (area.x0.max(0) as usize, (area.x1.max(0) as usize).min(w));
+    let (y0, y1) = (
+        area.y0.max(0) as usize,
+        (area.y1.max(0) as usize).min(size.1 as usize),
+    );
+    let cover = inside.pixels();
+    let data = out.data_mut();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            data[y * w + x] = 255 - cover[y * w + x].alpha();
+        }
+    }
+    Some(out)
+}
+
 /// A rounded rectangle into `pb`: each corner a cubic through the superellipse's ends and its
 /// middle (`corner_power`; for a circle, the usual 0.5523 handle length).
 fn rounded_rect(pb: &mut PathBuilder, r: Rect, radius: [f32; 4]) {
     let (w, h) = (r.w.max(0.0), r.h.max(0.0));
     let [tl, tr, br, bl] = fit_radii(radius, w, h);
     // The handle that puts the cubic's middle on the curve's diagonal point, 2^(-1/n).
-    let k = |c: f32| (8.0 * 2f32.powf(-1.0 / corner_power(c, w, h)) - 4.0) / 3.0;
+    let k = |c: f32| corner_handle(corner_power(c, w, h));
     let (ktl, ktr, kbr, kbl) = (k(tl), k(tr), k(br), k(bl));
     let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
     pb.move_to(x0 + tl, y0);

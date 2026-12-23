@@ -49,8 +49,14 @@ pub struct State {
 }
 
 impl State {
+    /// The devices connected: none while the adapter is off, whatever their own reports still
+    /// say (BlueZ tells each disconnecting after the switch; the shell's switch holds off at
+    /// once, `app::change::hold`), so the Desk's tile, the AirPods section and the bar change in
+    /// one frame, not one by one as the reports come (a report 2026-12-19).
     pub fn connected(&self) -> impl Iterator<Item = &Device> {
-        self.devices.iter().filter(|d| d.connected)
+        self.devices
+            .iter()
+            .filter(move |d| self.powered && d.connected)
     }
 }
 
@@ -160,6 +166,11 @@ fn reason(e: &zbus::Error) -> String {
         "Not answering: off, in its case or out of range".into()
     } else if text.contains("AlreadyExists") {
         "Already paired".into()
+    } else if text.contains("Not Powered") || text.contains("NotReady") {
+        "Bluetooth is off".into()
+    } else if text.contains("AccessDenied") || text.contains("NotAuthorized") {
+        // Refused by the system's policy (polkit), not by the device.
+        "Not allowed on this computer".into()
     } else {
         "Did not work".into()
     }
@@ -210,11 +221,20 @@ async fn run_command(cmd: Command) -> zbus::Result<()> {
                     &(),
                 )
                 .await;
-            // Another app searching too, or it already stopped: not a failure.
+            // Not failures, by BlueZ's exact answers (doc/org.bluez.Adapter.rst): another app
+            // already searching (InProgress), the adapter off (NotReady), or stopping a search
+            // this client never started ("No discovery started"). Before, any error whose
+            // text held "Failed" (BlueZ's general org.bluez.Error.Failed too) passed as done.
             if let Err(e) = r
-                && !e.to_string().contains("InProgress")
-                && !e.to_string().contains("NotReady")
-                && !e.to_string().contains("Failed")
+                && !matches!(
+                    &e,
+                    zbus::Error::MethodError(name, m, _)
+                        if name.as_str() == "org.bluez.Error.NotReady"
+                            || on && name.as_str() == "org.bluez.Error.InProgress"
+                            || !on
+                                && name.as_str() == "org.bluez.Error.Failed"
+                                && m.as_deref() == Some("No discovery started")
+                )
             {
                 return Err(e);
             }
@@ -267,20 +287,51 @@ async fn run_command(cmd: Command) -> zbus::Result<()> {
 /// failure).
 pub fn stream() -> impl Stream<Item = State> {
     crate::stream::channel(4, async |mut out| {
-        let Ok(c) = dbus::connect(dbus::Bus::System).await else {
-            return;
+        // Each early end says why (health showed only "ended before its first reading").
+        let setup = async {
+            let c = dbus::connect(dbus::Bus::System).await?;
+            let changes = dbus::changes(&c, BLUEZ).await?;
+            zbus::Result::Ok((c, changes))
         };
-        let Ok(mut changes) = dbus::changes(&c, BLUEZ).await else {
-            return;
+        let (c, mut changes) = match setup.await {
+            Ok(v) => v,
+            Err(e) => {
+                log::error!("bluetooth: BlueZ's changes can't be followed ({e})");
+                return;
+            }
         };
         dbus::follow("bluetooth", &mut changes, || read(&c), &mut out).await;
     })
 }
 
+/// Waits until the adapter is on (true), or 10 s (false). The page's search and visibility
+/// start as Bluetooth is turned on, which the shell shows at once while BlueZ is still powering
+/// the adapter, and BlueZ refuses them then ("Not Powered": "Not visible: Did not work" in the
+/// journal, 2026-12-18 19:18). Followed on BlueZ's changes, not polled.
+async fn powered() -> bool {
+    use futures::StreamExt;
+    let wait = async {
+        let c = dbus::connect(dbus::Bus::System).await.ok()?;
+        let mut changes = dbus::changes(&c, BLUEZ).await.ok()?;
+        loop {
+            if read(&c).await.ok()?.powered {
+                return Some(());
+            }
+            changes.next().await?;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 /// Searches for devices for as long as the stream is polled (the Bluetooth page is open): the
-/// search stops when it is dropped, however the page closed.
-pub fn search() -> impl Stream<Item = ()> {
-    crate::stream::channel(1, async |_out| {
+/// search stops when it is dropped, however the page closed. Gives why, when the search could
+/// not start (before, "Nearby" stayed empty with no reason).
+pub fn search() -> impl Stream<Item = String> {
+    crate::stream::channel(1, async |mut out| {
         struct Stop;
         impl Drop for Stop {
             fn drop(&mut self) {
@@ -292,15 +343,20 @@ pub fn search() -> impl Stream<Item = ()> {
             }
         }
         let _stop = Stop;
-        let _ = command(Command::Search(true)).await;
+        if powered().await
+            && let Err(why) = command(Command::Search(true)).await
+        {
+            let _ = out.send(why).await;
+        }
         futures::future::pending::<()>().await;
     })
 }
 
 /// Visible to other devices for as long as the stream is polled (Settings' Bluetooth page is
-/// open), then hidden again however the page closed.
-pub fn visible() -> impl Stream<Item = ()> {
-    crate::stream::channel(1, async |_out| {
+/// open), then hidden again however the page closed. Gives why, when it could not be made
+/// visible.
+pub fn visible() -> impl Stream<Item = String> {
+    crate::stream::channel(1, async |mut out| {
         struct Hide;
         impl Drop for Hide {
             fn drop(&mut self) {
@@ -312,7 +368,11 @@ pub fn visible() -> impl Stream<Item = ()> {
             }
         }
         let _hide = Hide;
-        let _ = command(Command::Visible(true)).await;
+        if powered().await
+            && let Err(why) = command(Command::Visible(true)).await
+        {
+            let _ = out.send(why).await;
+        }
         futures::future::pending::<()>().await;
     })
 }
@@ -545,7 +605,7 @@ pub fn agent() -> impl Stream<Item = Ask> {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let conn = async {
             let c = dbus::connect(dbus::Bus::System).await?;
-            let restarted = dbus::restarted(&c, BLUEZ).await;
+            let restarted = dbus::restarted(&c, BLUEZ).await?;
             c.object_server()
                 .at(
                     AGENT_PATH,

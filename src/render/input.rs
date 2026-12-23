@@ -51,7 +51,7 @@ fn ui_event(
         h.map_or_else(Vec::new, |(h, _)| {
             let mut out = crate::ui::core::Outbox::default();
             h(&mut out);
-            out.messages
+            super::asked(out)
         })
     };
     match event {
@@ -64,15 +64,15 @@ fn ui_event(
             // A card being swiped follows the pointer.
             if ui.swipe_move(x) {
                 *changed = true;
-                return out.messages;
+                return super::asked(out);
             }
             if ui.swiping() {
-                return out.messages;
+                return super::asked(out);
             }
             // Held on a text field: the selection follows the pointer.
             if ui.field_drag(x) {
                 *changed = true;
-                return out.messages;
+                return super::asked(out);
             }
             // By the view's own boxes, as a press is: a row clear at rest is never drawn,
             // so the render thread's hit test (what is presented) cannot find it. A panel
@@ -87,8 +87,12 @@ fn ui_event(
                 *changed = true;
                 h(&mut out, f);
             }
+            // Held on something carried (a window in the overview): where it is now.
+            if let Some((h, cx, cy)) = ui.carry(x, y) {
+                h(&mut out, cx, cy);
+            }
             if !out.messages.is_empty() {
-                return out.messages;
+                return super::asked(out);
             }
         }
         kestrel_runtime::Event::Mouse(M::CursorLeft) => {
@@ -97,7 +101,7 @@ fn ui_event(
             for h in ui.left(None) {
                 h(&mut out);
             }
-            return out.messages;
+            return super::asked(out);
         }
         kestrel_runtime::Event::Mouse(M::ButtonPressed(kestrel_runtime::mouse::Button::Left)) => {
             ui.button_down(x, y);
@@ -105,7 +109,13 @@ fn ui_event(
             if let Some((h, f, _)) = ui.drag(x, y) {
                 let mut out = crate::ui::core::Outbox::default();
                 h(&mut out, f);
-                return out.messages;
+                return super::asked(out);
+            }
+            // Something carried is taken up where it is pressed.
+            if let Some((h, cx, cy)) = ui.carry(x, y) {
+                let mut out = crate::ui::core::Outbox::default();
+                h(&mut out, cx, cy);
+                return super::asked(out);
             }
         }
         kestrel_runtime::Event::Mouse(M::ButtonReleased(kestrel_runtime::mouse::Button::Left)) => {
@@ -132,17 +142,14 @@ fn ui_event(
                     (kestrel_ui::Wheel::Pixels(*y), -*y)
                 }
             };
-            // A touchpad's fingers are followed 1:1; a wheel's notches glide.
-            let direct = matches!(wheel, kestrel_ui::Wheel::Pixels(_));
             if dy != 0.0 {
-                ui.set_direct(direct);
                 // What takes the wheel itself (the month), else the list under it scrolls.
                 if let Some((h, _)) = ui.scroll(x, y) {
                     let mut out = crate::ui::core::Outbox::default();
                     h(&mut out, wheel);
-                    return out.messages;
+                    return super::asked(out);
                 }
-                ui.scroll_view(x, y, dy, direct);
+                ui.scroll_view(x, y, dy);
             }
         }
         // A text field with the keyboard: typing, editing and Enter go to it first.
@@ -159,24 +166,14 @@ fn ui_event(
                     c.map_or_else(Vec::new, |(h, v)| {
                         let mut out = crate::ui::core::Outbox::default();
                         h(&mut out, v);
-                        out.messages
+                        super::asked(out)
                     })
                 };
             let (shift, word) = (modifiers.shift(), modifiers.control());
             match key {
-                // Esc goes to the panel (it backs out of what it shows first), unless the
-                // field has something of its own to close first (a preview shown over the
-                // list: `on_escape`).
-                Key::Named(N::Escape) => {
-                    return match ui.field_escape() {
-                        Some(h) => {
-                            let mut out = crate::ui::core::Outbox::default();
-                            h(&mut out);
-                            out.messages
-                        }
-                        None => escape(),
-                    };
-                }
+                // Esc goes to the panel: one level back on its stack, else it closes
+                // (`panels::back`; what shows over a list, Quick Look too, is a level there).
+                Key::Named(N::Escape) => return escape(),
                 // Space is a named key, but in a field it is a character: typed, as any letter
                 // (it went to the panel, so no field ever took a space). Unless the field gives
                 // it to the list under it (Quick Look on the selected file: `on_space`).
@@ -184,15 +181,27 @@ fn ui_event(
                     if let Some(h) = ui.field_space() {
                         let mut out = crate::ui::core::Outbox::default();
                         h(&mut out);
-                        return out.messages;
+                        return super::asked(out);
                     }
                     return change(ui.type_text(" "));
+                }
+                // Shift or Ctrl held, where the field says so: the panel's other action
+                // (`held_enter_to_panel`).
+                Key::Named(N::Enter) if (shift || word) && ui.field_held_enter() => {
+                    return panel(
+                        id,
+                        if word {
+                            crate::panels::Key::CtrlEnter
+                        } else {
+                            crate::panels::Key::ShiftEnter
+                        },
+                    );
                 }
                 Key::Named(N::Enter) => {
                     if let Some(h) = ui.field_submit() {
                         let mut out = crate::ui::core::Outbox::default();
                         h(&mut out);
-                        return out.messages;
+                        return super::asked(out);
                     }
                     return to_panel(id, N::Enter, shift);
                 }
@@ -203,13 +212,27 @@ fn ui_event(
                 {
                     return to_panel(id, *n, shift);
                 }
-                // An empty field has nowhere to move to and nothing to delete: Home, End, the
-                // side arrows and Delete go to the list under it (its first and last row, a
-                // grid's next tile, the selection).
-                Key::Named(n @ (N::Home | N::End | N::Delete | N::ArrowLeft | N::ArrowRight))
-                    if ui.field_empty() =>
-                {
+                // An empty field has nowhere to move to and nothing to delete: Home, End and the
+                // side arrows go to the list under it (its first and last row, a grid's next
+                // tile), Backspace to the panel (Command's project chip goes: a token field's
+                // Backspace).
+                Key::Named(
+                    n @ (N::Home | N::End | N::ArrowLeft | N::ArrowRight | N::Backspace),
+                ) if ui.field_empty() => {
                     return to_panel(id, *n, shift);
+                }
+                // Delete is the field's: at its end, or in an empty field, it deletes nothing.
+                // It went to the list there and did the lit row's destructive action (a window
+                // closed, a notification group dismissed) on a key meant for the text; a row's
+                // destructive action has its own chord, shown in its menu (Ctrl+D). Only a
+                // field that says so gives it to its list (`on_field_delete`: a file manager's list
+                // that has the keyboard).
+                Key::Named(N::Delete) if !word && ui.field_delete().is_some() => {
+                    if let Some(h) = ui.field_delete() {
+                        let mut out = crate::ui::core::Outbox::default();
+                        h(&mut out);
+                        return super::asked(out);
+                    }
                 }
                 Key::Named(n) => {
                     let edit = match n {
@@ -231,7 +254,13 @@ fn ui_event(
                 Key::Character(c) if word && c.as_str() == "k" => {
                     return panel(id, crate::panels::Key::Actions);
                 }
-                Key::Character(c) if word && matches!(c.as_str(), "l" | "h" | "d") => {
+                Key::Character(c)
+                    if word
+                        && matches!(
+                            c.as_str(),
+                            "l" | "h" | "d" | "s" | "z" | "p" | "n" | "o" | "t"
+                        ) =>
+                {
                     let ch = c.chars().next().unwrap_or('l');
                     return panel(id, crate::panels::Key::Ctrl(ch));
                 }
@@ -244,11 +273,24 @@ fn ui_event(
                 }
                 // The clipboard: kestrel's one connection (`services::clipboard`), as
                 // iced's text fields use it.
+                // Asked off the UI thread, typed in when it comes (`Message::Pasted`): it
+                // waited here up to half a second, the whole shell frozen while the copying
+                // app was slow (QA 2026-12-05).
                 Key::Character(c) if word && c.as_str() == "v" => {
-                    return match crate::services::clipboard::paste_text() {
-                        Some(t) => change(ui.type_text(&t)),
-                        None => Vec::new(),
-                    };
+                    return vec![crate::app::Message::Paste(id)];
+                }
+                // Ctrl+C with nothing selected in the field: the list's (the lit file's path
+                // copied). Ctrl+X with nothing selected cuts nothing: it is the field's, never
+                // a delete of the lit row (it deleted a clip on a key meant to cut text).
+                Key::Character(c)
+                    if word && c.as_str() == "c" && ui.field_selection().is_none() =>
+                {
+                    return panel(id, crate::panels::Key::Ctrl('c'));
+                }
+                Key::Character(c)
+                    if word && c.as_str() == "x" && ui.field_selection().is_none() =>
+                {
+                    return Vec::new();
                 }
                 Key::Character(c) if word && (c.as_str() == "c" || c.as_str() == "x") => {
                     if let Some(t) = ui.field_selection() {
@@ -263,6 +305,19 @@ fn ui_event(
                     }
                     return Vec::new();
                 }
+                // Alt and 1-9: the list's row of that number (`panels::Key::Nth`).
+                Key::Character(c)
+                    if modifiers.alt()
+                        && !word
+                        && !modifiers.logo()
+                        && matches!(
+                            c.as_str(),
+                            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+                        ) =>
+                {
+                    let n = c.as_str().parse::<usize>().unwrap_or(1);
+                    return panel(id, crate::panels::Key::Nth(n - 1));
+                }
                 _ if word || modifiers.alt() || modifiers.logo() => {}
                 _ => {
                     if let Some(t) = text.as_ref().filter(|t| !t.chars().any(char::is_control)) {
@@ -270,6 +325,28 @@ fn ui_event(
                     }
                 }
             }
+        }
+        // A letter typed with no field taking it: type to find (`find`).
+        kestrel_runtime::Event::Keyboard(kestrel_runtime::keyboard::Event::KeyPressed {
+            key: kestrel_runtime::keyboard::Key::Character(_),
+            modifiers,
+            text: Some(t),
+            ..
+        }) if !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && !t.is_empty()
+            && !t.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+        {
+            return find(ui, id, t, owns_keys);
+        }
+        // Ctrl+Z with no field: the shell's one undo (`app::undo`).
+        kestrel_runtime::Event::Keyboard(kestrel_runtime::keyboard::Event::KeyPressed {
+            key: kestrel_runtime::keyboard::Key::Character(c),
+            modifiers,
+            ..
+        }) if modifiers.control() && c.as_str() == "z" => {
+            return panel(id, crate::panels::Key::Ctrl('z'));
         }
         // Ctrl+K in a panel that handles its keys (the overview's window menu).
         kestrel_runtime::Event::Keyboard(kestrel_runtime::keyboard::Event::KeyPressed {
@@ -279,6 +356,52 @@ fn ui_event(
         }) if owns_keys && modifiers.control() && c.as_str() == "k" => {
             return panel(id, crate::panels::Key::Actions);
         }
+        // Alt and 1-9 in a panel that handles its keys: the Nth thing it shows (the window
+        // switcher's Nth window while Alt is held), as in a list with a field.
+        kestrel_runtime::Event::Keyboard(kestrel_runtime::keyboard::Event::KeyPressed {
+            key: kestrel_runtime::keyboard::Key::Character(c),
+            modifiers,
+            ..
+        }) if owns_keys
+            && modifiers.alt()
+            && !modifiers.control()
+            && !modifiers.logo()
+            && matches!(
+                c.as_str(),
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+            ) =>
+        {
+            let n = c.as_str().parse::<usize>().unwrap_or(1);
+            return panel(id, crate::panels::Key::Nth(n - 1));
+        }
+        // Ctrl+D in a panel that handles its keys: its destructive action on what its keys
+        // chose (the window switcher's Close, asked first in the window's menu).
+        kestrel_runtime::Event::Keyboard(kestrel_runtime::keyboard::Event::KeyPressed {
+            key: kestrel_runtime::keyboard::Key::Character(c),
+            modifiers,
+            ..
+        }) if owns_keys && modifiers.control() && c.as_str() == "d" => {
+            return panel(id, crate::panels::Key::Ctrl('d'));
+        }
+        // Ctrl+K on what the keyboard is on: its other actions, what a right click on it does
+        // (DESIGN-v2 §4: Ctrl+K and the right click are one; a Desk tile's page, a
+        // notification's dismissal).
+        kestrel_runtime::Event::Keyboard(kestrel_runtime::keyboard::Event::KeyPressed {
+            key: kestrel_runtime::keyboard::Key::Character(c),
+            modifiers,
+            ..
+        }) if modifiers.control() && c.as_str() == "k" && ui.focused().is_some() => {
+            return run(ui.context());
+        }
+        // Ctrl+D on what the keyboard is on: its destructive action (a notification
+        // dismissed), the chord its menu shows.
+        kestrel_runtime::Event::Keyboard(kestrel_runtime::keyboard::Event::KeyPressed {
+            key: kestrel_runtime::keyboard::Key::Character(c),
+            modifiers,
+            ..
+        }) if modifiers.control() && c.as_str() == "d" && ui.delete().is_some() => {
+            return run(ui.delete());
+        }
         kestrel_runtime::Event::Keyboard(kestrel_runtime::keyboard::Event::KeyPressed {
             key: kestrel_runtime::keyboard::Key::Named(k),
             modifiers,
@@ -286,14 +409,12 @@ fn ui_event(
         }) => match k {
             N::Escape => return escape(),
             // A panel that handles its keys itself gets them all (below).
-            _ if owns_keys => {
-                // Its keys step through its list: what glides glides, whatever scrolled last.
-                ui.set_direct(false);
-                return to_panel(id, *k, modifiers.shift());
-            }
+            _ if owns_keys => return to_panel(id, *k, modifiers.shift()),
             N::Enter | N::Space if ui.focused().is_some() => return run(ui.activate()),
             // Its right click (a tray app's menu, a window's rules in the overview).
             N::ContextMenu if ui.focused().is_some() => return run(ui.context()),
+            // Its destructive action (a notification dismissed), where it has one.
+            N::Delete | N::Backspace if ui.delete().is_some() => return run(ui.delete()),
             N::F10 if modifiers.shift() && ui.focused().is_some() => return run(ui.context()),
             // On something stepped (a slider): its keys step it, as GTK's and WAI-ARIA's do.
             N::ArrowLeft
@@ -317,7 +438,7 @@ fn ui_event(
                 if let Some(h) = ui.adjust() {
                     let mut out = crate::ui::core::Outbox::default();
                     h(&mut out, step);
-                    return out.messages;
+                    return super::asked(out);
                 }
             }
             // The keyboard moves along what can be pressed; with nothing to press, the
@@ -348,14 +469,149 @@ fn ui_event(
     Vec::new()
 }
 
+/// Type to find, on every surface the same (WORLD-UX §1 #4: Things' Type Travel, GNOME's
+/// "just start typing"): letters typed with no field taking them start a find, never lost and
+/// never a command (a surface whose letters are commands has its field with the keyboard, as
+/// Command's, or takes them with a modifier, as the switcher's Alt+1-9).
+/// - A surface with a search field: the field takes the keyboard and the letters, and its list
+///   narrows (Settings' search, the Desk's Notifications', the file picker's).
+/// - On a panel that moves its own choice (the overview and switcher), the letters go to the
+///   panel as typed (`panels::Message::Find`): it keeps its own query and narrows what it shows
+///   to what has them, as a search field's list narrows.
+/// - Otherwise the letters typed so far (`Ui::find_typed`) move the keyboard to the first row,
+///   tile or menu entry whose words start with them (`Ui::focus_find`: "wi" to Wi-Fi in the
+///   Desk, "so" to Sound).
+fn find(
+    ui: &mut kestrel_ui::Ui<crate::ui::core::Outbox>,
+    id: SurfaceId,
+    text: &str,
+    owns_keys: bool,
+) -> Vec<crate::app::Message> {
+    if !owns_keys && ui.focus_field() {
+        ui.focus_clear();
+        return typed(ui, text);
+    }
+    if owns_keys {
+        return vec![crate::app::Message::Panel(crate::panels::Message::Find(
+            id,
+            text.to_string(),
+        ))];
+    }
+    let word = ui.find_typed(text);
+    ui.focus_find(&word);
+    Vec::new()
+}
+
 /// Escape: the open panel backs out of what it shows over its content, or closes.
 fn escape() -> Vec<crate::app::Message> {
     vec![crate::app::Message::Panel(crate::panels::Message::Escape)]
 }
 
 /// A key for the panel's own handler on surface `id`.
+/// `text` typed into the focused field of `ui`: what its handler asks for.
+pub(super) fn typed(
+    ui: &mut kestrel_ui::Ui<crate::ui::core::Outbox>,
+    text: &str,
+) -> Vec<crate::app::Message> {
+    ui.type_text(text).map_or_else(Vec::new, |(h, v)| {
+        let mut out = crate::ui::core::Outbox::default();
+        h(&mut out, v);
+        super::asked(out)
+    })
+}
+
 fn panel(id: SurfaceId, key: crate::panels::Key) -> Vec<crate::app::Message> {
     vec![crate::app::Message::Panel(crate::panels::Message::Key(
         id, key,
     ))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::Key as PanelKey;
+    use kestrel_runtime::keyboard::{Event as K, Key, Modifiers, key::Named as N};
+
+    /// A focused search field holding `text`, its caret at the end (the launcher's, the Desk's
+    /// Notifications'), and `delete` its `on_field_delete` when set.
+    fn field(text: &str, delete: bool) -> kestrel_ui::Ui<crate::ui::core::Outbox> {
+        let look = kestrel_ui::FieldLook {
+            text: [1.0; 4],
+            placeholder: [0.5; 4],
+            caret: [1.0; 4],
+            selection: [0.3; 4],
+        };
+        let mut f = kestrel_ui::field(
+            text,
+            kestrel_ui::TextRun::new("", 14.0, 500),
+            "",
+            look,
+            |_: &mut crate::ui::core::Outbox, _| {},
+        )
+        .w(200.0);
+        if delete {
+            f = f.on_field_delete(|o: &mut crate::ui::core::Outbox| {
+                o.messages.push(crate::panels::Message::Close);
+            });
+        }
+        let mut ui = kestrel_ui::Ui::new();
+        let _ = ui.commit(&f, 300.0, 40.0);
+        assert!(ui.focus_field());
+        let _ = ui.field_edit(kestrel_ui::Edit::End, false, false);
+        ui
+    }
+
+    fn press(
+        ui: &mut kestrel_ui::Ui<crate::ui::core::Outbox>,
+        key: Key,
+        modifiers: Modifiers,
+    ) -> Vec<crate::app::Message> {
+        let e = kestrel_runtime::Event::Keyboard(K::KeyPressed {
+            key,
+            modifiers,
+            text: None,
+            repeat: false,
+        });
+        let (out, _) = ui_input(ui, SurfaceId::unique(), &e, 0.0, 0.0, false);
+        out
+    }
+
+    fn panel_key(out: &[crate::app::Message]) -> Option<PanelKey> {
+        out.iter().find_map(|m| match m {
+            crate::app::Message::Panel(crate::panels::Message::Key(_, k)) => Some(*k),
+            _ => None,
+        })
+    }
+
+    /// Text keys stay in the field (critique of 2026-12-14): Delete at the end of the text or in
+    /// an empty field, and Ctrl+X with nothing selected, did the lit row's destructive action
+    /// (a window closed, a notification group dismissed, a clip deleted). They now do nothing
+    /// there; the row's destructive action is its own chord, Ctrl+D; a field that says its
+    /// list has the keyboard (`on_field_delete`) gives Delete to it.
+    #[test]
+    fn delete_and_cut_never_leave_the_field_by_themselves() {
+        let none = Modifiers::empty();
+        for text in ["firefox", ""] {
+            let mut ui = field(text, false);
+            let out = press(&mut ui, Key::Named(N::Delete), none);
+            assert_eq!(panel_key(&out), None, "Delete at the end of {text:?}");
+            let out = press(&mut ui, Key::Character("x".into()), Modifiers::CTRL);
+            assert!(out.is_empty(), "Ctrl+X with nothing selected in {text:?}");
+            let out = press(&mut ui, Key::Character("d".into()), Modifiers::CTRL);
+            assert_eq!(
+                panel_key(&out),
+                Some(PanelKey::Ctrl('d')),
+                "the shown chord"
+            );
+        }
+        let mut ui = field("notes", true);
+        let out = press(&mut ui, Key::Named(N::Delete), none);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [crate::app::Message::Panel(crate::panels::Message::Close)]
+            ),
+            "the field's own Delete (its handler's message)"
+        );
+    }
 }

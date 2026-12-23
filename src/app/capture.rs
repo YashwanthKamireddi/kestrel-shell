@@ -8,19 +8,29 @@
 //! too), `kestrel record screen|region|window [sound|mic]` (the computer's sound or the
 //! microphone; again to stop), `kestrel pick colour` (a colour off the live screen, copied
 //! as hex: `panels::picker::colour`), `kestrel pick text` (the text in a part of the screen,
-//! read by `services::ocr` and copied).
+//! read by `services::ocr` and copied), `kestrel pick qr` (the QR code in a part of the screen,
+//! read by `services::qr` and copied, with Open for a link and Join for a Wi-Fi network). Apps' screenshots and colours through the portal
+//! (`services::screenshot_portal`) use the same picker and loupe (`screenshot_asked`). The
+//! capture strip's scrolling capture and the screenshot card's Pin float over the screen
+//! (`app::floating`); its Send to agent opens Command with the file or the copied text, a row
+//! for each agent's pane (`herdr::paste`, never submitted).
+
+#![deny(clippy::disallowed_methods)]
 
 use super::*;
+use crate::api::Area;
 use crate::panels::picker::{self, Mode, Purpose};
+use crate::services::screenshot_portal::{self as shots, Answer};
 use std::path::PathBuf;
 
-/// A screenshot taken: its PNG, where it was saved (if it was), and its card's preview, made
-/// off the UI thread with it.
+/// A screenshot taken: its PNG, where it was saved (if it was), its card's preview, made off
+/// the UI thread with it, and the region of a screen it shows (a pin of it opens there).
 #[derive(Clone, Debug)]
 pub(crate) struct Taken {
     pub png: Vec<u8>,
     pub saved: Option<PathBuf>,
     pub preview: Option<crate::ui::Picture>,
+    pub place: Option<(String, picker::Area)>,
 }
 
 /// Where a colour is to be picked: the screen with the focus, and where the pointer is on it
@@ -28,51 +38,133 @@ pub(crate) struct Taken {
 pub(crate) struct PickAt {
     monitor: String,
     pointer: Option<(f32, f32)>,
+    /// The screenshot portal's question the colour answers, if an app asked.
+    portal: Option<u64>,
 }
 
 impl std::fmt::Debug for PickAt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PickAt")
-            .field("monitor", &self.monitor)
             .field("pointer", &self.pointer)
+            .field("portal", &self.portal)
             .finish_non_exhaustive()
     }
 }
 
-/// The card's preview width, in pixels (drawn at about half).
+/// The card's preview width, in pixels (drawn at about half), and its tallest: 4:3.
 const PREVIEW_W: u32 = 600;
+const PREVIEW_MAX_H: u32 = PREVIEW_W * 3 / 4;
 
 /// `rgba` (opaque, `w` × `h`) shrunk for the island's card: the one picture of it (the pill
-/// shows its icon, so the card never shows the screenshot twice).
-fn preview(rgba: &[u8], w: u32, h: u32) -> Option<crate::ui::Picture> {
-    let img = image::RgbaImage::from_raw(w, h, rgba.to_vec())?;
-    let t = image::imageops::thumbnail(&img, PREVIEW_W, (PREVIEW_W * h / w.max(1)).max(1));
-    crate::render::pixmap(t.width(), t.height(), t.into_raw())
+/// shows its icon, so the card never shows the screenshot twice). A picture taller than 4:3 (a
+/// scrolling capture is many screens tall; a narrow region) is fitted whole into that box,
+/// centred on clear: the card is drawn as wide as itself, and a tall preview made it taller than
+/// the screen. Never cut.
+pub(super) fn preview(rgba: &[u8], w: u32, h: u32) -> Option<crate::ui::Picture> {
+    let img = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(w, h, rgba)?;
+    let (w, h) = (u64::from(w.max(1)), u64::from(h.max(1)));
+    if h * u64::from(PREVIEW_W) <= w * u64::from(PREVIEW_MAX_H) {
+        let t = image::imageops::thumbnail(
+            &img,
+            PREVIEW_W,
+            (u64::from(PREVIEW_W) * h / w).max(1) as u32,
+        );
+        return crate::ui::picture_rgba(t.width(), t.height(), t.into_raw());
+    }
+    let tw = (u64::from(PREVIEW_MAX_H) * w / h).max(1) as u32;
+    let t = image::imageops::thumbnail(&img, tw, PREVIEW_MAX_H);
+    let mut boxed = image::RgbaImage::new(PREVIEW_W, PREVIEW_MAX_H);
+    image::imageops::overlay(
+        &mut boxed,
+        &t,
+        i64::from((PREVIEW_W - tw.min(PREVIEW_W)) / 2),
+        0,
+    );
+    crate::ui::picture_rgba(PREVIEW_W, PREVIEW_MAX_H, boxed.into_raw())
+}
+
+/// A scrolling capture's picture, joined: saved and copied as every screenshot is, its card
+/// with it (`shot_taken`). Encoded off the UI thread (it can be tens of megabytes).
+pub(super) fn saved_shot(shot: Arc<services::screenshot::Shot>) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let (png, saved) = save(&shot, false)?;
+                Ok(Taken {
+                    png,
+                    saved,
+                    preview: preview(&shot.rgba, shot.width, shot.height),
+                    place: None,
+                })
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+        },
+        Message::Shot,
+    )
 }
 
 impl App {
-    /// A picture of the focused screen: copied, and saved unless `copy_only`. Taken off the
-    /// UI thread; announced by the clipboard's own path (`copied`) as a screenshot.
-    pub(crate) fn screenshot(&mut self, what: &str, copy_only: bool) -> Task<Message> {
-        let purpose = Purpose::Shot { copy_only };
-        match what {
-            "screen" => {}
-            "region" => return self.pick(Mode::Region, purpose, what),
-            "window" => return self.pick(Mode::Window, purpose, what),
-            _ => {
-                log::warn!("screenshot: unknown kind {what} (screen, region, window)");
-                return Task::none();
+    /// A message of capture's: the strip's own go to its panel (`panels::capture::update`);
+    /// the scrolling capture, the pins and Send to agent are the app's (surfaces, threads,
+    /// files).
+    pub(crate) fn capture_message(&mut self, m: crate::panels::capture::Message) -> Task<Message> {
+        use crate::panels::capture::Message as M;
+        match m {
+            M::ScrollPick => self.pick(Mode::Region, Purpose::Scroll, Area::Region),
+            M::ScrollStart(monitor, area, screen) => self.scroll_start(monitor, area, screen),
+            M::Scrolled(n, s) => self.scrolled(n, s),
+            M::ScrollSave => self.scroll_save(),
+            M::ScrollCancel => self.scroll_cancel(),
+            M::Pin(file) => self.pin_file(file),
+            M::Pinned(r) => self.pinned(r),
+            M::Unpin(n) => self.unpin(n),
+            M::PassThrough(n) => self.pass_through(n),
+            // The text the card carries, to Command, where each agent's pane is a row (its
+            // press is checked again there: `command::update`). Nothing goes to an agent
+            // while the session is locked or the screen is shared.
+            M::Send(text) => match self.agents_refused() {
+                Some(why) => Task::done(Message::Failed("Not sent".into(), why.into())),
+                None => Task::done(Message::Selected(Ok(text.to_string()), None)),
+            },
+            M::More(note) => {
+                let st = &mut self.panels.capture;
+                st.more = (st.more != Some(note)).then_some(note);
+                self.touched = Touched::PANELS;
+                Task::none()
+            }
+            m => {
+                let a = crate::panels::capture::update(&mut self.panels.capture, m);
+                crate::app::route::perform(self, a, |m| {
+                    Message::Panel(crate::panels::Message::Capture(m))
+                })
             }
         }
+    }
+
+    /// A picture of the focused screen: copied, and saved unless `copy_only`. Taken off the
+    /// UI thread; announced by the clipboard's own path (`copied`) as a screenshot.
+    pub(crate) fn screenshot(&mut self, area: Area, copy_only: bool) -> Task<Message> {
+        let purpose = Purpose::Shot { copy_only };
+        match area {
+            Area::Screen => {}
+            Area::Region => return self.pick(Mode::Region, purpose, area),
+            Area::Window => return self.pick(Mode::Window, purpose, area),
+        }
         let monitor = self.hypr.focused_monitor.clone();
+        let private = self.private_in_shot();
         Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || take(&monitor, copy_only))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-            },
+            shoot(private, monitor, move |shot| take(&shot, copy_only)),
             Message::Shot,
         )
+    }
+
+    /// Whether the user's own screenshot shows the private layer (Command, the prompts) as the user sees it:
+    /// only while nothing else sees the screen (not locked, shared, recorded or mirrored:
+    /// `agents_refused`'s signs), since its exclusion is lifted for every capture while the
+    /// picture is taken (`hyprland::private_shown_while`).
+    fn private_in_shot(&self) -> bool {
+        self.agents_refused().is_none()
     }
 
     /// A screenshot taken: copied to the clipboard, where kestrel's own copy is announced once
@@ -80,103 +172,151 @@ impl App {
     pub(crate) fn shot_taken(&mut self, r: Result<Taken, String>) -> Task<Message> {
         match r {
             Ok(t) => {
+                // A region saved: a pin of its file opens over it (`App::pinned`).
+                if let (Some(path), Some((monitor, area))) = (&t.saved, t.place) {
+                    self.floating.last_shot = Some((path.clone(), monitor, area));
+                }
                 self.shot = Some((Instant::now(), t.saved, t.preview));
+                // A new card opens with its More put away.
+                self.panels.capture.more = None;
                 Task::future(services::clipboard::copy(&["image/png"], t.png)).discard()
             }
             Err(e) => {
                 log::warn!("screenshot: {e}");
-                self.show_event(PopUp::Reply, Icon::Camera, "No screenshot".into(), e);
+                self.say(Said::Reply {
+                    icon: Icon::Camera,
+                    title: "No screenshot".into(),
+                    sub: e,
+                });
                 Task::none()
             }
         }
     }
 
-    /// Starts a recording of the focused screen, or stops the one running. `sound`: none, the
-    /// computer's (`Some(false)`) or the microphone (`Some(true)`).
-    pub(crate) fn record(&mut self, what: &str, sound: Option<bool>) -> Task<Message> {
+    /// Starts a recording of the focused screen, or stops the one running, with the sound
+    /// asked for.
+    pub(crate) fn record(
+        &mut self,
+        area: Area,
+        sound: crate::panels::capture::Sound,
+    ) -> Task<Message> {
+        use crate::panels::capture::Sound;
         if self.hypr.recording_pid.is_some() {
             return Task::done(Message::StopRecording);
         }
-        // The default output's monitor (what the computer plays) or the default microphone;
-        // none while the sound server names no default.
+        // The default output's monitor (what the computer plays), the default microphone, or
+        // the two mixed in a source made for it. A sound asked for that can't be had starts
+        // no recording, said why: a recording without it found out only afterwards (it went
+        // on silent, or with the computer's sound alone: QA 2026-12-05).
+        let none = |why: &str| Task::done(Message::Failed("Not recording".into(), why.to_string()));
         let audio = match sound {
-            Some(false) => (!self.audio.default_sink.is_empty())
-                .then(|| format!("{}.monitor", self.audio.default_sink)),
-            Some(true) => Some(self.audio.default_source.clone()).filter(|s| !s.is_empty()),
-            None => None,
-        };
-        let purpose = Purpose::Record { audio };
-        match what {
-            "screen" => {}
-            "region" => return self.pick(Mode::Region, purpose, what),
-            "window" => return self.pick(Mode::Window, purpose, what),
-            _ => {
-                log::warn!("record: unknown kind {what} (screen, region, window)");
-                return Task::none();
+            Sound::Computer if self.audio.default_sink.is_empty() => {
+                return none("the sound server names no output to record");
             }
+            Sound::Computer => Some(format!("{}.monitor", self.audio.default_sink)),
+            Sound::Microphone if self.audio.default_source.is_empty() => {
+                return none("the sound server names no microphone");
+            }
+            Sound::Microphone => Some(self.audio.default_source.clone()),
+            Sound::Both => {
+                return Task::perform(services::audio::mix_for_recording(), move |r| match r {
+                    Ok(source) => Message::RecordWith(area, Some(source)),
+                    Err(e) => Message::Failed(
+                        "Not recording".into(),
+                        format!("the computer's sound and the microphone could not be mixed: {e}"),
+                    ),
+                });
+            }
+            Sound::None => None,
+        };
+        self.record_with(area, audio)
+    }
+
+    /// `record` once its sound source is known.
+    pub(crate) fn record_with(&mut self, area: Area, audio: Option<String>) -> Task<Message> {
+        let purpose = Purpose::Record { audio };
+        match area {
+            Area::Screen => {}
+            Area::Region => return self.pick(Mode::Region, purpose, area),
+            Area::Window => return self.pick(Mode::Window, purpose, area),
         }
         let Purpose::Record { audio } = purpose else {
             return Task::none();
         };
         match recording(&["-o", &self.hypr.focused_monitor], audio.as_deref()) {
-            Some(cmd) => Task::done(Message::Dispatch(services::compositor::Action::Exec(cmd))),
-            None => Task::none(),
+            Ok(cmd) => Task::done(Message::Dispatch(services::compositor::Action::Exec(cmd))),
+            Err(why) => Task::done(Message::Failed("Not recording".into(), why)),
         }
     }
 
     /// A part of the focused screen to be chosen: the windows' places are read again and the
     /// picker opens over the live screen (`picked`). An open panel goes first, so it is not in
-    /// the picture: asked again once Hyprland shows it gone. `what` is the command's word, for
-    /// asking again.
-    fn pick(&mut self, mode: Mode, purpose: Purpose, what: &str) -> Task<Message> {
-        match self.panel.as_ref().filter(|p| p.open).map(|p| p.kind) {
+    /// the picture: asked again once Hyprland shows it gone. `area` is what the command asked
+    /// for, for asking again.
+    fn pick(&mut self, mode: Mode, purpose: Purpose, area: Area) -> Task<Message> {
+        let open = self.panel.as_ref().filter(|p| p.open).map(|p| p.kind);
+        match open {
             // Asked again while choosing: the choice under way stays.
             Some(PanelKind::Picker) => return Task::none(),
-            // A screenshot over one of kestrel's panels: the screen is taken now, with the
-            // panel on it, and the choice made on that picture (the picker takes the panel's
-            // place). A recording is live: the panel goes first.
-            Some(_) if matches!(purpose, Purpose::Shot { .. }) => {
+            // A screenshot is chosen on a still of the screen taken at the key press, so a
+            // tooltip, a menu, a hover or a video's frame is in it as it was (Windows' Snipping
+            // Tool, GNOME's screenshot UI and Omarchy freeze it so; before, only over a panel).
+            // Over one of kestrel's panels the panel is in it as the user sees it (Command too:
+            // `private_in_shot`), the picker taking its place. A recording is live: a panel
+            // goes first.
+            _ if matches!(purpose, Purpose::Shot { .. }) => {
                 let monitor = self.hypr.focused_monitor.clone();
+                let shown = self.private_in_shot();
+                // A private panel in the picture makes the picker private too.
+                let private = open.is_some() && shown && self.panel_private();
                 return Task::perform(
                     async move {
-                        let name = monitor.clone();
-                        let shot = tokio::task::spawn_blocking(move || {
-                            services::screenshot::output(&name)
-                        });
+                        let shot = shoot(shown, monitor.clone(), Ok);
                         let (shot, hypr) = tokio::join!(shot, services::hyprland::snapshot());
-                        picker::Ready {
+                        // A screen that could not be taken opens no picker: it worked on the
+                        // live screen instead, without the panel the user wanted in the shot (QA
+                        // 2026-12-05).
+                        let frozen = shot?;
+                        Ok(picker::Ready {
                             mode,
                             purpose,
                             hypr,
                             monitor,
-                            frozen: shot.ok().and_then(Result::ok),
-                        }
+                            frozen: Some(frozen),
+                            private,
+                        })
                     },
-                    |r| Message::Picked(std::sync::Arc::new(r)),
+                    |r: Result<picker::Ready, String>| match r {
+                        Ok(r) => Message::Picked(std::sync::Arc::new(r)),
+                        Err(why) => Message::Failed("No screenshot".into(), why),
+                    },
                 );
             }
             Some(_) => {
-                if purpose == Purpose::Text {
-                    return crate::panels::action::close_then(
-                        self,
-                        Message::Ipc("pick text".into()),
-                    );
+                use crate::api::{Command, Pick};
+                use crate::panels::capture::Sound;
+                // The same ask again, once the panel is gone.
+                let again = match &purpose {
+                    Purpose::Text => Some(Message::Command(Command::Pick(Pick::Text))),
+                    Purpose::Qr => Some(Message::Command(Command::Pick(Pick::Qr))),
+                    Purpose::Record { audio } => Some(Message::Command(Command::Record {
+                        area,
+                        sound: match audio {
+                            None => Sound::None,
+                            Some(a) if *a == self.audio.default_source => Sound::Microphone,
+                            Some(_) => Sound::Computer,
+                        },
+                    })),
+                    Purpose::Scroll => Some(Message::Panel(crate::panels::Message::Capture(
+                        crate::panels::capture::Message::ScrollPick,
+                    ))),
+                    // A screenshot is taken with the panel on it (above); the portals' questions
+                    // close any panel before they are asked here (`screenshot_asked`).
+                    Purpose::Shot { .. } | Purpose::Share { .. } | Purpose::Portal { .. } => None,
+                };
+                if let Some(m) = again {
+                    return crate::app::route::close_then(self, m);
                 }
-                let word = if matches!(purpose, Purpose::Shot { .. }) {
-                    "screenshot"
-                } else {
-                    "record"
-                };
-                let tail = match &purpose {
-                    Purpose::Shot { copy_only: true } => " copy",
-                    Purpose::Record { audio: Some(a) } if *a == self.audio.default_source => " mic",
-                    Purpose::Record { audio: Some(_) } => " sound",
-                    _ => "",
-                };
-                return crate::panels::action::close_then(
-                    self,
-                    Message::Ipc(format!("{word} {what}{tail}")),
-                );
             }
             None => {}
         }
@@ -189,10 +329,51 @@ impl App {
                     hypr: services::hyprland::snapshot().await,
                     monitor,
                     frozen: None,
+                    private: false,
                 }
             },
             |r| Message::Picked(std::sync::Arc::new(r)),
         )
+    }
+
+    /// An app asks through the screenshot portal (`services::screenshot_portal`): the whole
+    /// focused screen at once, a part of it chosen in the picker, or a colour off it with the
+    /// loupe. An open panel goes first, so it is not in the picture (asked again once Hyprland
+    /// shows it gone); a choice already under way keeps the screen and the app hears
+    /// "cancelled". Taken back by the app, the picker open for it goes.
+    pub(crate) fn screenshot_asked(&mut self, e: shots::Event) -> Task<Message> {
+        let ask = match e {
+            shots::Event::Gone(id) if self.panels.picker.asked() == Some(id) => {
+                return self.close();
+            }
+            shots::Event::Gone(_) => return Task::none(),
+            // Taken back while it waited behind a closing panel: nothing to do.
+            shots::Event::Ask(a) if !shots::waiting(a.id) => return Task::none(),
+            shots::Event::Ask(a) => a,
+        };
+        match self.panel.as_ref().filter(|p| p.open).map(|p| p.kind) {
+            Some(PanelKind::Picker) => {
+                shots::answer(ask.id, Answer::Cancel);
+                return Task::none();
+            }
+            Some(_) => {
+                return crate::app::route::close_then(
+                    self,
+                    Message::ScreenshotAsk(shots::Event::Ask(ask)),
+                );
+            }
+            None => {}
+        }
+        match ask.want {
+            shots::Want::Screen => {
+                let monitor = self.hypr.focused_monitor.clone();
+                Task::future(for_app(ask.id, monitor, None)).discard()
+            }
+            shots::Want::Area => {
+                self.pick(Mode::Region, Purpose::Portal { id: ask.id }, Area::Region)
+            }
+            shots::Want::Colour => self.pick_colour_for(Some(ask.id)),
+        }
     }
 
     /// The screen-share portal asks what to share (`kestrel-share-picker`, question `id`):
@@ -231,9 +412,11 @@ impl App {
                 let k = (THUMB_W / w.w.max(1.0)).min(THUMB_H / w.h.max(1.0));
                 Some(services::previews::Job {
                     address: w.address.clone(),
-                    width: (2.0 * w.w * k).round().max(2.0) as u32,
-                    height: (2.0 * w.h * k).round().max(2.0) as u32,
-                    radius: (2.0 * tok::R_CONTROL()) as u32,
+                    targets: vec![services::previews::Target {
+                        width: (2.0 * w.w * k).round().max(2.0) as u32,
+                        height: (2.0 * w.h * k).round().max(2.0) as u32,
+                        radius: (2.0 * crate::panels::share::picture_radius()).round() as u32,
+                    }],
                 })
             })
             .collect();
@@ -257,7 +440,7 @@ impl App {
                         (shot.width as f32 * k).round() as u32,
                         (shot.height as f32 * k).round() as u32,
                     );
-                    crate::render::pixmap(t.width(), t.height(), t.into_raw())
+                    crate::ui::picture_rgba(t.width(), t.height(), t.into_raw())
                 });
                 let icons = tokio::task::spawn_blocking(move || {
                     for c in classes {
@@ -302,24 +485,24 @@ impl App {
         } else {
             Task::none()
         };
-        let Some(o) = self
-            .outputs
-            .iter()
-            .find(|o| o.name == self.hypr.focused_monitor)
-        else {
-            crate::ipc::answer(id, String::new());
-            return close;
+        // No focused screen: the script hears "nothing chosen" at once, and the user hears why.
+        let (out, w) = match self.focused() {
+            Ok(o) => (o.id, o.size.width),
+            Err(why) => {
+                crate::ipc::answer(id, String::new());
+                let said = Task::done(Message::Failed("Menu not shown".into(), why));
+                return Task::batch([close, said]);
+            }
         };
-        let (out, w) = (o.id, o.size.width);
         let mid = Rectangle {
             x: w / 2.0,
             y: 0.0,
             width: 0.0,
             height: 0.0,
         };
-        let open = self.open_panel(PanelKind::Launcher, out, mid);
+        let open = self.open_panel(PanelKind::Command, out, mid);
         // After the launcher's own opening reset its query and selection.
-        self.panels.launcher.dmenu = Some((id, lines, prompt));
+        self.panels.command.dmenu = Some((id, lines, prompt));
         Task::batch([close, open])
     }
 
@@ -333,6 +516,15 @@ impl App {
             return Task::none();
         };
         let monitor = self.hypr.focused_monitor.clone();
+        // No focused screen: the app asking hears "cancelled" at once (it waited for the
+        // portal's timeout, with the question left set: QA 2026-12-05), and the user hears why.
+        let (out, w) = match self.focused() {
+            Ok(o) => (o.id, o.size.width),
+            Err(why) => {
+                crate::ipc::answer(id, String::new());
+                return Task::done(Message::Failed("Screen not shared".into(), why));
+            }
+        };
         let windows = listed
             .into_iter()
             .map(|(handle, class, title, address)| {
@@ -345,7 +537,7 @@ impl App {
                             == Some(address)
                     })
                     .and_then(|w| frames.iter().find(|f| f.address == w.address))
-                    .and_then(|f| crate::render::pixmap(f.width, f.height, f.rgba.clone()));
+                    .and_then(|f| crate::ui::picture_rgba(f.width, f.height, f.rgba.clone()));
                 crate::panels::share::Win {
                     handle,
                     class,
@@ -361,10 +553,6 @@ impl App {
             screen,
             windows,
         });
-        let Some(o) = self.outputs.iter().find(|o| o.name == monitor) else {
-            return Task::none();
-        };
-        let (out, w) = (o.id, o.size.width);
         let mid = Rectangle {
             x: w / 2.0,
             y: 0.0,
@@ -390,6 +578,7 @@ impl App {
                     hypr: services::hyprland::snapshot().await,
                     monitor,
                     frozen: None,
+                    private: false,
                 }
             },
             |r| Message::Picked(std::sync::Arc::new(r)),
@@ -398,21 +587,35 @@ impl App {
 
     /// The windows are read: the picker opens, covering that screen.
     pub(crate) fn picked(&mut self, r: std::sync::Arc<picker::Ready>) -> Task<Message> {
-        let Ok(mut r) = std::sync::Arc::try_unwrap(r) else {
+        // An app's question taken back while the windows were read: no picker for it.
+        if let Purpose::Portal { id } = r.purpose
+            && !shots::waiting(id)
+        {
             return Task::none();
-        };
+        }
         let Some(o) = self.outputs.iter().find(|o| o.name == r.monitor) else {
             log::warn!("picker: no output {}", r.monitor);
+            not_opened(&r.purpose);
             return Task::none();
         };
         let (id, screen) = (o.id, (o.size.width, o.size.height));
+        let mut r = match std::sync::Arc::try_unwrap(r) {
+            Ok(r) => r,
+            Err(r) => {
+                log::warn!("picker: its windows were shared elsewhere");
+                not_opened(&r.purpose);
+                return Task::none();
+            }
+        };
+        cancel_replaced(&self.panels.picker);
         // The picture is opaque, so it is already premultiplied: moved, not copied.
         let frozen = r
             .frozen
             .take()
-            .and_then(|s| crate::render::pixmap(s.width, s.height, s.rgba));
+            .and_then(|s| crate::ui::picture_rgba(s.width, s.height, s.rgba));
         let mut p = picker::Picking::new(r, screen);
         p.frozen = frozen;
+        p.last = self.panels.picker.last_of(&p.monitor);
         self.panels.picker.choosing = Some(picker::Choosing::Area(p));
         self.open_panel(PanelKind::Picker, id, Rectangle::default())
     }
@@ -421,11 +624,20 @@ impl App {
     /// where the pointer is (`pick_at`). An open panel goes first, so it is not under the loupe:
     /// asked again once Hyprland shows it gone.
     pub(crate) fn pick_colour(&mut self) -> Task<Message> {
+        self.pick_colour_for(None)
+    }
+
+    /// The colour picker, for `kestrel pick colour` (copied) or for the screenshot portal's
+    /// question `portal` (answered to the app).
+    fn pick_colour_for(&mut self, portal: Option<u64>) -> Task<Message> {
         match self.panel.as_ref().filter(|p| p.open).map(|p| p.kind) {
             // Asked again while picking: the pick under way stays.
             Some(PanelKind::Picker) => return Task::none(),
             Some(_) => {
-                return crate::panels::action::close_then(self, Message::Ipc("pick colour".into()));
+                return crate::app::route::close_then(
+                    self,
+                    Message::Command(crate::api::Command::Pick(crate::api::Pick::Colour)),
+                );
             }
             None => {}
         }
@@ -442,6 +654,7 @@ impl App {
                 PickAt {
                     monitor,
                     pointer: pointer.map(|(x, y)| (x - origin.0, y - origin.1)),
+                    portal,
                 }
             },
             |f| Message::PickAt(std::sync::Arc::new(f)),
@@ -450,30 +663,44 @@ impl App {
 
     /// Where the pointer is is known: the colour picker opens, covering that screen.
     pub(crate) fn pick_at(&mut self, f: std::sync::Arc<PickAt>) -> Task<Message> {
+        if f.portal.is_some_and(|id| !shots::waiting(id)) {
+            return Task::none();
+        }
         let Some(o) = self.outputs.iter().find(|o| o.name == f.monitor) else {
             log::warn!("pick colour: no output {}", f.monitor);
+            if let Some(id) = f.portal {
+                shots::answer(id, Answer::Failed);
+            }
             return Task::none();
         };
         let (id, screen) = (o.id, (o.size.width, o.size.height));
-        self.panels.picker.choosing = Some(picker::Choosing::Colour(
-            picker::colour::Sampling::new(screen, f.monitor.clone(), f.pointer),
-        ));
+        cancel_replaced(&self.panels.picker);
+        let mut sampling = picker::colour::Sampling::new(screen, f.monitor.clone(), f.pointer);
+        sampling.portal = f.portal;
+        self.panels.picker.choosing = Some(picker::Choosing::Colour(sampling));
         self.open_panel(PanelKind::Picker, id, Rectangle::default())
     }
 
     /// `kestrel pick text`: a part of the focused screen to be chosen over the live screen, its
     /// text then read and copied (PowerToys' Text Extractor).
     pub(crate) fn pick_text(&mut self) -> Task<Message> {
-        self.pick(Mode::Region, Purpose::Text, "region")
+        self.pick(Mode::Region, Purpose::Text, Area::Region)
     }
 
-    /// The part chosen for its text, the picker gone from the screen: taken and read off the UI
-    /// thread (`services::ocr`).
+    /// `kestrel pick qr`: a part of the focused screen to be chosen over the live screen, the QR
+    /// code in it then read and copied (KDE Spectacle's and Omarchy's QR scan).
+    pub(crate) fn pick_qr(&mut self) -> Task<Message> {
+        self.pick(Mode::Region, Purpose::Qr, Area::Region)
+    }
+
+    /// The part chosen for its text or its QR code (`qr`), the picker gone from the screen:
+    /// taken and read off the UI thread (`services::ocr`, `services::qr`).
     pub(crate) fn read_area(
         &mut self,
         monitor: String,
         area: picker::Area,
         screen: (f32, f32),
+        qr: bool,
     ) -> Task<Message> {
         Task::perform(
             async move {
@@ -486,35 +713,99 @@ impl App {
                         whole.height,
                         picker::pixels(area, scale),
                     );
-                    services::ocr::read(&part.rgba, part.width, part.height)
+                    if qr {
+                        services::qr::read(&part.rgba, part.width, part.height)
+                    } else {
+                        services::ocr::read(&part.rgba, part.width, part.height)
+                    }
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()))
             },
-            Message::TextRead,
+            move |r| {
+                if qr {
+                    Message::QrRead(r)
+                } else {
+                    Message::TextRead(r)
+                }
+            },
         )
     }
 
+    /// The QR code read: its text copied, announced by the clipboard's own path as this code
+    /// (`copied`: its card offers Open for a link, Join for a Wi-Fi network), or why not.
+    pub(crate) fn qr_read(&mut self, r: Result<String, String>) -> Task<Message> {
+        match r {
+            Ok(t) if !t.trim().is_empty() => {
+                self.qr = Some((Instant::now(), t.clone()));
+                Task::future(services::clipboard::copy(
+                    services::clipboard::TEXT_TYPES,
+                    t.into_bytes(),
+                ))
+                .discard()
+            }
+            Ok(_) => {
+                self.say(Said::Reply {
+                    icon: Icon::QrCode,
+                    title: "Empty QR code".into(),
+                    sub: "The code holds no text".into(),
+                });
+                Task::none()
+            }
+            Err(e) => {
+                self.say(Said::Reply {
+                    icon: Icon::QrCode,
+                    title: "No QR code read".into(),
+                    sub: e,
+                });
+                Task::none()
+            }
+        }
+    }
+
     /// The text read: copied (announced by the clipboard's own path, `copied`), or why not.
+    /// The text read off the screen whole, if the copy `shown` (the clipboard's report of its
+    /// start: whitespace folded, 120 characters) is it, copied in the last few seconds: the
+    /// copied card carries it, and its Send gives exactly that, never a later clipboard read.
+    pub(crate) fn read_for_card(&mut self, shown: &str) -> Option<Arc<str>> {
+        let (at, text) = self.panels.capture.read.take()?;
+        let start: String = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect();
+        (at.elapsed() < Duration::from_secs(4) && start == shown).then_some(text)
+    }
+
     pub(crate) fn text_read(&mut self, r: Result<String, String>) -> Task<Message> {
         match r {
-            Ok(t) if !t.trim().is_empty() => Task::future(services::clipboard::copy(
-                services::clipboard::TEXT_TYPES,
-                t.into_bytes(),
-            ))
-            .discard(),
+            Ok(t) if !t.trim().is_empty() => {
+                // Its copied card carries it whole, for Send (`read_for_card`).
+                self.panels.capture.read = Some((Instant::now(), t.as_str().into()));
+                self.panels.capture.more = None;
+                Task::future(services::clipboard::copy(
+                    services::clipboard::TEXT_TYPES,
+                    t.into_bytes(),
+                ))
+                .discard()
+            }
             Ok(_) => {
-                self.show_event(
-                    PopUp::Reply,
-                    Icon::Crop,
-                    "No text found".into(),
-                    "Nothing readable in that part of the screen".into(),
-                );
+                self.say(Said::Reply {
+                    icon: Icon::Crop,
+                    title: "No text found".into(),
+                    sub: "Nothing readable in that part of the screen".into(),
+                });
                 Task::none()
             }
             Err(e) => {
                 log::warn!("pick text: {e}");
-                self.show_event(PopUp::Reply, Icon::Crop, "Text not read".into(), e);
+                self.say(Said::Reply {
+                    icon: Icon::Crop,
+                    title: "Text not read".into(),
+                    sub: e,
+                });
                 Task::none()
             }
         }
@@ -536,14 +827,20 @@ impl App {
         monitor: String,
         area: picker::Area,
         screen: (f32, f32),
-        copy_only: bool,
+        purpose: Purpose,
     ) -> Task<Message> {
+        let copy_only = match purpose {
+            Purpose::Shot { copy_only } => copy_only,
+            Purpose::Portal { id } => {
+                return Task::future(for_app(id, monitor, Some((area, screen)))).discard();
+            }
+            _ => return Task::none(),
+        };
+        let private = self.private_in_shot();
         Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || take_area(&monitor, area, screen, copy_only))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-            },
+            shoot(private, monitor.clone(), move |whole| {
+                take_area(&whole, monitor, area, screen, copy_only)
+            }),
             Message::Shot,
         )
     }
@@ -565,12 +862,20 @@ impl App {
             });
         }
         if let Some(picker::Choosing::Colour(c)) = self.panels.picker.choosing.as_mut() {
+            let portal = c.portal;
             return match picker::colour::input(c, event, at) {
                 picker::colour::Outcome::Stay => Task::none(),
                 picker::colour::Outcome::Cancel => self.close(),
-                picker::colour::Outcome::Picked(rgb) => {
+                picker::colour::Outcome::Picked(rgb) if portal.is_none() => {
                     let copy = self.copy_colour(rgb, picker::colour::hex(rgb));
                     Task::batch([self.close(), copy])
+                }
+                // An app asked: the colour is its answer, nothing copied.
+                picker::colour::Outcome::Picked(rgb) => {
+                    if let Some(id) = portal {
+                        shots::answer(id, Answer::Colour(rgb));
+                    }
+                    self.close()
                 }
             };
         }
@@ -611,6 +916,10 @@ impl App {
             picker::Outcome::Done(a) => a,
             _ => return self.close(),
         };
+        let Some(monitor) = self.panels.picker.area().map(|p| p.monitor.clone()) else {
+            return self.close();
+        };
+        self.panels.picker.remember(&monitor, area);
         let Some(p) = self.panels.picker.area() else {
             return self.close();
         };
@@ -623,10 +932,11 @@ impl App {
                     .as_ref()
                     .map_or(1.0, |f| f.width() as f32 / p.screen.0.max(1.0));
                 let rect = picker::pixels(area, scale);
+                let place = Some((p.monitor.clone(), area));
                 let cut = Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || match picture {
-                            Some(f) => cut(f.data(), f.width(), f.height(), rect, copy_only),
+                            Some(f) => cut(f.data(), f.width(), f.height(), rect, copy_only, place),
                             None => Err("no picture".into()),
                         })
                         .await
@@ -636,13 +946,28 @@ impl App {
                 );
                 Task::batch([self.close(), cut])
             }
-            Purpose::Shot { copy_only } => {
-                let then = Message::ShootArea(p.monitor.clone(), area, p.screen, *copy_only);
-                crate::panels::action::close_then(self, then)
+            Purpose::Shot { .. } => {
+                let then = Message::ShootArea(p.monitor.clone(), area, p.screen, p.purpose.clone());
+                crate::app::route::close_then(self, then)
             }
-            Purpose::Text => {
-                let then = Message::ReadArea(p.monitor.clone(), area, p.screen);
-                crate::panels::action::close_then(self, then)
+            Purpose::Portal { .. } => {
+                let then = Message::ShootArea(p.monitor.clone(), area, p.screen, p.purpose.clone());
+                // The choice is made: the picker holds the question no longer, so closing it
+                // cancels nothing; the app hears once the picture is saved.
+                self.panels.picker.choosing = None;
+                crate::app::route::close_then(self, then)
+            }
+            Purpose::Text | Purpose::Qr => {
+                let qr = p.purpose == Purpose::Qr;
+                let then = Message::ReadArea(p.monitor.clone(), area, p.screen, qr);
+                crate::app::route::close_then(self, then)
+            }
+            // Followed once the picker is gone from the screen (it would be in the picture).
+            Purpose::Scroll => {
+                let then = Message::Panel(crate::panels::Message::Capture(
+                    crate::panels::capture::Message::ScrollStart(p.monitor.clone(), area, p.screen),
+                ));
+                crate::app::route::close_then(self, then)
             }
             Purpose::Record { audio } => {
                 // wf-recorder takes the compositor's layout coordinates.
@@ -654,11 +979,14 @@ impl App {
                     area.h.round()
                 );
                 match recording(&["-g", &geometry], audio.as_deref()) {
-                    Some(cmd) => crate::panels::action::close_then(
+                    Ok(cmd) => crate::app::route::close_then(
                         self,
                         Message::Dispatch(services::compositor::Action::Exec(cmd)),
                     ),
-                    None => self.close(),
+                    Err(why) => Task::batch([
+                        self.close(),
+                        Task::done(Message::Failed("Not recording".into(), why)),
+                    ]),
                 }
             }
         }
@@ -666,13 +994,14 @@ impl App {
 }
 
 /// The part `rect` (x, y, width, height in its pixels) of a picture of the screen (`rgba`,
-/// `w` × `h`) as a PNG, saved unless `copy_only`.
+/// `w` × `h`) as a PNG, saved unless `copy_only`; `place`: the region of a screen it shows.
 fn cut(
     rgba: &[u8],
     w: u32,
     h: u32,
     rect: (u32, u32, u32, u32),
     copy_only: bool,
+    place: Option<(String, picker::Area)>,
 ) -> Result<Taken, String> {
     let shot = services::screenshot::cut(rgba, w, h, rect);
     let (png, saved) = save(&shot, copy_only)?;
@@ -680,18 +1009,19 @@ fn cut(
         png,
         saved,
         preview: preview(&shot.rgba, shot.width, shot.height),
+        place,
     })
 }
 
-/// The part `area` (logical pixels on a screen `screen` big) of `monitor` as a PNG, saved
-/// unless `copy_only`.
+/// The part `area` (logical pixels on a screen `screen` big) of `whole`, a picture of
+/// `monitor`, as a PNG, saved unless `copy_only`.
 fn take_area(
-    monitor: &str,
+    whole: &services::screenshot::Shot,
+    monitor: String,
     area: picker::Area,
     screen: (f32, f32),
     copy_only: bool,
 ) -> Result<Taken, String> {
-    let whole = services::screenshot::output(monitor)?;
     let scale = whole.width as f32 / screen.0.max(1.0);
     cut(
         &whole.rgba,
@@ -699,7 +1029,67 @@ fn take_area(
         whole.height,
         picker::pixels(area, scale),
         copy_only,
+        Some((monitor, area)),
     )
+}
+
+/// A picture of `monitor` (the part `area` of it, on a screen of that logical size), saved
+/// in Pictures/Screenshots as kestrel's own are, for the screenshot portal's question `id`:
+/// the file is the answer. Nothing is copied and no card shows: the app asked, and has it.
+async fn for_app(id: u64, monitor: String, area: Option<(picker::Area, (f32, f32))>) {
+    // Taken back by the app (`Request.Close`) before or while the picture is taken: nothing
+    // taken or saved for nobody (None).
+    let saved = tokio::task::spawn_blocking(move || {
+        if !shots::waiting(id) {
+            return Ok(None);
+        }
+        let whole = services::screenshot::output(&monitor)?;
+        let shot = match area {
+            Some((area, screen)) => {
+                let scale = whole.width as f32 / screen.0.max(1.0);
+                let rect = picker::pixels(area, scale);
+                services::screenshot::cut(&whole.rgba, whole.width, whole.height, rect)
+            }
+            None => whole,
+        };
+        if !shots::waiting(id) {
+            return Ok(None);
+        }
+        save(&shot, false)?
+            .1
+            .map(Some)
+            .ok_or_else(|| "the picture was not saved".to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let answer = match saved {
+        Ok(Some(path)) => Answer::Saved(path),
+        Ok(None) => return,
+        Err(e) => {
+            log::warn!("screenshot for an app: {e}");
+            Answer::Failed
+        }
+    };
+    shots::answer(id, answer);
+}
+
+/// A picker for `purpose` that could not open: whoever asked through a portal hears so (the
+/// call would wait for good otherwise).
+fn not_opened(purpose: &Purpose) {
+    match purpose {
+        Purpose::Portal { id } => shots::answer(*id, Answer::Failed),
+        // The share picker's empty answer: nothing chosen.
+        Purpose::Share { id, .. } => crate::ipc::answer(*id, String::new()),
+        _ => {}
+    }
+}
+
+/// A picker about to be replaced by a new one: the app waiting on its question, if any,
+/// hears "cancelled" (it would wait for good otherwise).
+fn cancel_replaced(st: &picker::State) {
+    if let Some(id) = st.asked() {
+        shots::answer(id, Answer::Cancel);
+    }
 }
 
 /// When a screenshot or recording is made, for its file name.
@@ -707,14 +1097,47 @@ fn stamp() -> String {
     chrono::Local::now().format("%Y-%m-%d_%H.%M.%S").to_string()
 }
 
-/// A picture of `monitor` as a PNG, saved in Pictures/Screenshots unless `copy_only`.
-fn take(monitor: &str, copy_only: bool) -> Result<Taken, String> {
-    let shot = services::screenshot::output(monitor)?;
-    let (png, saved) = save(&shot, copy_only)?;
+/// The user's own screenshot of `monitor`, then `then` with it, both off the UI thread: with the
+/// private layer in the picture as the user sees it when `private` (`App::private_in_shot`), else as
+/// every capture sees it. The layer is shown to captures for the copy of a frame alone, never
+/// while connecting or while the picture is encoded and saved: lifted around the whole of it,
+/// a recording running beside saw Command for 7 frames (rig, 2026-12-15).
+async fn shoot<T: Send + 'static>(
+    private: bool,
+    monitor: String,
+    then: impl FnOnce(services::screenshot::Shot) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    // Connected first, so the layer is shown only while the frame is copied.
+    let copier = tokio::task::spawn_blocking(move || services::screenshot::Copier::new(&monitor))
+        .await
+        .map_err(|e| e.to_string())
+        .flatten()?;
+    let copy = move || {
+        let mut copier = copier;
+        copier.whole()
+    };
+    let shot = if private {
+        services::hyprland::private_shown_while(copy).await
+    } else {
+        tokio::task::spawn_blocking(copy)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    .flatten()?;
+    tokio::task::spawn_blocking(move || then(shot))
+        .await
+        .map_err(|e| e.to_string())
+        .flatten()
+}
+
+/// A picture of a screen as a PNG, saved in Pictures/Screenshots unless `copy_only`.
+fn take(shot: &services::screenshot::Shot, copy_only: bool) -> Result<Taken, String> {
+    let (png, saved) = save(shot, copy_only)?;
     Ok(Taken {
         png,
         saved,
         preview: preview(&shot.rgba, shot.width, shot.height),
+        place: None,
     })
 }
 
@@ -727,22 +1150,32 @@ fn save(
     if copy_only {
         return Ok((png, None));
     }
-    let dir = services::xdg::user_dir("PICTURES").join("Screenshots");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join(format!("Screenshot_{}.png", stamp()));
+    let path = new_shot()?;
     services::files::write_atomic(&path, &png).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((png, Some(path)))
+}
+
+/// A new screenshot's file in Pictures/Screenshots, named for now (the folder made if it is not
+/// there); a second one in the same second gets a number, never the first one's name.
+pub(crate) fn new_shot() -> Result<PathBuf, String> {
+    let dir = crate::panels::markup::shots_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let now = stamp();
+    let mut path = dir.join(format!("Screenshot_{now}.png"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("Screenshot_{now}-{n}.png"));
+        n += 1;
+    }
+    Ok(path)
 }
 
 /// The command starting wf-recorder with `args` (where: an output or a region), the sound of
 /// `audio` (a PipeWire node) if any, into Videos/Recordings. Run by the compositor (`Action::Exec`), so the
 /// recording outlives a restart of the shell; every value quoted for the shell it runs in.
-pub(crate) fn recording(args: &[&str], audio: Option<&str>) -> Option<String> {
+pub(crate) fn recording(args: &[&str], audio: Option<&str>) -> Result<String, String> {
     let dir = services::xdg::user_dir("VIDEOS").join("Recordings");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        log::warn!("record: {}: {e}", dir.display());
-        return None;
-    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let file = dir.join(format!("Recording_{}.mp4", stamp()));
     let mut cmd = vec!["wf-recorder".to_string()];
     cmd.extend(args.iter().map(|a| (*a).to_string()));
@@ -760,7 +1193,7 @@ pub(crate) fn recording(args: &[&str], audio: Option<&str>) -> Option<String> {
     }
     cmd.push("-f".into());
     cmd.push(file.to_string_lossy().into_owned());
-    Some(cmd.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))
+    Ok(cmd.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))
 }
 
 /// Whether every graphics card here can encode H.264 itself through VA-API: its kernel driver

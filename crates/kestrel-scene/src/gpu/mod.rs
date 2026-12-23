@@ -1,7 +1,9 @@
 //! Drawing on the GPU (ROADMAP-v3 phase 6), as Noctalia does: GL ES 3 through EGL, one root
 //! context made at start-up and shared by a context per render thread, each drawing its
-//! surface's draw list with one program (`shader.rs`). The CPU path stays: for the screen
-//! tests, before the root is ready, and wherever the GPU cannot start or fails.
+//! surface's draw list with one program (`shader.rs`). The CPU draws only for the screen tests,
+//! with GPU drawing turned off (`[gpu]`), and before the root is ready at start; a GPU that
+//! cannot draw or is reset ends the process to be started again (`fatal`), never a quiet move
+//! to the CPU (a call, 2026-12-05).
 //!
 //! What differs from Noctalia: damage. Noctalia clears and draws whole surfaces; here a frame
 //! redraws only what changed since its buffer was last shown (`EGL_EXT_buffer_age`) and tells
@@ -43,6 +45,14 @@ static DISPLAY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 
 pub(crate) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// The GPU failed where nothing else may draw (a call, 2026-12-05: no CPU drawing in its
+/// place): said as the error it is, and the process ends, so systemd starts it again on a fresh
+/// GPU state (kestrel.service, kestrel-lockd: `Restart=`).
+pub(crate) fn fatal(why: &str) -> ! {
+    log::error!("gpu: {why}; ending, to be started again");
+    std::process::exit(1)
 }
 
 /// `KESTREL_GPU_CHECK=1`: every GPU frame is read back before it is shown and compared with the
@@ -129,7 +139,10 @@ fn fill(root: &'static egl::Root, program: draw::Program) {
 fn refill(root: &'static egl::Root, program: draw::Program) {
     let _ = std::thread::Builder::new()
         .name("kestrel-gpu".into())
-        .spawn(move || fill(root, program));
+        .spawn(move || {
+            crate::thread::thread_started();
+            fill(root, program);
+        });
 }
 
 /// A context and what draws with it (its glyph atlases filled), kept between surfaces: a
@@ -151,6 +164,8 @@ impl Kept {
     /// A new context sharing the root's, with its renderer, current on no thread when done.
     fn new(root: &'static egl::Root, program: draw::Program) -> Result<Kept, String> {
         let (egl, d) = (&root.egl, root.display);
+        // This thread raised first: the context's driver thread starts at its level.
+        crate::thread::making_context();
         let context = egl
             .create_context(d, root.config, Some(root.context), &root.attribs())
             .map_err(|e| format!("eglCreateContext: {e}"))?;
@@ -158,7 +173,7 @@ impl Kept {
         let made = egl
             .make_current(d, None, None, Some(context))
             .map_err(|e| format!("eglMakeCurrent: {e}"))
-            .and_then(|()| draw::Renderer::new(gl_for(root), program));
+            .and_then(|()| draw::Renderer::new(gl_for(root), program, (&root.egl, root.display)));
         let _ = egl.make_current(d, None, None, None);
         match made {
             Ok(renderer) => Ok(Kept {
@@ -226,10 +241,9 @@ pub(crate) struct GlSurface {
 
 /// Why a frame was not shown on the GPU.
 pub(crate) enum Failed {
-    /// The GPU was reset: every context is lost, a new root is being made (`egl::lost`), and
-    /// the surface moves back to the GPU once it is ready.
+    /// The GPU was reset: every context is lost (`fatal`: started again on a fresh state).
     Reset,
-    /// Anything else: the surface stays on the CPU.
+    /// Anything else: the surface's GPU state is made again (`fatal` after a few in a row).
     Other(String),
 }
 
@@ -237,7 +251,7 @@ pub(crate) enum Failed {
 pub(crate) enum Made {
     /// The root is still being made: ask again at a later frame.
     NotYet,
-    /// It cannot be (said in the journal): the CPU draws this surface.
+    /// It cannot be (said in the journal): `fatal`.
     Never,
     Done(Box<GlSurface>),
 }
@@ -335,7 +349,7 @@ impl GlSurface {
         match made {
             Ok(s) => Made::Done(Box::new(s)),
             Err(e) => {
-                log::warn!("gpu: surface stays on the CPU: {e}");
+                log::error!("gpu: a surface could not be put on the GPU: {e}");
                 Made::Never
             }
         }
@@ -350,8 +364,7 @@ impl GlSurface {
     }
 
     /// Draws `frame` and shows it (the swap commits the surface, with whatever state is
-    /// pending on it). Err: the GPU failed; the caller goes back to the CPU (for good, or
-    /// until a new root is made after a reset: `Failed::Reset`).
+    /// pending on it). Err: the GPU failed (`Failed`).
     pub(crate) fn present(&mut self, frame: &Frame<'_>) -> Result<(), Failed> {
         // Asked once a frame, before drawing, as KWin does: a reset that does not make the
         // swap fail drew garbage or black, unnoticed.
@@ -393,7 +406,9 @@ impl GlSurface {
             return Err(Failed::Other("no context".into()));
         };
         let t0 = std::time::Instant::now();
-        kept.renderer.draw(frame, (w, h), &repaint);
+        kept.renderer
+            .draw(frame, (w, h), &repaint)
+            .map_err(Failed::Other)?;
         let drawn = t0.elapsed();
         if checking() {
             kept.renderer.check(frame, (w, h), age, &repaint);
@@ -528,7 +543,9 @@ impl LiveGl {
                 )
             }
             .map_err(|e| format!("eglCreatePlatformWindowSurface: {e}"))?;
-            // Shares nothing: its textures (the video's pictures) are imported here.
+            // Shares nothing: its textures (the video's pictures) are imported here. This
+            // thread raised first, as for every context.
+            crate::thread::making_context();
             let context = match egl.create_context(d, config, None, &root.attribs()) {
                 Ok(c) => c,
                 Err(e) => {

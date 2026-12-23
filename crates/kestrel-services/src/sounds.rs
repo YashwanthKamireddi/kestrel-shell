@@ -5,9 +5,9 @@
 //! `org.gnome.desktop.sound theme-name`, then its `Inherits`, then `freedesktop`; in
 //! `$XDG_DATA_HOME/sounds` and each `$XDG_DATA_DIRS/sounds`.
 //!
-//! Played as libcanberra plays them: each file is decoded once (Ogg Vorbis or WAV), uploaded
-//! into the sound server's sample cache by the audio service's connection, and from then on
-//! played by name (no process, no file read, nothing decoded again).
+//! Each file is decoded once (Ogg Vorbis or WAV) and kept in memory; every play is a short
+//! PipeWire playback stream on the audio service's connection fed from those samples (no
+//! process, no file read, nothing decoded again).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +50,20 @@ fn inherits(theme: &str, dirs: &[PathBuf]) -> Vec<String> {
 }
 
 /// The file for sound `name`, or None if no theme has it.
+/// A named sound as the sound naming spec finds it: the name, then the name with its last
+/// "-part" taken off, and so on ("dialog-warning-auth", "dialog-warning", "dialog"). None when
+/// no form of it is in the theme: then nothing plays (before, the message sound played in its
+/// place).
+fn lookup_named(name: &str) -> Option<PathBuf> {
+    let mut n = name;
+    loop {
+        if let Some(p) = lookup(n) {
+            return Some(p);
+        }
+        n = n.rsplit_once('-')?.0;
+    }
+}
+
 pub fn lookup(name: &str) -> Option<PathBuf> {
     let dirs = crate::xdg::data_all();
     let mut themes = vec![theme_name()];
@@ -102,43 +116,46 @@ pub fn play(sound: &Sound, volume: f32) {
         *last = Some(Instant::now());
     }
     let sound = sound.clone();
-    std::thread::spawn(move || {
-        let file = match sound {
+    // Read and decoded on the async runtime's blocking pool (its threads are kept between
+    // jobs), not on a thread made for each sound.
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        log::error!("sound: not played, called outside kestrel's async runtime");
+        return;
+    };
+    rt.spawn_blocking(move || {
+        // The theme's own sounds are kept; a file an app names is read each time, never kept
+        // (any path, any count: kept, each new one grew the shell for good).
+        let (file, theme) = match sound {
             Sound::Silent => return,
-            Sound::File(p) => Some(p),
-            Sound::Named(n) => lookup(&n).or_else(|| lookup(MESSAGE)),
-            Sound::Default => lookup(MESSAGE),
+            Sound::File(p) => (Some(p), false),
+            Sound::Named(n) => (lookup_named(&n), true),
+            Sound::Default => (lookup(MESSAGE), true),
         };
         let Some(file) = file else {
             log::warn!("sound: no file for it in the sound theme");
             return;
         };
-        if let Some(pcm) = decoded(&file) {
-            crate::audio::command(crate::audio::Command::Play(pcm, volume));
+        if let Some(pcm) = decoded(&file, theme) {
+            // Not taken only while PipeWire is gone (logged by `command`): an event sound is
+            // not kept for later.
+            let _ = crate::audio::command(crate::audio::Command::Play(pcm, volume));
         }
     });
 }
 
 /// Decoded sound: interleaved 16-bit samples.
 pub struct Pcm {
-    /// The file it came from (also its name in the server's sample cache).
+    /// The file it came from (its stream's media name).
     pub file: PathBuf,
     pub rate: u32,
     pub channels: u8,
     pub samples: Vec<i16>,
-    /// Kept in the server's cache for the session (a theme sound); a recording is not.
-    pub keep: bool,
 }
 
 impl Pcm {
     pub fn duration(&self) -> Duration {
         let frames = self.samples.len() / usize::from(self.channels.max(1));
         Duration::from_secs_f64(frames as f64 / f64::from(self.rate.max(1)))
-    }
-
-    /// Little-endian bytes, as the server takes them.
-    pub fn bytes(&self) -> Vec<u8> {
-        self.samples.iter().flat_map(|s| s.to_le_bytes()).collect()
     }
 }
 
@@ -148,8 +165,9 @@ impl std::fmt::Debug for Pcm {
     }
 }
 
-/// `file` decoded, kept for the session (a sound theme is a few small files).
-fn decoded(file: &Path) -> Option<Arc<Pcm>> {
+/// `file` decoded; kept for the session when it is the theme's (`keep`: a sound theme is a
+/// few small files).
+fn decoded(file: &Path, keep: bool) -> Option<Arc<Pcm>> {
     static CACHE: Mutex<Option<HashMap<PathBuf, Arc<Pcm>>>> = Mutex::new(None);
     if let Some(p) = CACHE
         .lock()
@@ -166,15 +184,33 @@ fn decoded(file: &Path) -> Option<Arc<Pcm>> {
             return None;
         }
     };
-    CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_or_insert_default()
-        .insert(file.to_path_buf(), pcm.clone());
+    if keep {
+        CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_default()
+            .insert(file.to_path_buf(), pcm.clone());
+    }
     Some(pcm)
 }
 
+/// The largest sound file read: a notification sound is a second or two (the freedesktop
+/// theme's are under 100 KB). A notification's `sound-file` is any path an app names:
+/// `/dev/zero` was read until memory ran out (QA 2026-12-05).
+const MOST_BYTES: u64 = 4 << 20;
+
 fn decode(file: &Path) -> Result<Pcm, String> {
+    let meta = std::fs::metadata(file).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    if meta.len() > MOST_BYTES {
+        return Err(format!(
+            "{} KB, past the {} KB a sound may be",
+            meta.len() >> 10,
+            MOST_BYTES >> 10
+        ));
+    }
     let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
     let (rate, channels, samples) = if bytes.starts_with(b"OggS") {
         ogg(&bytes)?
@@ -191,7 +227,6 @@ fn decode(file: &Path) -> Result<Pcm, String> {
         rate,
         channels,
         samples,
-        keep: true,
     })
 }
 
@@ -276,7 +311,7 @@ fn wav(b: &[u8]) -> Result<(u32, u8, Vec<i16>), String> {
 /// the alert sound). Not held back like notification bursts.
 pub async fn play_now(name: &str, volume: f32) {
     let name = name.to_string();
-    let Some(pcm) = tokio::task::spawn_blocking(move || decoded(&lookup(&name)?))
+    let Some(pcm) = tokio::task::spawn_blocking(move || decoded(&lookup(&name)?, true))
         .await
         .ok()
         .flatten()
@@ -284,8 +319,11 @@ pub async fn play_now(name: &str, volume: f32) {
         return;
     };
     let length = pcm.duration();
-    crate::audio::command(crate::audio::Command::Play(pcm, volume));
-    // Played by the server from here; waited out so the next (the right speaker after the
+    // Not taken (logged by `command`): nothing to wait for.
+    if crate::audio::command(crate::audio::Command::Play(pcm, volume)).is_err() {
+        return;
+    }
+    // Played by PipeWire from here; waited out so the next (the right speaker after the
     // left) follows it.
     tokio::time::sleep(length).await;
 }
@@ -303,7 +341,7 @@ pub async fn mic_record(secs: u32) -> Result<Arc<Pcm>, String> {
     crate::audio::command(crate::audio::Command::Record(
         secs,
         crate::audio::Reply::new(tx),
-    ));
+    ))?;
     rx.await
         .unwrap_or_else(|_| Err("The sound service is not running".into()))
 }
@@ -311,7 +349,10 @@ pub async fn mic_record(secs: u32) -> Result<Arc<Pcm>, String> {
 /// Plays a recording back and waits until it has played.
 pub async fn mic_playback(pcm: Arc<Pcm>) {
     let length = pcm.duration();
-    crate::audio::command(crate::audio::Command::Play(pcm, 1.0));
+    // Not taken (logged by `command`): nothing to wait for.
+    if crate::audio::command(crate::audio::Command::Play(pcm, 1.0)).is_err() {
+        return;
+    }
     tokio::time::sleep(length).await;
 }
 
@@ -341,11 +382,10 @@ mod tests {
 
 #[cfg(test)]
 mod live {
-    /// Uploads and plays the message sound at level 0 through the real server (by hand:
-    /// `--ignored`, then `pactl list samples short`).
+    /// Plays the message sound at level 0 through the real PipeWire (by hand: `--ignored`).
     #[tokio::test]
     #[ignore]
-    async fn plays_silently_through_the_sample_cache() {
+    async fn plays_silently_through_pipewire() {
         use futures::StreamExt;
         let mut s = Box::pin(crate::audio::stream());
         s.next().await;

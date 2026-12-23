@@ -58,19 +58,29 @@ impl State {
 #[derive(Clone, Debug)]
 pub enum Command {
     PlayPause(String),
+    Play(String),
+    Pause(String),
+    Stop(String),
+    /// The next track; a player that has none to go to (`CanGoNext` false: a single video in
+    /// a browser) is taken to the end of this one instead, which ends it as a skip would.
     Next(String),
     Previous(String),
     /// Absolute position in microseconds.
     Seek(String, i64),
 }
 
+/// A title, an artist or an album as one line: invisible direction marks gone, and every run
+/// of white space (line breaks, tabs, non-breaking spaces) one space. A browser playing a post's
+/// video hands the whole post over as its title, blank lines and all: drawn as it came, its
+/// lines spilled out of the player's row over the section's head and the song's place (a
+/// screenshot 2026-12-17).
 fn clean(t: &str) -> String {
     t.chars()
         .filter(|c| !matches!(c, '\u{200e}' | '\u{200f}' | '\u{200b}' | '\u{feff}'))
-        .map(|c| if c == '\u{a0}' { ' ' } else { c })
         .collect::<String>()
-        .trim()
-        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn s(m: &HashMap<String, OwnedValue>, k: &str) -> Option<String> {
@@ -158,26 +168,6 @@ pub async fn remote_art(url: String) -> Option<String> {
     Some(path.to_string_lossy().into_owned())
 }
 
-/// A `file://` path with its `%20`s and the like decoded (players escape spaces in paths).
-fn percent_decoded(p: &str) -> String {
-    let b = p.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&p[i + 1..i + 3], 16)
-        {
-            out.push(v);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| p.to_string())
-}
-
 fn flag(m: &HashMap<String, OwnedValue>, k: &str) -> bool {
     m.get(k)
         .and_then(|v| bool::try_from(v.clone()).ok())
@@ -196,6 +186,7 @@ fn player(bus: &str, k: &Known) -> Player {
         .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
         .map(|a| a.join(", "))
         .or_else(|| s(&meta, "xesam:artist"))
+        .map(|a| clean(&a))
         .unwrap_or_default();
     let length = meta
         .get("mpris:length")
@@ -213,7 +204,7 @@ fn player(bus: &str, k: &Known) -> Player {
     let art = url
         .as_deref()
         .and_then(|u| u.strip_prefix("file://"))
-        .map(percent_decoded)
+        .map(crate::open::percent_decode)
         .or_else(|| {
             art_url
                 .as_deref()
@@ -235,10 +226,10 @@ fn player(bus: &str, k: &Known) -> Player {
     Player {
         bus: bus.to_string(),
         identity: s(&k.root, "Identity").unwrap_or_default(),
-        // Pages put invisible direction marks and non-breaking spaces in titles.
+        // Pages put invisible direction marks, non-breaking spaces and whole posts in titles.
         title: clean(&s(&meta, "xesam:title").unwrap_or_default()),
         artist,
-        album: s(&meta, "xesam:album").unwrap_or_default(),
+        album: clean(&s(&meta, "xesam:album").unwrap_or_default()),
         art,
         art_url,
         playing: s(props, "PlaybackStatus").as_deref() == Some("Playing"),
@@ -448,11 +439,37 @@ pub async fn command(cmd: Command) {
                     .call::<_, _, ()>("PlayPause", &())
                     .await
             }
-            Command::Next(b) => {
+            Command::Play(b) | Command::Pause(b) | Command::Stop(b) => {
+                let method = match &cmd {
+                    Command::Play(_) => "Play",
+                    Command::Pause(_) => "Pause",
+                    _ => "Stop",
+                };
                 dbus::proxy(&c, b, PATH, PLAYER)
                     .await?
-                    .call("Next", &())
+                    .call(method, &())
                     .await
+            }
+            Command::Next(b) => {
+                let p = dbus::proxy(&c, b, PATH, PLAYER).await?;
+                // Read from the player now, not from the last state shown.
+                if p.get_property::<bool>("CanGoNext").await.unwrap_or(true) {
+                    return p.call("Next", &()).await;
+                }
+                let meta: HashMap<String, OwnedValue> = p.get_property("Metadata").await?;
+                let track = meta
+                    .get("mpris:trackid")
+                    .and_then(|v| zbus::zvariant::OwnedObjectPath::try_from(v.clone()).ok());
+                let length = meta.get("mpris:length").and_then(|v| {
+                    i64::try_from(v.clone())
+                        .ok()
+                        .or_else(|| u64::try_from(v.clone()).ok().map(|u| u as i64))
+                });
+                match (track, length) {
+                    // MPRIS ignores a position past the track's length, so the length itself.
+                    (Some(t), Some(len)) if len > 0 => p.call("SetPosition", &(t, len)).await,
+                    _ => Ok(()),
+                }
             }
             Command::Previous(b) => {
                 dbus::proxy(&c, b, PATH, PLAYER)
@@ -591,8 +608,12 @@ async fn feed(c: &Connection, t: &mut Tracker, m: &zbus::Message) {
 /// The service's state stream: a snapshot on start and after every change.
 pub fn stream() -> impl Stream<Item = State> {
     crate::stream::channel(4, async |mut out| {
-        let Ok(c) = dbus::connect(dbus::Bus::Session).await else {
-            return;
+        let c = match dbus::connect(dbus::Bus::Session).await {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("media: no session bus ({e})");
+                return;
+            }
         };
         let props = MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
@@ -783,5 +804,16 @@ mod join_tests {
         assert!(v[0].playing, "playback state comes from the browser");
         assert_eq!(v[0].bus, "org.mpris.MediaPlayer2.chromium.instance132820");
         assert_eq!(v[0].art.as_deref(), Some("/tmp/a.jpg"));
+    }
+}
+
+#[cfg(test)]
+mod clean_tests {
+    #[test]
+    fn a_title_is_one_line() {
+        assert_eq!(
+            super::clean("\u{200e}Day one\n\nI looked\u{a0}at it\t now  "),
+            "Day one I looked at it now"
+        );
     }
 }

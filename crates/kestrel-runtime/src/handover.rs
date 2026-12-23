@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use smithay_client_toolkit::subcompositor::SubcompositorState;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -25,6 +26,22 @@ struct Known {
     lock: bool,
     /// Held by the renderer it was handed to (`Lease`).
     lease: Option<Arc<()>>,
+    /// Its layer-shell role, for a layer surface (`Placer`).
+    layer: Option<ZwlrLayerSurfaceV1>,
+}
+
+/// Sets a handed-over layer surface's size and margins (top, right, bottom, left) without
+/// committing them: its renderer sets them just before the commit that shows the picture made
+/// for that place, so the place and the picture reach the screen together (a move set by the
+/// loop's own commit showed the old picture at the new place, or the new one at the old place,
+/// for a frame).
+pub struct Placer(ZwlrLayerSurfaceV1);
+
+impl Placer {
+    pub fn place(&self, size: (u32, u32), margin: (i32, i32, i32, i32)) {
+        self.0.set_size(size.0, size.1);
+        self.0.set_margin(margin.0, margin.1, margin.2, margin.3);
+    }
 }
 
 /// A handed-over surface's lease: while the renderer holds it, the loop does not destroy the
@@ -75,6 +92,8 @@ pub struct Handover {
     pub size: (u32, u32),
     /// Keep it for as long as the surface is drawn ([`Lease`]).
     pub lease: Lease,
+    /// A layer surface's place, set by its renderer ([`Placer`]).
+    pub placer: Option<Placer>,
 }
 
 pub(crate) fn connected(conn: &Connection) {
@@ -133,6 +152,7 @@ pub fn hand_over_below(parent: SurfaceId) -> Option<(Handover, Below)> {
             surface: surface.clone(),
             size,
             lease: Lease(None),
+            placer: None,
         },
         Below {
             subsurface,
@@ -141,7 +161,12 @@ pub fn hand_over_below(parent: SurfaceId) -> Option<(Handover, Below)> {
     ))
 }
 
-pub(crate) fn created(id: SurfaceId, surface: &WlSurface, lock: bool) {
+pub(crate) fn created(
+    id: SurfaceId,
+    surface: &WlSurface,
+    lock: bool,
+    layer: Option<ZwlrLayerSurfaceV1>,
+) {
     SURFACES.with(|s| {
         s.borrow_mut().insert(
             id,
@@ -151,6 +176,7 @@ pub(crate) fn created(id: SurfaceId, surface: &WlSurface, lock: bool) {
                 taken: false,
                 lock,
                 lease: None,
+                layer,
             },
         )
     });
@@ -199,6 +225,7 @@ pub fn hand_over(id: SurfaceId) -> Option<Handover> {
             surface: k.surface.clone(),
             size,
             lease: Lease(Some(lease)),
+            placer: k.layer.clone().map(Placer),
         })
     })
 }

@@ -68,6 +68,22 @@ where
     supervise(name, POLICY, make)
 }
 
+/// A service's waker: counts each wake (`health::Entry::wakes`), then wakes its task.
+struct Counting {
+    wakes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    inner: std::sync::Mutex<std::task::Waker>,
+}
+
+impl futures::task::ArcWake for Counting {
+    fn wake_by_ref(this: &std::sync::Arc<Self>) {
+        this.wakes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(w) = this.inner.lock() {
+            w.wake_by_ref();
+        }
+    }
+}
+
 /// `forever` under a policy of its own.
 pub fn supervise<T, S, F>(name: &'static str, policy: Policy, make: F) -> impl Stream<Item = T>
 where
@@ -80,6 +96,7 @@ where
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::time::Instant;
         let health = crate::health::Handle::new(name);
+        let wakes = health.wakes();
         // Waits 1 s before making it again, doubling to at most 30 s while it keeps ending at
         // once (a service that is not there at all costs nothing), back to 1 s once it works.
         // A panic in the service ends its stream like a dropped connection does (logged), and
@@ -108,7 +125,25 @@ where
                 }
                 Ok(true)
             };
-            let r: Result<bool, Box<dyn std::any::Any + Send>> = run.await;
+            // Each time this service's own waker fires is counted for `kestrel health`: its
+            // polls would count its host task's wakes too (a service run inside another's
+            // stream, as herdr-agents in agents, showed the host's count).
+            let counting = std::sync::Arc::new(Counting {
+                wakes: wakes.clone(),
+                inner: std::sync::Mutex::new(futures::task::noop_waker()),
+            });
+            let mut run = std::pin::pin!(run);
+            let run = std::future::poll_fn(|cx| {
+                if let Ok(mut w) = counting.inner.lock()
+                    && !w.will_wake(cx.waker())
+                {
+                    w.clone_from(cx.waker());
+                }
+                let waker = futures::task::waker_ref(&counting);
+                run.as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker))
+            });
+            let r: Result<bool, Box<dyn std::any::Any + Send>> = health.scope(run).await;
             let now = Instant::now();
             // Up for a whole window counts as working even without a reading: an agent or a
             // listener (Bluetooth pairing, the keyboard light's key) can rightly say nothing for

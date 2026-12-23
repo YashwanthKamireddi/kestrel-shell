@@ -1,22 +1,30 @@
 //! Night light and caffeine.
 //!
-//! Night light and dimming of external screens run hyprsunset (Hyprland's own colour tool)
-//! while either is in use, as a user service of its own (`kestrel-hyprsunset.service`):
-//! systemd starts it again if it fails, and a shell restart or crash leaves the screen's tint
-//! alone (as kestrel's child it was stopped and started again with every shell restart).
-//! Caffeine: with `kestrel idle` running, held by it (`services::idle`, its bus API); while
-//! hypridle is the idle manager, a logind idle inhibitor held here, which hypridle honours
-//! (dropping the file descriptor releases it).
+//! Night light and dimming of external screens are one tint of the compositor's colour matrix,
+//! held by `kestrel tint` (src/tint.rs, `services::ctm`) while either is in use, as a user
+//! service of its own (`kestrel-tint.service`): Hyprland puts identity back when the client
+//! holding the matrix goes, so it must outlive shell restarts and crashes; systemd starts it
+//! again if it fails, with the values it was first started with, and the shell tells it the
+//! current ones as it comes back (`follow_tint`). Changes reach it on the session bus
+//! (`dev.kestrel.Tint`); it is stopped when neither is in use.
+//! Caffeine: held by `kestrel idle` (`services::idle`, its bus API), and only by it.
 
-use std::os::fd::OwnedFd;
+use futures::StreamExt;
 use std::sync::Mutex;
 
-static INHIBIT: Mutex<Option<OwnedFd>> = Mutex::new(None);
-const UNIT: &str = "kestrel-hyprsunset.service";
+const UNIT: &str = "kestrel-tint.service";
+
+/// `kestrel tint`'s name, object and interface on the session bus.
+pub const TINT_BUS: &str = "dev.kestrel.Tint";
+pub const TINT_OBJECT: &str = "/dev/kestrel/Tint";
+pub const TINT_IFACE: &str = "dev.kestrel.Tint";
+/// `kestrel tint`'s exit status when it can't hold the colour matrix (another program holds
+/// it, or the compositor has none): not restarted.
+pub const TINT_CANT: i32 = 3;
 
 /// The screen's tint: night light's warmth (None while off) and the dimming of screens that
-/// have no backlight kestrel can set (an external monitor), in percent of full. Both are done
-/// by one hyprsunset (Hyprland's colour tool): it runs while either is in use.
+/// have no backlight kestrel can set (an external monitor), in percent of full. Both are one
+/// colour matrix, held by `kestrel tint` while either is in use.
 struct Tint {
     night: Option<u32>,
     gamma: u32,
@@ -30,59 +38,87 @@ static TINT: Mutex<Tint> = Mutex::new(Tint {
 /// Dimming never goes below this, so the screen can't be made unreadably dark.
 pub const MIN_GAMMA: u32 = 30;
 
-/// This session's hyprsunset (another Hyprland's, a test compositor's, is not ours to touch).
-fn hyprsunset_pid() -> Option<u32> {
-    crate::session::processes("hyprsunset")
-        .first()
-        .map(|(pid, _)| *pid)
+/// The running kestrel's own program (systemd runs a path; after an update the running binary
+/// reads "… (deleted)" and the new one is at the same path). An error when it can't be known:
+/// the installed path in its place ran another build's tint (a dev build ran the installed one).
+fn exe() -> zbus::Result<String> {
+    let p = std::env::current_exe()
+        .map_err(|e| zbus::Error::Failure(format!("kestrel's own program is unknown ({e})")))?;
+    let s = p.to_string_lossy();
+    Ok(s.strip_suffix(" (deleted)").unwrap_or(&s).to_string())
 }
 
-fn hyprsunset_running() -> bool {
-    hyprsunset_pid().is_some()
-}
-
-/// Tells the running hyprsunset something (`temperature 4000`, `identity`, `gamma 80`) on its
-/// own socket, as `hyprctl hyprsunset` does (Hyprland's hyprctl/src/main.cpp, requestIPC).
-fn tell(cmd: &str) {
-    use std::io::{Read, Write};
-    let Some(dir) = crate::hyprland::socket_dir() else {
-        return;
+/// Tells the tint the values (`kelvin` 0: no warmth), starting it first when it is not
+/// running. Started, it is ready once it owns its bus name (`Type=dbus`), which is awaited
+/// here as an event, so the next change finds it.
+async fn tint(kelvin: u32, gamma: u32) -> zbus::Result<()> {
+    let c = crate::dbus::session().await?;
+    let set = async || {
+        crate::dbus::proxy(&c, TINT_BUS, TINT_OBJECT, TINT_IFACE)
+            .await?
+            .call::<_, _, ()>("Set", &(kelvin, gamma))
+            .await
     };
-    let sent =
-        std::os::unix::net::UnixStream::connect(dir.join(".hyprsunset.sock")).and_then(|mut s| {
-            s.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
-            s.write_all(cmd.as_bytes())?;
-            // The reply ("ok" or the error) ends the exchange.
-            let mut reply = [0u8; 256];
-            let n = s.read(&mut reply)?;
-            Ok(String::from_utf8_lossy(&reply[..n]).trim().to_string())
-        });
-    match sent {
-        Ok(r) if r.is_empty() || r == "ok" => {}
-        Ok(r) => log::warn!("hyprsunset {cmd}: {r}"),
-        Err(e) => log::warn!("hyprsunset {cmd}: {e}"),
+    let bus = zbus::fdo::DBusProxy::new(&c).await?;
+    // Listening before the start, so a tint that comes up in between is not missed.
+    let mut came = bus
+        .receive_name_owner_changed_with_args(&[(0, TINT_BUS)])
+        .await?;
+    if bus
+        .name_has_owner(zbus::names::BusName::try_from(TINT_BUS)?)
+        .await?
+    {
+        return set().await;
     }
+    let exe = exe()?;
+    let (k, g) = (kelvin.to_string(), gamma.to_string());
+    // On this shell's compositor (the user manager's WAYLAND_DISPLAY may be another one's).
+    let env: Vec<String> = ["WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| format!("{k}={v}")))
+        .collect();
+    let started = crate::systemd::run_bus_service(
+        UNIT,
+        "Screen tint for kestrel",
+        &[&exe, "tint", &k, &g],
+        TINT_BUS,
+        TINT_CANT,
+        &env,
+    )
+    .await;
+    // Already there without its name (starting, or waiting to be restarted): it may hold
+    // older values, so it is told once it is up.
+    let ours = match started {
+        Ok(()) => true,
+        Err(e) if crate::systemd::unit_exists(&e) => false,
+        Err(e) => return Err(e),
+    };
+    let up = async {
+        while let Some(ch) = came.next().await {
+            if ch.args().is_ok_and(|a| a.new_owner().is_some()) {
+                return true;
+            }
+        }
+        false
+    };
+    let up = tokio::time::timeout(std::time::Duration::from_secs(2), up)
+        .await
+        .unwrap_or(false);
+    if !up {
+        return Err(zbus::Error::Failure(format!(
+            "it did not start (journalctl --user -u {UNIT})"
+        )));
+    }
+    if !ours {
+        set().await?;
+    }
+    Ok(())
 }
 
-/// The program's full path (systemd runs a path, not a name).
-fn find(program: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os("PATH")?
-        .to_string_lossy()
-        .split(':')
-        .map(|d| std::path::Path::new(d).join(program))
-        .find(|p| p.is_file())
-}
-
-/// Whether hyprsunset's socket answers yet (it says nothing when it is ready).
-fn socket_ready() -> bool {
-    crate::hyprland::socket_dir().is_some_and(|d| {
-        std::os::unix::net::UnixStream::connect(d.join(".hyprsunset.sock")).is_ok()
-    })
-}
-
-/// Makes hyprsunset match the tint as it is now: started, told, or stopped. One change at a
-/// time, each with the newest values (a slider sends many).
-async fn apply() {
+/// Makes the tint match the values as they are now: started, told, or stopped. One change at
+/// a time, each with the newest values (a slider sends many). Ok, or why not (logged).
+async fn apply() -> Result<(), String> {
+    follow_tint();
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = ONE.lock().await;
     let (night, gamma) = {
@@ -91,93 +127,105 @@ async fn apply() {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (t.night, t.gamma)
     };
-    let wanted = night.is_some() || gamma < 100;
-    let running = tokio::task::spawn_blocking(hyprsunset_running)
-        .await
-        .unwrap_or(false);
-    if !wanted {
-        if let Err(e) = crate::systemd::stop_user_unit(UNIT).await {
-            log::warn!("screen tint: {e}");
-        }
-        // One not run as kestrel's service (started by hand, or by an older kestrel): only
-        // this session's (pkill -x stopped every hyprsunset on the machine).
-        if let Some(pid) = hyprsunset_pid() {
-            // Safety: SIGTERM to this session's hyprsunset (checked by hyprsunset_pid).
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-        }
-        return;
-    }
-    if running {
-        let _ = tokio::task::spawn_blocking(move || {
-            match night {
-                Some(k) => tell(&format!("temperature {k}")),
-                None => tell("identity"),
-            }
-            tell(&format!("gamma {gamma}"));
-        })
-        .await;
-        return;
-    }
-    let Some(bin) = find("hyprsunset") else {
-        log::warn!("screen tint: hyprsunset is not installed");
-        return;
+    let r = if night.is_none() && gamma >= 100 {
+        // Hyprland puts identity back when the tint's connection ends.
+        crate::systemd::stop_user_unit(UNIT).await
+    } else {
+        tint(night.unwrap_or(0), gamma).await
     };
-    let bin = bin.to_string_lossy().into_owned();
-    let (k, g) = (night.map(|k| k.to_string()), gamma.to_string());
-    let mut argv: Vec<&str> = vec![&bin];
-    match &k {
-        Some(k) => argv.extend(["-t", k]),
-        None => argv.push("-i"),
-    }
-    argv.extend(["-g", &g]);
-    if let Err(e) =
-        crate::systemd::run_service(UNIT, "Screen tint for kestrel (hyprsunset)", &argv).await
-    {
-        log::warn!("screen tint: {e}");
-        return;
-    }
-    // Ready for the next change once it listens (it started with these values).
-    for _ in 0..100 {
-        if tokio::task::spawn_blocking(socket_ready)
-            .await
-            .unwrap_or(false)
-        {
-            break;
+    r.map_err(|e| {
+        log::error!("screen tint: {e}");
+        match e {
+            zbus::Error::Failure(m) => m,
+            e => e.to_string(),
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    })
 }
 
-/// Whether night light is on (also when a hyprsunset was already running at start).
-pub fn night_light() -> bool {
-    let t = TINT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    t.night.is_some() || (t.gamma == 100 && hyprsunset_running())
-}
-
-/// Turns night light on at `kelvin`, or off.
-pub async fn set_night_light(on: bool, kelvin: u32) {
-    TINT.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .night = on.then_some(kelvin);
-    apply().await;
-}
-
-/// Changes night light's warmth at once (while it is on).
-pub async fn set_temperature(kelvin: u32) {
-    {
+/// Sets the tint's values with `change`, then makes the screen match. When it can't, the values
+/// go back to what they were (unless a newer change came meanwhile), so what is reported
+/// (`night_light`, `dim_level`) is what the screen shows, and the reason is returned: before,
+/// night light read "on" while another program held the colour matrix and nothing was tinted.
+async fn change_tint(change: impl FnOnce(&mut Tint) -> bool) -> Result<(), String> {
+    let (before, after) = {
         let mut t = TINT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = (t.night, t.gamma);
+        if !change(&mut t) {
+            return Ok(());
+        }
+        (before, (t.night, t.gamma))
+    };
+    let r = apply().await;
+    if r.is_err() {
+        let mut t = TINT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if (t.night, t.gamma) == after {
+            (t.night, t.gamma) = before;
+        }
+    }
+    r
+}
+
+/// From the first change on, for the shell's life: whenever a tint takes its bus name, it is
+/// told the values as they are now (`apply`). systemd starts a failed tint again with the
+/// values it was first started with (its ExecStart), which may be long out of date; and one
+/// started by anyone else is put right (or stopped, when neither is in use) the same way.
+fn follow_tint() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tokio::spawn(async {
+            let r = async {
+                let c = crate::dbus::session().await?;
+                let bus = zbus::fdo::DBusProxy::new(&c).await?;
+                let mut came = bus
+                    .receive_name_owner_changed_with_args(&[(0, TINT_BUS)])
+                    .await?;
+                while let Some(ch) = came.next().await {
+                    if ch.args().is_ok_and(|a| a.new_owner().is_some()) {
+                        // A failure is logged by `apply`; the next restart tries again.
+                        let _ = apply().await;
+                    }
+                }
+                zbus::Result::Ok(())
+            }
+            .await;
+            if let Err(e) = r {
+                log::warn!("screen tint: its restarts are not followed: {e}");
+            }
+        });
+    });
+}
+
+/// Whether night light is on.
+pub fn night_light() -> bool {
+    TINT.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .night
+        .is_some()
+}
+
+/// Turns night light on at `kelvin`, or off: Ok, or why not (it stays as it was).
+pub async fn set_night_light(on: bool, kelvin: u32) -> Result<(), String> {
+    change_tint(|t| {
+        t.night = on.then_some(kelvin);
+        true
+    })
+    .await
+}
+
+/// Changes night light's warmth at once (while it is on): Ok, or why not.
+pub async fn set_temperature(kelvin: u32) -> Result<(), String> {
+    change_tint(|t| {
         if t.night.is_none() {
-            return;
+            return false;
         }
         t.night = Some(kelvin);
-    }
-    apply().await;
+        true
+    })
+    .await
 }
 
 /// Software dimming, 0 to 1 (for screens without a settable backlight).
@@ -188,77 +236,30 @@ pub fn dim_level() -> f32 {
         / 100.0
 }
 
-pub async fn set_dim(level: f32) {
+/// Sets software dimming: Ok, or why not (it stays as it was).
+pub async fn set_dim(level: f32) -> Result<(), String> {
     let gamma = ((level.clamp(0.0, 1.0) * 100.0).round() as u32).max(MIN_GAMMA);
-    {
-        let mut t = TINT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    change_tint(|t| {
         if t.gamma == gamma {
-            return;
+            return false;
         }
         t.gamma = gamma;
-    }
-    apply().await;
+        true
+    })
+    .await
 }
 
-pub fn caffeine() -> bool {
-    INHIBIT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some()
-}
-
-/// Caffeine on or off. With `kestrel idle` running, it holds caffeine itself (it outlives shell
-/// restarts and keeps it across logins); otherwise (hypridle) a logind idle inhibitor held here.
-pub async fn set_caffeine(on: bool) {
-    if crate::idle::kestrel_in_charge().await {
-        // One held here from before kestrel idle came (the shell started first) goes too.
-        INHIBIT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Err(e) = crate::idle::set_caffeine(on).await {
-            log::warn!("caffeine: kestrel idle: {e}");
-        }
-        return;
-    }
-    if !on {
-        INHIBIT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        return;
-    }
-    let r = async {
-        let c = zbus::Connection::system().await?;
-        let fd: zbus::zvariant::OwnedFd = super::dbus::proxy(
-            &c,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-        )
-        .await?
-        .call("Inhibit", &("idle", "kestrel", "Caffeine is on", "block"))
-        .await?;
-        zbus::Result::Ok(OwnedFd::from(fd))
-    }
-    .await;
-    match r {
-        Ok(fd) => {
-            *INHIBIT
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fd)
-        }
-        Err(e) => log::warn!("caffeine: {e}"),
-    }
-}
-
-/// At the shell's start: caffeine put back as it was (`on`, from the shell's state). With
-/// `kestrel idle` running nothing is sent: it kept caffeine itself, and the shell follows its
-/// answer (`idle::caffeine`).
-pub async fn restore_caffeine(on: bool) {
-    if on && !crate::idle::kestrel_in_charge().await {
-        set_caffeine(true).await;
-    }
+/// Caffeine on or off, held by `kestrel idle` (it outlives shell restarts and keeps it across
+/// logins). Not running, or not answering, is an error, logged and returned for the shell to
+/// say: nothing else holds Caffeine.
+pub async fn set_caffeine(on: bool) -> Result<(), String> {
+    crate::idle::set_caffeine(on).await.map_err(|e| {
+        let why = if crate::dbus::absent(&e) {
+            "kestrel idle is not running".to_string()
+        } else {
+            format!("kestrel idle did not answer: {e}")
+        };
+        log::error!("caffeine {}: {why}", if on { "on" } else { "off" });
+        why
+    })
 }

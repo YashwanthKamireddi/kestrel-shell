@@ -15,8 +15,40 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// A text file to change: its text, empty when it does not exist yet. Any other failure is an
+/// error: read as empty, one key written would be the whole file (QA 2026-12-05).
+pub fn text_to_change(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        r => r,
+    }
+}
+
 /// Writes `data` to `path` whole (made with its folders if missing).
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    replace_when(path, data, |_| true).map(|_| ())
+}
+
+/// `write_atomic`, only while `path` still holds `was` (None: it does not exist), looked at
+/// once the new file is written and just before it takes the old one's place: a change
+/// another program made since `was` was read is never written over (false: nothing written;
+/// read again and retry, or refuse). For a file other programs edit too (Claude Code's
+/// settings.json).
+pub fn replace_if_unchanged(path: &Path, was: Option<&[u8]>, data: &[u8]) -> std::io::Result<bool> {
+    replace_when(path, data, |target| match std::fs::read(target) {
+        Ok(now) => was == Some(now.as_slice()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => was.is_none(),
+        Err(_) => false,
+    })
+}
+
+/// `data` written beside `path`'s real file, then put in its place if `ready` (asked of the
+/// real file's path) says so; whether it was.
+fn replace_when(
+    path: &Path,
+    data: &[u8],
+    ready: impl FnOnce(&Path) -> bool,
+) -> std::io::Result<bool> {
     let target = resolved(path);
     let dir = target
         .parent()
@@ -34,9 +66,12 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         }
         f.write_all(data)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, &target)
+        if !ready(&target) {
+            return Ok(false);
+        }
+        std::fs::rename(&tmp, &target).map(|()| true)
     })();
-    if written.is_err() {
+    if !matches!(written, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
     }
     written

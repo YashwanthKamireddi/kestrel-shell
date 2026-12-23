@@ -1,6 +1,7 @@
 //! The bars, one per output, each on a render thread with its view.
 
 use super::*;
+use crate::panels::PanelSpec;
 
 /// One bar surface on the core: its output, render thread and view state.
 struct BarView {
@@ -14,6 +15,28 @@ struct BarView {
     marked: bool,
     /// The music visualiser's bars, moved by this bar's render thread.
     vis: super::vis::Visualiser,
+    /// A click on it this turn: measured to the screen with its next commit (`latency`), or
+    /// let go at the end of the sync.
+    click: Option<kestrel_scene::Mark>,
+    /// The panel hung from it that it shows (`Chrome::panel`): its input goes as a panel's
+    /// does (`input::ui_input`), the keyboard kept on its sheet.
+    hosting: Option<crate::panels::PanelKind>,
+    /// Its height is the one given with its place (`Chrome::height`), not the compositor's.
+    placed: bool,
+    /// Something hangs from the island on it (`Chrome::sheets`): off the strip, input goes as
+    /// a panel's does (a banner swiped away, its buttons acting when let go).
+    sheets: bool,
+}
+
+/// What a bar surface holds besides the bar (docs/design/CHROME-2026-12-16.md): its height (the
+/// bar's strip, or the screen's while a panel hangs from it) and the panel hung from it with
+/// its sheet's box (where the keyboard stays), in the surface's coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chrome {
+    pub height: u32,
+    pub panel: Option<(crate::panels::PanelKind, Rect)>,
+    /// What hangs from the island there (a banner, the island's card): their boxes.
+    pub sheets: Vec<Rect>,
 }
 
 /// The bars drawn on kestrel's own core (`shell::core_bar`), one per output: each takes over
@@ -27,6 +50,8 @@ pub struct Bars {
     /// What its surfaces are, for the log ("bar"; "lock" for the lock screen's screens, which
     /// use this host for drawing only: their keys go to the lock's own handling).
     what: &'static str,
+    /// Surfaces whose start failed (tried again within `may_restart`'s limit).
+    starts: Starts,
 }
 
 impl Bars {
@@ -77,7 +102,7 @@ fn run_at(
             at: rectangle(r),
         };
         h(&mut out);
-        out.messages
+        super::asked(out)
     })
 }
 
@@ -88,6 +113,7 @@ impl Bars {
             surfaces: HashMap::new(),
             commits: 0,
             what,
+            starts: Starts::default(),
         }
     }
 
@@ -101,80 +127,209 @@ impl Bars {
         self.commits
     }
 
-    /// `sync_changed` with every bar's view committed.
+    /// `sync_changed` with every bar's view committed, each its strip alone (the lock's
+    /// screens, the tests).
     pub fn sync(
         &mut self,
         live: &[(SurfaceId, kestrel_runtime::OutputId)],
         view_of: impl FnMut(kestrel_runtime::OutputId, f32, f32) -> Option<crate::ui::core::View>,
     ) -> Vec<(kestrel_runtime::OutputId, f32)> {
-        self.sync_changed(live, true, view_of)
+        self.sync_changed(live, true, |_| None, view_of)
     }
 
     /// Each output's bar surface (`live`: surface and output) is taken over once configured and
     /// gets its view (`view_of`: the output and the surface's size): every bar when `all` (the
     /// state they show changed), else only those marked by their own input, and any just taken
-    /// over. A surface gone or resized lets its thread go (a resized one starts again). Returns
-    /// the island's content width of each bar committed (what the banners grow out of).
+    /// over. A surface gone lets its thread go, ending on its own (not waited for here); a
+    /// resized one keeps its thread, drawing at the new size from its next frame
+    /// (`Client::resize`, as panels and Settings' windows do): ending it and starting another
+    /// joined the old thread on the UI thread while it let go of its GPU context (a
+    /// `Configured` held the UI thread 210 ms in the bars, the 2026-11-30 audit). Returns the
+    /// island's content width of each bar committed (what the banners hang from).
+    /// `chrome_of` says what each output's surface holds (none: the bar's strip as configured):
+    /// a new height goes with the picture drawn for it (`kestrel_scene::Place`), so the surface
+    /// never shows a frame stretched or empty when a panel opens or closes.
     pub fn sync_changed(
         &mut self,
         live: &[(SurfaceId, kestrel_runtime::OutputId)],
         all: bool,
+        chrome_of: impl Fn(kestrel_runtime::OutputId) -> Option<Chrome>,
         mut view_of: impl FnMut(kestrel_runtime::OutputId, f32, f32) -> Option<crate::ui::core::View>,
     ) -> Vec<(kestrel_runtime::OutputId, f32)> {
         let what = self.what;
-        self.surfaces.retain(|id, b| {
-            live.iter().any(|(s, o)| s == id && *o == b.output)
-                && kestrel_runtime::configured_size(*id).is_none_or(|s| s == b.size)
-                && !revive(what, &b.client)
-        });
+        // One whose render thread ended on its own is taken over again below (already ended:
+        // dropping it waits for nothing).
+        self.surfaces.retain(|_, b| !revive(what, &b.client));
+        let gone: Vec<SurfaceId> = self
+            .surfaces
+            .iter()
+            .filter(|(id, b)| !live.iter().any(|(s, o)| s == *id && *o == b.output))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            if let Some(b) = self.surfaces.remove(&id) {
+                // A surface still there (moved to another output) is taken over again below,
+                // which must wait for this thread to let go of it; one destroyed is not.
+                if live.iter().any(|(s, _)| *s == id) {
+                    drop(b);
+                } else {
+                    b._thread.release(|| {});
+                }
+            }
+        }
+        for (id, b) in &mut self.surfaces {
+            if let Some(size) = kestrel_runtime::configured_size(*id)
+                && size.0 > 0
+                && size.1 > 0
+            {
+                // A surface placed by its view keeps the height it was given (a configure only
+                // echoes it, one for an older place still on its way); its width is the
+                // screen's, followed.
+                let size = if b.placed { (size.0, b.size.1) } else { size };
+                if size != b.size {
+                    b.client.resize(size.0, size.1);
+                    b.size = size;
+                    b.marked = true;
+                }
+            }
+        }
+        self.starts.keep(|id| live.iter().any(|(s, _)| *s == id));
         let mut islands = Vec::new();
         for &(id, output) in live {
             let bar = match self.surfaces.entry(id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    match BarView::start(id, output, self.what) {
+                    // Not configured yet: tried again after the next update; a failure is said
+                    // once and tried again within the restart limit.
+                    match self
+                        .starts
+                        .start(what, id, || BarView::start(id, output, what))
+                    {
                         Some(b) => e.insert(b),
-                        // Not configured yet: tried again after the next update.
                         None => continue,
                     }
                 }
             };
+            // What it holds now: a new height goes with this commit's picture.
+            let chrome = chrome_of(output);
+            let mut place = None;
+            let mut opened = false;
+            if let Some(c) = &chrome {
+                if bar.sheets != !c.sheets.is_empty() {
+                    bar.sheets = !c.sheets.is_empty();
+                    bar.marked = true;
+                }
+                let size = (bar.size.0, c.height.max(1));
+                if size != bar.size {
+                    place = Some(kestrel_scene::Place {
+                        size,
+                        margin: (0, 0, 0, 0),
+                    });
+                    bar.size = size;
+                    bar.placed = true;
+                    bar.marked = true;
+                }
+                let hosting = c.panel.map(|p| p.0);
+                if hosting != bar.hosting {
+                    opened = hosting.is_some();
+                    bar.hosting = hosting;
+                    bar.marked = true;
+                }
+                bar.marked |= bar.ui.scope_focus(c.panel.map(|p| p.1));
+            }
             if !all && !bar.marked {
                 continue;
             }
             let (w, h) = (bar.size.0 as f32, bar.size.1 as f32);
+            // A panel hung from it as it opens: the keyboard on its first field or button,
+            // where the panel asks (`registry::Keyboard`), in the commit that shows it.
+            let opening = chrome
+                .as_ref()
+                .and_then(|c| c.panel)
+                .filter(|(k, _)| opened && k.spec().keyboard.starts_focused);
             // Built and committed under a guard: a panic keeps what the bar showed.
             let Some(tx) = crate::guard::surface(format_args!("The {}", self.what), || {
-                view_of(output, w, h).map(|view| bar.ui.commit(&view, w, h))
+                view_of(output, w, h).map(|view| {
+                    let mut tx = bar.ui.commit(&view, w, h);
+                    if opening.is_some() && (bar.ui.focus_field() || bar.ui.focus_first()) {
+                        for op in bar.ui.commit(&view, w, h).into_ops() {
+                            tx.push(op);
+                        }
+                    }
+                    tx
+                })
             })
             .flatten() else {
                 continue;
             };
+            let mut tx = tx;
+            if let Some(p) = place {
+                tx.place(p);
+            }
             bar.marked = false;
             self.commits += 1;
-            let mut tx = tx;
             // The visualiser's bars (new ones, or none) get their drivers in the same frame.
             let ui = &bar.ui;
             bar.vis.attach(|i| vis_layer(ui, i), &mut tx);
-            bar.client.commit(tx);
+            // The click's mark goes with a commit that changes something; an empty one (a
+            // press with no look of its own) leaves it for the next.
+            let click = if tx.is_empty() {
+                None
+            } else {
+                bar.click.take()
+            };
+            bar.client.commit_marked(tx, click);
             let island = bar.ui.find(crate::shell::core_bar::ISLAND);
             if let Some(p) = bar.ui.placed().iter().find(|p| Some(p.id) == island) {
                 islands.push((output, p.rect.w - 2.0 * crate::theme::tok::L));
             }
         }
+        // A click's change often comes a turn later (a workspace switched by Hyprland's own
+        // event): it waits for the bar's next commit, but not for long (`latency::MARK_WITHIN`).
+        for b in self.surfaces.values_mut() {
+            if b.click
+                .is_some_and(|m| m.update.elapsed() > crate::latency::MARK_WITHIN)
+            {
+                b.click = None;
+            }
+        }
         islands
     }
 
-    /// The box of `module`'s first button on bar `id` as last committed, in the bar's (the
-    /// screen's) coordinates: where a click on it would hang its panel from.
-    pub fn button(&self, id: SurfaceId, module: &str) -> Option<kestrel_runtime::Rectangle> {
+    /// The box of the bar item keyed `key` on bar `id` as last committed (a module's button,
+    /// `modules::item_key`, or a part of one: `modules::anchors`), in the bar's (the screen's)
+    /// coordinates: where a click on it would hang its panel from.
+    pub fn button(&self, id: SurfaceId, key: &str) -> Option<kestrel_runtime::Rectangle> {
         let ui = &self.surfaces.get(&id)?.ui;
-        let found = ui.find(&crate::modules::item_key(module, 0))?;
+        let found = ui.find(key)?;
         let r = ui.placed().iter().find(|p| p.id == found)?.rect;
         Some(kestrel_runtime::Rectangle::new(
             kestrel_runtime::Point::new(r.x, r.y),
             kestrel_runtime::Size::new(r.w, r.h),
         ))
+    }
+
+    /// The bubble (a floating style's pill) holding the button at `button` on bar `id` as last
+    /// committed, in the bar's (the screen's) coordinates: what a surface opened from that
+    /// button lines up with (`App::item_of`). None in the full style (no bubbles) or off every
+    /// pill. Never the island: each of its parts (the time, the music, the bell, the weather)
+    /// opens its own home and is itself the item that home hangs under; taken as the whole
+    /// island, Weather hung under the island's middle, not under the weather (a report
+    /// 2026-12-15).
+    pub fn bubble(
+        &self,
+        id: SurfaceId,
+        button: kestrel_runtime::Rectangle,
+    ) -> Option<kestrel_runtime::Rectangle> {
+        let ui = &self.surfaces.get(&id)?.ui;
+        let (x, y) = (button.center_x(), button.center_y());
+        ui.placed()
+            .iter()
+            .filter(|p| ui.key_of(p.id).is_some_and(|k| k.starts_with("pill-")))
+            .map(|p| p.rect)
+            .filter(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+            .min_by(|a, b| a.w.total_cmp(&b.w))
+            .map(rectangle)
     }
 
     /// A bar on surface `id` with no screen behind it (tests: what syncs commit is counted).
@@ -197,6 +352,10 @@ impl Bars {
                 ui: kestrel_ui::Ui::new(),
                 marked: true,
                 vis,
+                click: None,
+                hosting: None,
+                placed: false,
+                sheets: false,
             },
         );
     }
@@ -213,6 +372,16 @@ impl Bars {
     /// (Hyprland repaints a lock screen only for the lock surface's own damage: `lock::live`).
     pub fn toucher(&self, id: SurfaceId) -> Option<impl Fn() + Send + Sync + 'static> {
         self.surfaces.get(&id).map(|b| b.client.toucher())
+    }
+
+    /// Text pasted into the field with the keyboard on bar surface `id` (a panel hung from the
+    /// bar has it): what its handler asks for.
+    pub fn type_into(&mut self, id: SurfaceId, text: &str) -> Vec<crate::app::Message> {
+        let Some(b) = self.surfaces.get_mut(&id).filter(|b| b.hosting.is_some()) else {
+            return Vec::new();
+        };
+        b.marked = true;
+        super::input::typed(&mut b.ui, text)
     }
 
     /// Whether surface `id` is a bar on the core.
@@ -252,6 +421,19 @@ impl Bars {
         let Some(b) = self.surfaces.get_mut(&id) else {
             return Vec::new();
         };
+        // A panel hung from it: on the panel, input goes as a panel's does (fields, drags, a
+        // button acting when let go, the panel's keys); on the bar's strip the bar's buttons act
+        // as they always do, on the press (a press that opened a panel and its release taken
+        // the panel's way pressed the same button again and closed it).
+        let on_strip =
+            at.is_some_and(|p| p.y < crate::theme::tok::BAR) && matches!(event, E::Mouse(_));
+        if !on_strip && (b.hosting.is_some() || b.sheets) {
+            let (x, y) = at.map_or((-1.0, -1.0), |p| (p.x, p.y));
+            let owns_keys = b.hosting.is_some_and(|k| k.spec().keyboard.owns_keys);
+            let (out, changed) = super::input::ui_input(&mut b.ui, id, event, x, y, owns_keys);
+            b.marked |= changed;
+            return out;
+        }
         // Anything but a move or a leave may change a look (a press, a key): marked. Those two
         // say whether they did (`Ui::pointer_move`, `Ui::pointer_leave`), as GPUI's hover
         // notifies its view only when the hover changed (`div.rs`, `hovered != was_hovered`).
@@ -260,6 +442,16 @@ impl Bars {
             E::Mouse(M::CursorMoved { .. } | M::CursorEntered | M::CursorLeft)
         ) {
             b.marked = true;
+        }
+        // A click on the shell's bar is measured to the screen (`latency`).
+        if matches!(event, E::Mouse(M::ButtonPressed(_))) && self.what == "bar" {
+            let now = std::time::Instant::now();
+            b.click = Some(kestrel_scene::Mark {
+                what: crate::latency::BAR_CLICK,
+                tag: 0,
+                input: kestrel_runtime::last_press().unwrap_or(now),
+                update: now,
+            });
         }
         let ui = &mut b.ui;
         let (x, y) = at.map_or((-1.0, -1.0), |p| (p.x, p.y));
@@ -277,7 +469,7 @@ impl Bars {
                     h(&mut out);
                 }
                 if !out.messages.is_empty() {
-                    return out.messages;
+                    return super::asked(out);
                 }
             }
             E::Mouse(M::CursorLeft) => {
@@ -286,7 +478,7 @@ impl Bars {
                 for h in ui.left(None) {
                     h(&mut out);
                 }
-                return out.messages;
+                return super::asked(out);
             }
             E::Mouse(M::ButtonPressed(button)) => {
                 // A click while the keyboard is on the bar: the pointer took over, the keyboard
@@ -331,7 +523,7 @@ impl Bars {
                         at: rectangle(r),
                     };
                     h(&mut out, wheel);
-                    return out.messages;
+                    return super::asked(out);
                 }
             }
             // The bar from the keyboard (app/bar_keys.rs): the keys that move along it and Esc
@@ -365,33 +557,38 @@ impl Bars {
 }
 
 impl BarView {
-    fn start(id: SurfaceId, output: kestrel_runtime::OutputId, what: &str) -> Option<BarView> {
-        fonts();
-        let h = kestrel_runtime::hand_over(id)?;
-        let (w, ht) = h.size;
-        let target = Target::new(&h.conn, h.surface, w, ht)
-            .map(|t| t.leased(h.lease))
-            .inspect_err(|e| log::warn!("core {what}: surface not taken over: {e}"))
-            .ok()?
-            .with_blur();
-        let (clock, sink) = target.split();
-        let (client, thread) = kestrel_scene::spawn(w, ht, clock, sink)
-            .inspect_err(|e| log::warn!("core {what}: render thread not started: {e}"))
-            .ok()?;
-        // Its keyboard or input region changed here reaches the screen with a commit from its
-        // thread at once (`kestrel_runtime::set_committer`).
-        kestrel_runtime::set_committer(id, client.committer());
-        log::info!("core {what}: {w}x{ht} on the render thread");
+    fn start(
+        id: SurfaceId,
+        output: kestrel_runtime::OutputId,
+        what: &str,
+    ) -> Result<BarView, NotStarted> {
+        let (client, thread, size) = take_over(what, id)?;
+        log::info!("core {what}: {}x{} on the render thread", size.0, size.1);
+        // The shell's bar: its first frame says when this output first lit (READY=1 once
+        // every output's has: `latency`). The lock screen's surfaces are not measured.
+        if what == "bar" {
+            let now = std::time::Instant::now();
+            client.mark(kestrel_scene::Mark {
+                what: crate::latency::BAR_FIRST,
+                tag: crate::latency::tag(output),
+                input: now,
+                update: now,
+            });
+        }
         let vis = super::vis::Visualiser::new(&client);
-        Some(BarView {
+        Ok(BarView {
             output,
             client,
             _thread: thread,
-            size: h.size,
+            size,
             ui: kestrel_ui::Ui::new(),
             // Committed at the first sync that finds it.
             marked: true,
             vis,
+            click: None,
+            hosting: None,
+            placed: false,
+            sheets: false,
         })
     }
 }

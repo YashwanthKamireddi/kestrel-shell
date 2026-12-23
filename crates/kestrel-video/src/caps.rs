@@ -405,8 +405,19 @@ fn context_refused(stream: &Stream, size: (u32, u32), profile: i32, node: &Path)
     if let Some(r) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return r.clone();
     }
+    // A GPU that could not be asked is a refusal saying so, not a pass (read as "fits", a clip
+    // it cannot decode went through: QA 2026-12-05); not remembered, as it may pass next time.
+    let display = match Display::open_drm_display(node) {
+        Ok(d) => d,
+        Err(e) => {
+            return Some(format!(
+                "kestrel could not ask the GPU whether it decodes this clip (VA-API on {}: \
+                 {e:?})",
+                node.display()
+            ));
+        }
+    };
     let r = (|| {
-        let display = Display::open_drm_display(node).ok()?;
         let rt = stream.rt_format();
         let fits = |w: u32, h: u32| {
             let attrs = vec![VAConfigAttrib {

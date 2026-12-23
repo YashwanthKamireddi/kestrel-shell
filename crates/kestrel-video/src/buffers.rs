@@ -108,6 +108,25 @@ pub(crate) enum Tiling {
     Linear,
 }
 
+impl Tiling {
+    /// The layout the decoder on render node `node` decodes into: Intel's tiling on Intel's
+    /// kernel drivers (i915, xe), rows on any other (the layouts vendor/cros-codecs patch 50
+    /// knows), chosen by the GPU in the machine rather than tried one after the other.
+    pub(crate) fn for_node(node: &std::path::Path) -> Result<Self, String> {
+        let name = node
+            .file_name()
+            .ok_or_else(|| format!("{} is not a render node", node.display()))?;
+        let link = std::path::Path::new("/sys/class/drm")
+            .join(name)
+            .join("device/driver");
+        let driver = std::fs::read_link(&link).map_err(|e| format!("{}: {e}", link.display()))?;
+        Ok(match driver.file_name().and_then(|d| d.to_str()) {
+            Some("i915" | "xe") => Self::Intel,
+            _ => Self::Linear,
+        })
+    }
+}
+
 /// The plane layout of one DMA-BUF, what `eglCreateImage` needs (EGL_EXT_image_dma_buf_import
 /// with modifiers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

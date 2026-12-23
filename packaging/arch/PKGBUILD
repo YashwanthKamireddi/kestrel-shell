@@ -6,14 +6,17 @@ pkgrel=1
 pkgdesc="A native desktop shell for Hyprland"
 arch=('x86_64')
 license=('MIT')
-depends=('hyprland' 'libpulse' 'dbus' 'libxkbcommon' 'wayland' 'ttf-rubik-vf' 'ttf-twemoji'
-         'pipewire' 'sound-theme-freedesktop' 'pam' 'libva')
+depends=('hyprland' 'dbus' 'libxkbcommon' 'wayland' 'ttf-rubik-vf' 'ttf-twemoji'
+         'pipewire' 'wireplumber' 'sound-theme-freedesktop' 'pam' 'libva'
+         # /dev/i2c-* for its i2c group (its udev rule): external monitors' brightness over DDC/CI
+         # (services/ddc.rs talks i2c-dev itself; removed with ddcutil once, the rule went too).
+         'i2c-tools')
 optdepends=('wf-recorder: screen recording'
-            'hyprsunset: night light'
             'hyprlock: fallback lock if kestrel lock stops'
             'intel-media-driver: live wallpaper video decoding on Intel GPUs (VA-API)')
 conflicts=('kestrel')
-makedepends=('cargo' 'clang')
+# mold: the linker the build uses (.cargo/config.toml).
+makedepends=('cargo' 'clang' 'mold')
 options=('!lto' '!debug')
 # The text reader's models (`kestrel pick text`, services/ocr.rs): ocrs' own, by its author
 # (github.com/robertknight/ocrs, MIT OR Apache-2.0), pinned; its docs ask shippers to bundle
@@ -41,17 +44,26 @@ package() {
     # The screen-share picker xdg-desktop-portal-hyprland runs (its custom_picker_binary takes a
     # path, no arguments): the same program, answering by the name it is called by.
     ln -s kestrel "$pkgdir/usr/bin/kestrel-share-picker"
+    # The key bindings' sender (src/bin/kestrel-msg.rs): one line to the running shell, without
+    # loading the shell's program at every key press.
+    install -Dm755 "$_repo/target/${KESTREL_PROFILE:-release}/kestrel-msg" "$pkgdir/usr/bin/kestrel-msg"
     install -Dm644 "$startdir/kestrel.service" "$pkgdir/usr/lib/systemd/user/kestrel.service"
     install -Dm644 "$startdir/kestrel-prompt.service" "$pkgdir/usr/lib/systemd/user/kestrel-prompt.service"
     install -Dm644 "$startdir/kestrel-tray.service" "$pkgdir/usr/lib/systemd/user/kestrel-tray.service"
     # The idle manager (docs/IDLE.md): installed, started only once enabled (the switch from
     # hypridle).
     install -Dm644 "$startdir/kestrel-idle.service" "$pkgdir/usr/lib/systemd/user/kestrel-idle.service"
+    # The lock screen on standby (src/lock): locks at once when told; never restarted by
+    # `make install` (enabled once: `systemctl --user enable --now kestrel-lockd`).
+    install -Dm644 "$startdir/kestrel-lockd.service" "$pkgdir/usr/lib/systemd/user/kestrel-lockd.service"
     install -Dm644 "$_repo/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-    # The licences of what is built into the binary: Rubik and Material Symbols (fonts),
-    # Meteocons (weather icons).
+    # The licences of what is built into the binary: Inter (the text) and Material Symbols
+    # (fonts), and the code the scrolling capture's stitcher is
+    # derived from (DankMaterialShell, MIT; mark-shot, Apache-2.0). Apps' Rubik is the
+    # installed ttf-rubik-vf's.
     install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" \
-        "$_repo"/assets/fonts/LICENSE-* "$_repo"/assets/weather/LICENSE-meteocons
+        "$_repo"/assets/fonts/LICENSE-* \
+        "$_repo"/crates/kestrel-services/src/screenshot/LICENSE-*
     # kestrel's file picker, as the desktop portal's FileChooser backend.
     install -Dm644 "$_repo/packaging/portal/kestrel.portal" \
         "$pkgdir/usr/share/xdg-desktop-portal/portals/kestrel.portal"
@@ -62,6 +74,11 @@ package() {
     # The shortcuts-on-screen helper's polkit action (`kestrel keys`, services/keys.rs).
     install -Dm644 "$_repo/packaging/polkit/dev.kestrel.keys.policy" \
         "$pkgdir/usr/share/polkit-1/actions/dev.kestrel.keys.policy"
+    # config.toml's JSON Schema, from the binary packaged (so it always matches it): editors with
+    # a TOML language server complete and check keys (a new config.toml's `#:schema` line).
+    "$_bin" config schema | install -Dm644 /dev/stdin "$pkgdir/usr/share/kestrel/config.schema.json"
+    # The Lua API's definitions for lua-language-server (a new init.lua's .luarc.json names them).
+    "$_bin" --api-info --lua | install -Dm644 /dev/stdin "$pkgdir/usr/share/kestrel/lua/kestrel.d.lua"
     # Colour filters (Settings > Accessibility): Hyprland screen shaders.
     install -Dm644 -t "$pkgdir/usr/share/kestrel/shaders" "$_repo"/assets/shaders/*.frag
     # The "kestrel media" browser extension (load it unpacked from here) and its native host.

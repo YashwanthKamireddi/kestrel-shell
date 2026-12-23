@@ -1,11 +1,10 @@
-//! The retained scene: a tree of layers with animatable properties, changed only by
-//! transactions the logic side commits.
+//! The retained scene: a tree of layers and their properties, changed only by transactions the
+//! logic side commits (and by drivers, for values that follow a live source).
 
 use std::sync::Arc;
 
 use tiny_skia::Pixmap;
 
-use crate::anim::{Channel, Motion};
 use crate::compositor::DrawCmd;
 use crate::geom::{Px, Rect};
 
@@ -17,8 +16,7 @@ pub struct LayerId {
     pub(crate) gen_: u32,
 }
 
-/// The properties that animate cheaply: none of them needs the layer's content redrawn by the
-/// logic side.
+/// A layer's numbers: none of them needs the layer's content made again by the logic side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prop {
     /// Position relative to the parent's origin.
@@ -40,7 +38,7 @@ pub enum Prop {
     Blue,
     Alpha,
     /// Clip rectangle in the layer's own coordinates; used once [`Op::Clip`] turns clipping on.
-    /// It clips the layer's content and all its children (panels grow by clip, not by scale).
+    /// It clips the layer's content and all its children.
     ClipX,
     ClipY,
     ClipWidth,
@@ -52,72 +50,29 @@ pub enum Prop {
     BorderGreen,
     BorderBlue,
     BorderAlpha,
-    /// The right edge, relative to the parent: the layer's width while [`Op::Edges`] is on, so
-    /// its two edges can move on springs of their own (a circle that reaches out and gathers
-    /// itself).
-    Right,
     /// Size about the layer's centre, for the layer and everything inside it (1 = as laid
-    /// out): a button pressed in (0.96) or lifted under the pointer (1.01). Its box, corners,
-    /// borders and text all scale; hit testing follows what is drawn.
+    /// out: a picture of a view made larger). Its box, corners, borders and text all scale.
     Scale,
-    /// A press ripple inside a rect or rounded rect, drawn with its fill and inside its shape:
-    /// its centre (in the layer's own coordinates), its radius, and how strong it is (0: none).
-    /// A soft spot, solid to 0.3 of the radius and gone by 0.5, in the colour set by
-    /// [`Op::RippleColor`].
-    RippleX,
-    RippleY,
-    RippleRadius,
-    RippleAlpha,
     /// A soft drop shadow under a rect, rounded rect or picture (elevation): how blurred, how
     /// far it falls (down, in pixels), and how dark (black at this alpha; 0: none).
     ShadowBlur,
     ShadowY,
     ShadowAlpha,
-    /// How far a shape's morph has got (0: its first shape, 1: its second; a spring's overshoot
-    /// goes past 1). Starts at 1, so a still shape shows at once.
-    Morph,
-    /// A shape's turn, in degrees clockwise, about the shape's own centre.
-    Rotation,
-    /// How full a ring gauge is (`Content::Ring`), 0..1: a prop, so a new reading sweeps to its
-    /// place on the layer's motion instead of jumping (a ring's own `value` is its first).
-    Fraction,
+    /// The shadow cast by the box drawn in from its sides by these (the box itself still never
+    /// shadowed): a sheet joined to the bar or the frame on a side casts no shadow there,
+    /// fading in from it instead of being cut by a straight line.
+    ShadowTop,
+    ShadowRight,
+    ShadowBottom,
+    ShadowLeft,
 }
 
-impl Prop {
-    /// Whether it is measured in pixels (a place, a size, a clip, a corner, an edge): such a
-    /// value comes to rest within a fraction of a pixel (`Channel::animate_px`).
-    pub fn in_pixels(self) -> bool {
-        use Prop::*;
-        matches!(
-            self,
-            X | Y
-                | Width
-                | Height
-                | RadiusTopLeft
-                | RadiusTopRight
-                | RadiusBottomRight
-                | RadiusBottomLeft
-                | ClipX
-                | ClipY
-                | ClipWidth
-                | ClipHeight
-                | BorderWidth
-                | Right
-                | RippleX
-                | RippleY
-                | RippleRadius
-                | ShadowBlur
-                | ShadowY
-        )
-    }
-}
-
-pub(crate) const PROPS: usize = 34;
+pub(crate) const PROPS: usize = 30;
 
 /// What a layer shows inside its box.
 #[derive(Clone, Debug)]
 pub enum Content {
-    /// Nothing of its own: positions, fades and clips its children.
+    /// Nothing of its own: places, dims and clips its children.
     Group,
     /// A filled rectangle (corner radius ignored).
     Rect,
@@ -128,6 +83,12 @@ pub enum Content {
     Text(Arc<crate::text::TextRun>),
     /// A picture, scaled to the layer's box, its corners rounded (the `Radius*` props).
     Image(Arc<Pixmap>),
+    /// A window's newest picture in GPU memory (the compositor copied it into a DMA-BUF), drawn
+    /// as `Image` is, each picture imported once as a texture, nothing uploaded. Its capture
+    /// publishes a new one without a transaction and wakes the render thread (as `Ink`), which
+    /// draws this layer again (docs/research/OVERVIEW-GPU-2026-12-19.md). The CPU painter (the
+    /// screen tests) draws nothing for one.
+    Frame(Arc<kestrel_services::gpu_frame::LiveFrame>),
     /// A ring gauge inside the layer's box: a quiet track all round and an arc from the top,
     /// clockwise, for its value, with round ends, in the layer's fill colour.
     Ring(Ring),
@@ -136,11 +97,10 @@ pub enum Content {
     /// bar hanging from the screen edge meets that edge, one on each side makes the bar flow
     /// into it.
     Fillet(Corner),
-    /// A Material shape (cookie, clover, flower ...) fitted into the layer's box (the largest
-    /// centred square), in the layer's fill colour: the morph between two shapes, drawn at the
-    /// `Morph` prop's progress and turned by the `Rotation` prop ([`crate::shape`]). A shape
-    /// standing still is the morph from itself to itself.
-    Shape(Arc<crate::shape::ShapeMorph>),
+    /// Marks drawn over a picture ([`crate::ink`]), its pixels scaled to the layer's box. Its
+    /// owner changes it without a transaction (a point per pointer move) and the render thread
+    /// redraws only what changed (`Ink::changed_since`).
+    Ink(Arc<crate::ink::Ink>),
 }
 
 /// A corner of a box.
@@ -173,26 +133,6 @@ pub struct Ring {
     pub width: f32,
     /// The track's colour, straight RGBA 0..1.
     pub track: [f32; 4],
-    /// Drawn as a dial instead: an open sweep with ticks, a redline and a needle (a car's
-    /// instrument cluster), its reading the same value.
-    pub dial: Option<Dial>,
-}
-
-/// A dial ([`Ring::dial`]): the track and the reading's arc over `sweep` of a turn, open at
-/// the bottom and centred on it; `major` long ticks with `minor` - 1 short ones between each
-/// pair inside the track (none at the sweep's two ends, which stay clear); from `redline` (0..1 of the sweep) to its end, the track and ticks
-/// in `redline_color`; a needle from the centre to the reading, with a hub. Colours straight
-/// RGBA 0..1; the reading's arc is the layer's fill colour.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Dial {
-    pub sweep: f32,
-    pub major: u8,
-    pub minor: u8,
-    pub tick: [f32; 4],
-    pub minor_tick: [f32; 4],
-    pub redline: Option<f32>,
-    pub redline_color: [f32; 4],
-    pub needle: [f32; 4],
 }
 
 /// A fill's second colour ([`Op::Gradient`]): where the layer's own colour runs to.
@@ -240,40 +180,26 @@ pub enum Op {
     },
     /// Removes the layer and everything under it.
     Remove(LayerId),
-    /// Removes the layer and everything under it once their motion has played out (Core
-    /// Animation's removal animation, SwiftUI's exit transition): until then it is drawn but
-    /// takes no pointer, and its id is no longer the logic side's.
-    Retire(LayerId),
     Content(LayerId, Content),
     Clip(LayerId, bool),
-    /// The colour of the layer's press ripple (straight RGBA, 0..1).
-    RippleColor(LayerId, [f32; 4]),
-    /// The layer's width is its right edge ([`Prop::Right`]) less its left ([`Prop::X`]).
-    Edges(LayerId, bool),
     /// The compositor blurs what is behind the layer's shape (frosted glass,
     /// `ext-background-effect-v1`), where it is presented each frame.
     Blur(LayerId, bool),
     /// Its fill runs from its colour to this one (straight RGBA): top to bottom (a sky behind
     /// the weather) or, `across`, left to right (a day's temperature range); `None`: one colour.
     Gradient(LayerId, Option<Gradient>),
-    /// Places the layer's children from its centre instead of its top-left corner (Core
-    /// Animation's anchor point at the middle): while its box springs wider or narrower, what
-    /// it holds stays centred in it, as a morphing island's content does.
-    Centred(LayerId, bool),
-    /// Restacks the children of `parent` (the roots when `None`): any not listed (leaving ones)
-    /// at the bottom in the order they had, then those listed, bottom to top. A keyed commit adds or removes one element
-    /// and moves it into place instead of rebuilding its siblings.
+    /// Restacks the children of `parent` (the roots when `None`): any not listed at the bottom
+    /// in the order they had, then those listed, bottom to top. A keyed commit adds or removes
+    /// one element and moves it into place instead of rebuilding its siblings.
     Order {
         parent: Option<LayerId>,
         children: Vec<LayerId>,
     },
-    /// Sets a property: at once (`motion: None`) or animated from where it is now, with its
-    /// current velocity.
+    /// Sets a property.
     Set {
         id: LayerId,
         prop: Prop,
         to: f32,
-        motion: Option<Motion>,
     },
 }
 
@@ -281,6 +207,18 @@ pub enum Op {
 #[derive(Clone, Debug, Default)]
 pub struct Transaction {
     pub(crate) ops: Vec<Op>,
+    /// Where the surface goes with it ([`Place`]).
+    pub(crate) place: Option<Place>,
+}
+
+/// Where a surface stands on its screen (a layer surface's size, and its margins: top, right,
+/// bottom, left): set by the render thread just before the commit of the frame that shows the
+/// transaction carrying it, and drawn at that size from that frame, so the place and the
+/// picture made for it reach the screen in one commit (`Sink::place`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub size: (u32, u32),
+    pub margin: (i32, i32, i32, i32),
 }
 
 impl Transaction {
@@ -289,7 +227,13 @@ impl Transaction {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
+        self.ops.is_empty() && self.place.is_none()
+    }
+
+    /// The surface goes to `p` with this transaction's frame ([`Place`]).
+    pub fn place(&mut self, p: Place) -> &mut Self {
+        self.place = Some(p);
+        self
     }
 
     pub fn into_ops(self) -> Vec<Op> {
@@ -307,95 +251,40 @@ impl Transaction {
     }
 
     pub fn set(&mut self, id: LayerId, prop: Prop, to: f32) -> &mut Self {
-        self.push(Op::Set {
-            id,
-            prop,
-            to,
-            motion: None,
-        })
-    }
-
-    pub fn animate(&mut self, id: LayerId, prop: Prop, to: f32, motion: Motion) -> &mut Self {
-        self.push(Op::Set {
-            id,
-            prop,
-            to,
-            motion: Some(motion),
-        })
+        self.push(Op::Set { id, prop, to })
     }
 
     /// Position and size together.
-    pub fn frame(&mut self, id: LayerId, r: Rect, motion: Option<Motion>) -> &mut Self {
-        for (prop, to) in [
-            (Prop::X, r.x),
-            (Prop::Y, r.y),
-            (Prop::Width, r.w),
-            (Prop::Height, r.h),
-        ] {
-            self.push(Op::Set {
-                id,
-                prop,
-                to,
-                motion,
-            });
-        }
-        self
+    pub fn frame(&mut self, id: LayerId, r: Rect) -> &mut Self {
+        self.set(id, Prop::X, r.x)
+            .set(id, Prop::Y, r.y)
+            .set(id, Prop::Width, r.w)
+            .set(id, Prop::Height, r.h)
     }
 
     /// The corner radii, clockwise from the top left.
-    pub fn radius(&mut self, id: LayerId, r: [f32; 4], motion: Option<Motion>) -> &mut Self {
-        for (prop, to) in [
-            Prop::RadiusTopLeft,
-            Prop::RadiusTopRight,
-            Prop::RadiusBottomRight,
-            Prop::RadiusBottomLeft,
-        ]
-        .into_iter()
-        .zip(r)
-        {
-            self.push(Op::Set {
-                id,
-                prop,
-                to,
-                motion,
-            });
-        }
-        self
+    pub fn radius(&mut self, id: LayerId, r: [f32; 4]) -> &mut Self {
+        self.set(id, Prop::RadiusTopLeft, r[0])
+            .set(id, Prop::RadiusTopRight, r[1])
+            .set(id, Prop::RadiusBottomRight, r[2])
+            .set(id, Prop::RadiusBottomLeft, r[3])
     }
 
     /// Fill colour as straight RGBA, 0..1.
-    pub fn color(&mut self, id: LayerId, rgba: [f32; 4], motion: Option<Motion>) -> &mut Self {
-        for (prop, to) in [Prop::Red, Prop::Green, Prop::Blue, Prop::Alpha]
-            .into_iter()
-            .zip(rgba)
-        {
-            self.push(Op::Set {
-                id,
-                prop,
-                to,
-                motion,
-            });
-        }
-        self
+    pub fn color(&mut self, id: LayerId, rgba: [f32; 4]) -> &mut Self {
+        self.set(id, Prop::Red, rgba[0])
+            .set(id, Prop::Green, rgba[1])
+            .set(id, Prop::Blue, rgba[2])
+            .set(id, Prop::Alpha, rgba[3])
     }
 
     /// A border inside the layer's edge: `width` pixels of straight RGBA `rgba` (0 width: none).
     pub fn border(&mut self, id: LayerId, width: f32, rgba: [f32; 4]) -> &mut Self {
-        for (prop, to) in [
-            (Prop::BorderWidth, width),
-            (Prop::BorderRed, rgba[0]),
-            (Prop::BorderGreen, rgba[1]),
-            (Prop::BorderBlue, rgba[2]),
-            (Prop::BorderAlpha, rgba[3]),
-        ] {
-            self.push(Op::Set {
-                id,
-                prop,
-                to,
-                motion: None,
-            });
-        }
-        self
+        self.set(id, Prop::BorderWidth, width)
+            .set(id, Prop::BorderRed, rgba[0])
+            .set(id, Prop::BorderGreen, rgba[1])
+            .set(id, Prop::BorderBlue, rgba[2])
+            .set(id, Prop::BorderAlpha, rgba[3])
     }
 
     /// Restacks `parent`'s children (the roots when `None`), bottom to top: [`Op::Order`].
@@ -404,22 +293,12 @@ impl Transaction {
     }
 
     /// Clips the layer (content and children) to `r`, in its own coordinates.
-    pub fn clip(&mut self, id: LayerId, r: Rect, motion: Option<Motion>) -> &mut Self {
+    pub fn clip(&mut self, id: LayerId, r: Rect) -> &mut Self {
         self.push(Op::Clip(id, true));
-        for (prop, to) in [
-            (Prop::ClipX, r.x),
-            (Prop::ClipY, r.y),
-            (Prop::ClipWidth, r.w),
-            (Prop::ClipHeight, r.h),
-        ] {
-            self.push(Op::Set {
-                id,
-                prop,
-                to,
-                motion,
-            });
-        }
-        self
+        self.set(id, Prop::ClipX, r.x)
+            .set(id, Prop::ClipY, r.y)
+            .set(id, Prop::ClipWidth, r.w)
+            .set(id, Prop::ClipHeight, r.h)
     }
 }
 
@@ -429,14 +308,7 @@ impl Transaction {
 pub struct Ids {
     slots: Vec<IdSlot>,
     free: Vec<u32>,
-    /// Retired layers' slots, with when they were retired: given out again only after
-    /// [`RETIRE_HOLD`], when the render thread has long removed them (a reused index would cut
-    /// a leaving layer short).
-    retired: Vec<(u32, std::time::Instant)>,
 }
-
-/// Longer than any exit motion plays (the shell's slowest spring settles within a second).
-pub const RETIRE_HOLD: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug)]
 struct IdSlot {
@@ -458,14 +330,6 @@ impl Ids {
         content: Content,
     ) -> LayerId {
         let parent_index = parent.filter(|p| self.live(*p)).map(|p| p.index);
-        let now = std::time::Instant::now();
-        while let Some(&(i, at)) = self.retired.first() {
-            if now.duration_since(at) < RETIRE_HOLD {
-                break;
-            }
-            self.retired.remove(0);
-            self.free.push(i);
-        }
         let id = match self.free.pop() {
             Some(index) => {
                 let slot = &mut self.slots[index as usize];
@@ -509,20 +373,6 @@ impl Ids {
         }
     }
 
-    /// Retires `id` and its subtree in `tx` ([`Op::Retire`]): theirs no longer, their slots
-    /// held until the exit has played.
-    pub fn retire(&mut self, tx: &mut Transaction, id: LayerId) {
-        if !self.live(id) {
-            return;
-        }
-        tx.push(Op::Retire(id));
-        let now = std::time::Instant::now();
-        for i in self.subtree(id) {
-            self.slots[i as usize].live = false;
-            self.retired.push((i, now));
-        }
-    }
-
     /// The live slots under `id`, itself included.
     fn subtree(&self, id: LayerId) -> Vec<u32> {
         // A slot is in the subtree if `id` is on its way to the root.
@@ -556,20 +406,12 @@ pub(crate) struct Layer {
     pub parent: Option<u32>,
     pub children: Vec<u32>,
     pub content: Content,
-    pub ch: [Channel; PROPS],
+    pub props: [f32; PROPS],
     pub clip: bool,
-    /// Its children are placed from its centre ([`Op::Centred`]).
-    pub centred: bool,
     /// What is behind its shape is blurred ([`Op::Blur`]).
     pub blur: bool,
     /// Its fill's second colour and direction ([`Op::Gradient`]).
     pub gradient: Option<Gradient>,
-    /// Its width is its right edge less its left ([`Op::Edges`]).
-    pub edges: bool,
-    /// Its press ripple's colour ([`Op::RippleColor`]).
-    pub ripple_color: [f32; 4],
-    /// Leaving: removed when it and everything inside it stop moving ([`Op::Retire`]).
-    pub retired: bool,
     /// What the last presented frame drew for it, if anything.
     pub last: Option<DrawCmd>,
     /// Changed in a way its draw command does not show (content, stacking): redraw it.
@@ -582,24 +424,19 @@ pub(crate) struct Layer {
 
 impl Layer {
     fn new(gen_: u32, parent: Option<u32>, content: Content) -> Self {
-        let mut ch = [Channel::new(0.0); PROPS];
-        ch[Prop::Opacity as usize] = Channel::new(1.0);
-        ch[Prop::Alpha as usize] = Channel::new(1.0);
-        ch[Prop::Scale as usize] = Channel::new(1.0);
-        ch[Prop::Morph as usize] = Channel::new(1.0);
+        let mut props = [0.0; PROPS];
+        props[Prop::Opacity as usize] = 1.0;
+        props[Prop::Alpha as usize] = 1.0;
+        props[Prop::Scale as usize] = 1.0;
         Self {
             gen_,
             parent,
             children: Vec::new(),
             content,
-            ch,
+            props,
             clip: false,
-            centred: false,
             gradient: None,
             blur: false,
-            edges: false,
-            ripple_color: [0.0; 4],
-            retired: false,
             last: None,
             dirty: true,
             seen: 0,
@@ -608,11 +445,11 @@ impl Layer {
     }
 
     pub fn get(&self, p: Prop) -> f32 {
-        self.ch[p as usize].value()
+        self.props[p as usize]
     }
 }
 
-/// The render side's copy of the tree, as of the last applied transaction plus animation.
+/// The render side's copy of the tree, as of the last applied transaction and its drivers.
 #[derive(Default)]
 pub(crate) struct Scene {
     pub slots: Vec<Option<Layer>>,
@@ -657,7 +494,16 @@ impl Scene {
                         self.remove(old);
                     }
                 }
-                let parent = parent.filter(|p| self.layer(*p).is_some()).map(|p| p.index);
+                // Under a parent this side no longer has: a logic-side bug (a layer mounted
+                // under one removed), said and not made. Made a root, it was drawn at the
+                // surface's corner with no clip and hid the bug (QA 2026-12-05).
+                if let Some(p) = parent
+                    && self.layer(p).is_none()
+                {
+                    log::error!("scene: layer {id:?} not made: its parent {p:?} is gone");
+                    return;
+                }
+                let parent = parent.map(|p| p.index);
                 self.slots[i] = Some(Layer::new(id.gen_, parent, content));
                 match parent {
                     Some(p) => {
@@ -675,11 +521,6 @@ impl Scene {
                     l.driver = driver.map(|d| (d, true));
                 }
             }
-            Op::Retire(id) => {
-                if let Some(l) = self.layer_mut(id) {
-                    l.retired = true;
-                }
-            }
             Op::Order { parent, children } => self.order(parent, &children),
             Op::Content(id, content) => {
                 if let Some(l) = self.layer_mut(id) {
@@ -690,17 +531,6 @@ impl Scene {
             Op::Clip(id, on) => {
                 if let Some(l) = self.layer_mut(id) {
                     l.clip = on;
-                }
-            }
-            Op::Edges(id, on) => {
-                if let Some(l) = self.layer_mut(id) {
-                    l.edges = on;
-                }
-            }
-            Op::RippleColor(id, c) => {
-                if let Some(l) = self.layer_mut(id) {
-                    l.ripple_color = c;
-                    l.dirty = true;
                 }
             }
             Op::Gradient(id, to) => {
@@ -715,25 +545,9 @@ impl Scene {
                     l.dirty = true;
                 }
             }
-            Op::Centred(id, on) => {
+            Op::Set { id, prop, to } => {
                 if let Some(l) = self.layer_mut(id) {
-                    l.centred = on;
-                    l.dirty = true;
-                }
-            }
-            Op::Set {
-                id,
-                prop,
-                to,
-                motion,
-            } => {
-                if let Some(l) = self.layer_mut(id) {
-                    let c = &mut l.ch[prop as usize];
-                    match motion {
-                        Some(m) if prop.in_pixels() => c.animate_px(to, m),
-                        Some(m) => c.animate(to, m),
-                        None => c.set(to),
-                    }
+                    l.props[prop as usize] = to;
                 }
             }
         }
@@ -806,59 +620,25 @@ impl Scene {
         }
     }
 
-    /// Steps every running animation by `dt` seconds, and every driven layer to the frame shown
-    /// at `now` ([`Op::Drive`]). Returns whether any is still running.
-    pub fn advance(&mut self, dt: f32, now: std::time::Instant) -> bool {
+    /// Every driven layer set to the frame shown at `now` ([`Op::Drive`]). Returns whether any
+    /// driver is still on its way somewhere.
+    pub fn drive(&mut self, now: std::time::Instant) -> bool {
         let mut any = false;
         for l in self.slots.iter_mut().flatten() {
-            for c in &mut l.ch {
-                any |= c.step(dt);
-            }
             if let Some((d, moving)) = &mut l.driver {
-                let ch = &mut l.ch;
-                *moving = d.0.step(now, &mut |p, v| ch[p as usize].set(v));
+                let props = &mut l.props;
+                *moving = d.0.step(now, &mut |p, v| props[p as usize] = v);
                 any |= *moving;
             }
         }
         any
     }
 
-    /// Removes the retired layers whose motion (their own and their subtree's) has played out.
-    pub fn reap(&mut self) {
-        let done: Vec<LayerId> = self
-            .slots
+    /// A driver is on its way somewhere: frames keep coming until it rests.
+    pub fn driven(&self) -> bool {
+        self.slots
             .iter()
-            .enumerate()
-            .filter_map(|(i, l)| {
-                let l = l.as_ref()?;
-                (l.retired && !self.moving(i as u32)).then_some(LayerId {
-                    index: i as u32,
-                    gen_: l.gen_,
-                })
-            })
-            .collect();
-        for id in done {
-            self.remove(id);
-        }
-    }
-
-    fn moving(&self, index: u32) -> bool {
-        let mut stack = vec![index];
-        while let Some(i) = stack.pop() {
-            if let Some(l) = self.slots[i as usize].as_ref() {
-                // A breathing layer is not on its way anywhere: it leaves when the rest has.
-                if l.ch.iter().any(Channel::arriving) {
-                    return true;
-                }
-                stack.extend_from_slice(&l.children);
-            }
-        }
-        false
-    }
-
-    pub fn animating(&self) -> bool {
-        self.slots.iter().flatten().any(|l| {
-            l.ch.iter().any(Channel::animating) || l.driver.as_ref().is_some_and(|(_, m)| *m)
-        })
+            .flatten()
+            .any(|l| l.driver.as_ref().is_some_and(|(_, m)| *m))
     }
 }

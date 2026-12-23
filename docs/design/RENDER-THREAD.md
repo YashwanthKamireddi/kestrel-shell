@@ -1,5 +1,11 @@
 # Render thread and retained scene (Phase 4 groundwork)
 
+**2026-12-14: no motion.** Decided: every change is drawn at once. The motion engine
+(springs, curves, `Motion`, the channels, retired layers, ripples, shape morphs, the
+presentation hit test) is removed from kestrel-scene and kestrel-ui; what this document says
+about animating is history. The scene, the render thread, damage and drivers (the visualiser)
+stay as described.
+
 Status (2026-11-18 night): `crates/kestrel-scene` is in main. Done: motion maths shared with the
 shell; `wayland::Target` (own event queue, three shm buffers, buffer-age copies); vendor patch 29
 (`iced::hand_over`); `src/render.rs` draws the wallpaper on the render thread behind
@@ -156,5 +162,5 @@ Plan (Core Animation's model: the app commits a layer tree, the render server an
    is going.
 5. **Text and icons** already draw on the scene (step 5) for pills that are simple enough to
    be scene content (time, weather); the rest stay iced-rasterised images.
-6. Behind the switch until a side-by-side (rig, pixel diff on still frames, the owner's eyes on the
+6. Behind the switch until a side-by-side (rig, pixel diff on still frames, a person's eyes on the
    motion) shows no difference except smoothness.

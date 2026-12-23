@@ -1,39 +1,36 @@
-//! A retained scene and a render thread that plays its animations on its own.
+//! A retained scene and a render thread that draws it on its own.
 //!
-//! Phase 4 groundwork (docs/ROADMAP-v3.md, design in docs/design/RENDER-THREAD.md). The logic
-//! thread describes layers and animations and commits them as one [`Transaction`]; the render
-//! thread ([`spawn`]) applies committed transactions once the frame may be drawn, steps every
-//! running animation from its frame clock, works out what changed (damage) and draws only that.
-//! A logic thread that stalls does not stop motion that is already committed, as in Core
-//! Animation's render server and Chrome's compositor thread.
-//!
-//! Nothing in the running shell uses this crate yet.
+//! The logic thread describes layers and commits them as one [`Transaction`]; the render thread
+//! ([`spawn`]) applies committed transactions once the frame may be drawn, sets what a driver
+//! follows (a live source, [`Driver`]), works out what changed (damage) and draws only that.
+//! Every change is drawn at once: nothing here moves on its own.
 
-pub mod anim;
 pub mod blur;
 pub mod compositor;
 pub mod geom;
 pub mod gpu;
+pub mod ink;
 pub mod live;
-pub mod motion;
 pub mod pace;
 pub mod scene;
 mod shadow;
-pub mod shape;
+pub mod starter;
 pub mod text;
 pub mod thread;
 pub mod wayland;
 
-pub use anim::Motion;
-pub use compositor::{Compositor, DrawCmd, Kind};
+pub use compositor::{CONTINUOUS, Compositor, DrawCmd, Kind};
 pub use geom::{Px, Rect};
 pub use scene::{
-    Content, Corner, Dial, Driven, Driver, Gradient, Ids, LayerId, Op, Prop, Ring, Transaction,
+    Content, Corner, Driven, Driver, Gradient, Ids, LayerId, Op, Place, Prop, Ring, Transaction,
 };
-pub use shape::{Shape, ShapeMorph};
+#[cfg(feature = "devtools")]
+pub use thread::stall_next_present;
 pub use thread::{
-    Client, Frame, FrameClock, Presented, RenderThread, Sink, on_thread_start, spawn, trace_ms,
-    tracing,
+    Client, Frame, FrameClock, Lit, Mark, RenderThread, STUCK_AFTER, Sink, Stuck, deferred_wakes,
+    forget_kept_thread, on_context, on_lit, on_thread_start, spawn, stuck, trace_ms, tracing,
 };
 // The pixel type layers and frames use, for callers that make pictures.
+/// A picture in GPU memory (`scene::Content::Frame`).
+pub use kestrel_services::gpu_frame::{GpuFrame, LiveFrame};
 pub use tiny_skia;

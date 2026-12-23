@@ -77,7 +77,7 @@ pub(crate) fn plan(
         p.profile = Some(Profile::PowerSaver);
         p.saver_by_itself = Some(true);
     } else if by_itself && now.profile.is_some_and(|m| m != Profile::PowerSaver) {
-        // Another mode chosen since (here or elsewhere): it is the choice now.
+        // Another mode chosen since (here or elsewhere): it is the user's choice now.
         p.saver_by_itself = Some(false);
     }
     p
@@ -106,13 +106,17 @@ impl App {
         {
             // Shown as asked at once; the daemon's next report is the truth again.
             self.power.profile = Some(m);
-            tasks.push(Task::future(power::set_profile(m)).discard());
+            tasks.push(Task::perform(power::set_profile(m), |r| {
+                crate::app::route::failed("Power mode not changed", r)
+            }));
         }
         if let Some(b) = p.brightness
             && power::brightness().is_some()
         {
             self.brightness = Some(b);
-            tasks.push(Task::future(power::set_brightness(b)).discard());
+            tasks.push(Task::perform(power::set_brightness(b), |r| {
+                crate::app::route::failed("Brightness not changed", r)
+            }));
         }
         if !p.remember.is_empty() {
             let edits = p
@@ -233,7 +237,7 @@ mod tests {
         );
         assert_eq!(cross.profile, Some(Profile::PowerSaver));
         assert_eq!(cross.saver_by_itself, Some(true));
-        // Below the line already: no second time (they may have turned it off).
+        // Below the line already: no second time (the user may have turned it off).
         let below = plan(
             &st(true, 19.0, Profile::Balanced),
             &st(true, 18.0, Profile::Balanced),

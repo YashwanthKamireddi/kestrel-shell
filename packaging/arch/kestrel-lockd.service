@@ -1,0 +1,40 @@
+[Unit]
+Description=kestrel lock screen on standby (ready to lock at once)
+# The lock screen kept running and prepared (src/lock, `kestrel lock --standby`): connected,
+# its GPU and fonts up, the wallpaper decoded, locking nothing until told to on its socket.
+# Whoever locks (kestrel idle, `kestrel lock`) asks it first and starts a lock screen of its own
+# when it does not answer, so locking never depends on this unit. `make install` never restarts
+# it: a lock screen restarted while locked would leave the session locked with nothing to type
+# into (a new build is used from the next login, or `systemctl --user restart kestrel-lockd`
+# while unlocked).
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/kestrel lock --standby
+Restart=always
+# Back at once after a crash (100 ms: the bar is up ~50 ms after a start, so the wait was
+# most of a black screen, 2026-12-14), slowing to 5 s if it keeps ending (systemd's own
+# back-off: a crash loop is paced without a start limit).
+RestartSec=100ms
+RestartSteps=5
+RestartMaxDelaySec=5s
+# A freeze restarts it too: its loop pings every 10 s on standby, every 5 s while it locks or
+# shows its screens, and holds the ping back while one of its render threads is stuck
+# (src/watchdog.rs). A restart while locked keeps the session locked and the new one takes the
+# lock over (Hyprland's misc:allow_session_lock_restore, on in the user's config).
+WatchdogSec=20
+NotifyAccess=main
+Slice=session.slice
+# Kept in RAM: a lock screen paged back in from swap is a slow lock. MemoryMin, as the shell's
+# (MemoryLow=64M left it 24.1 MB in swap under build load, 2026-12-14). Sized from its cgroup:
+# on standby 40.1 MB (anon 27.4, GEM 11.4), locked on one 1920x1080 screen 65.8 MB (anon
+# 36.6, GEM 27.3; the rig, 2026-12-14). Its VmHWM of ~140 MB is RSS, shared libraries
+# counted in full, not what its cgroup is charged. Takes effect only while every parent up to
+# user.slice protects this and the shell's 200M together (memory_recursiveprot).
+MemoryMin=72M
+
+[Install]
+WantedBy=graphical-session.target

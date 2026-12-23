@@ -1,0 +1,25 @@
+[package]
+name = "kestrel-config"
+description = "kestrel's config and state: config.toml read, checked and written, state.toml, the disk writer, the clocks, snippet placeholders and Hyprland's settings (below the command API, docs/BUILD-SPLIT-2026-12-15.md)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+# Paths under a temporary folder and the state in memory: for tests, the shell's included (its
+# dev-dependency switches this on; an installed build never has it).
+test-paths = []
+
+[dependencies]
+kestrel-services = { path = "../kestrel-services" }
+kestrel-guard = { path = "../kestrel-guard" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+log = "0.4"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_ignored = "0.1"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "time", "process", "sync"] }
+toml = "0.9"
+toml_edit = { version = "0.25", features = ["serde"] }

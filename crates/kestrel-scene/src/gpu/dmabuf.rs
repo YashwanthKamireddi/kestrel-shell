@@ -141,6 +141,50 @@ pub fn import(
     )
 }
 
+/// Makes `f` (one RGB plane: a window's picture, services::gpu_frame) a plain texture of the
+/// context current on this thread, sampled as any picture (`sampler2D`). The image aliases the
+/// buffer: what is copied into it later shows at the next draw.
+pub fn import_rgb(
+    egl: &Egl,
+    display: k::Display,
+    gl: &glow::Context,
+    f: &kestrel_services::gpu_frame::GpuFrame,
+) -> Result<Image, String> {
+    let mut attrs: Vec<k::Attrib> = vec![
+        k::WIDTH as k::Attrib,
+        f.width as k::Attrib,
+        k::HEIGHT as k::Attrib,
+        f.height as k::Attrib,
+        LINUX_DRM_FOURCC,
+        f.fourcc as k::Attrib,
+        PLANE_FD[0],
+        f.fd.as_raw_fd() as k::Attrib,
+        PLANE_OFFSET[0],
+        f.offset as k::Attrib,
+        PLANE_PITCH[0],
+        f.stride as k::Attrib,
+    ];
+    // DRM_FORMAT_MOD_INVALID: no modifier given (the driver's implied layout).
+    if f.modifier != 0x00ff_ffff_ffff_ffff {
+        attrs.extend_from_slice(&[
+            PLANE_MODIFIER_LO[0],
+            (f.modifier & 0xffff_ffff) as k::Attrib,
+            PLANE_MODIFIER_HI[0],
+            (f.modifier >> 32) as k::Attrib,
+        ]);
+    }
+    attrs.push(k::ATTRIB_NONE);
+    image(
+        egl,
+        display,
+        gl,
+        &attrs,
+        glow::TEXTURE_2D,
+        (f.width, f.height),
+        f.modifier,
+    )
+}
+
 /// Makes `buf` (a kestrel-video decode buffer, `kestrel_video::Format`) plain textures of the
 /// context current on this thread, sampled at their full precision by kestrel's own conversion
 /// (`gpu::colour`), as libplacebo samples the planes of a hardware-decoded picture:
@@ -291,7 +335,16 @@ impl Image {
     pub fn destroy(self, egl: &Egl, display: k::Display, gl: &glow::Context) {
         // SAFETY: the context that made the texture is current here.
         unsafe { gl.delete_texture(self.texture) };
-        let _ = egl.destroy_image(display, self.image);
+        self.release(egl, display);
+    }
+
+    /// Lets go of the image alone, its context lost to a GPU reset (its texture went with
+    /// it): an EGLImage is the display's, not the context's, and holds its DMA-BUF until
+    /// destroyed (a reset left a 4K clip's 10-21 buffers, ~12 MB each, held: QA 2026-12-05).
+    pub fn release(self, egl: &Egl, display: k::Display) {
+        if let Err(e) = egl.destroy_image(display, self.image) {
+            log::error!("live wallpaper: eglDestroyImage: {e}");
+        }
     }
 }
 
@@ -631,6 +684,77 @@ mod tests {
         // Bit-exact decoders; what differs is the chroma upsampling filter and rounding.
         assert!(median <= 4, "median error {median}");
         assert!(p90 <= 24, "90th percentile error {p90}");
+    }
+
+    /// A window's picture in GPU memory (services::gpu_frame) as the overview draws it: made on
+    /// the render node, written, imported once as a plain texture and sampled; written again,
+    /// the same texture shows the new picture with no import or upload (the buffer is the
+    /// texture's memory). `cargo test -p kestrel-scene --profile fast gpu_frame -- --ignored`
+    #[test]
+    #[ignore = "needs a GPU with EGL"]
+    fn a_gpu_frame_is_its_texture_without_an_upload() {
+        use kestrel_services::gpu_frame::{Allocator, XRGB8888};
+        use std::os::fd::AsRawFd;
+        let (w, h) = (64u32, 32u32);
+        let f = Allocator::open().unwrap().frame(w, h, XRGB8888).unwrap();
+        let len = (f.offset + f.stride * h) as usize;
+        // SAFETY: a linear DMA-BUF of `len` bytes, mapped for this test's writes only.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                f.fd.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        // XRGB8888 is B, G, R, X in memory.
+        let fill = |left: [u8; 3], right: [u8; 3]| {
+            for y in 0..h {
+                for x in 0..w {
+                    let [r, g, b] = if x < w / 2 { left } else { right };
+                    let o = (f.offset + y * f.stride + x * 4) as usize;
+                    // SAFETY: inside the mapping.
+                    unsafe {
+                        let p = (map as *mut u8).add(o);
+                        *p = b;
+                        *p.add(1) = g;
+                        *p.add(2) = r;
+                        *p.add(3) = 255;
+                    }
+                }
+            }
+        };
+        fill([255, 0, 0], [0, 255, 0]);
+        let gpu = super::super::offscreen::Offscreen::new().unwrap();
+        let (egl, display, gl) = (&gpu.egl, gpu.display, &gpu.gl);
+        let image = import_rgb(egl, display, gl, &f).unwrap();
+        let program = Program::with(gl, Sampler::Plain).unwrap();
+        let px = |gpu: &super::super::offscreen::Offscreen| {
+            gpu.read(w, h, |gl| {
+                program.draw_texture(gl, image.texture, [0.0, 0.0, 1.0, 1.0])
+            })
+        };
+        let at = |px: &[u8], x: u32, y: u32| {
+            let o = ((y * w + x) * 4) as usize;
+            [px[o], px[o + 1], px[o + 2]]
+        };
+        let first = px(&gpu);
+        assert_eq!(at(&first, 8, 16), [255, 0, 0]);
+        assert_eq!(at(&first, 56, 16), [0, 255, 0]);
+        fill([0, 0, 255], [0, 0, 255]);
+        let second = px(&gpu);
+        assert_eq!(
+            at(&second, 8, 16),
+            [0, 0, 255],
+            "the new picture, no upload"
+        );
+        program.destroy(gl);
+        image.destroy(egl, display, gl);
+        // SAFETY: the mapping made above.
+        unsafe { libc::munmap(map, len) };
     }
 
     /// A GIF's frame as the live surface draws it: uploaded into a plain texture, drawn upright

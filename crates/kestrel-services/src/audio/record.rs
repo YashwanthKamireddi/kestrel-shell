@@ -1,106 +1,87 @@
-//! Recording from a microphone for a few seconds (Settings > Sound's microphone test).
+//! Recording from a microphone for a few seconds (Settings > Sound's microphone test): a
+//! capture stream on the default source, at 48 kHz mono, kept in memory.
 
-use super::*;
+use super::{Later, Msg, Reply, capture};
+use pipewire as pw;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
 
-/// A recording under way: its stream, what it has heard, how much it wants (bytes), and who
+/// A recording under way: its stream, what it has heard, how many samples it wants, and who
 /// is waiting for it.
 pub(super) struct Recording {
-    pub(super) stream: Rc<RefCell<pulse::stream::Stream>>,
-    pub(super) heard: Rc<RefCell<Vec<u8>>>,
-    pub(super) wanted: usize,
-    pub(super) reply: Reply<Result<Arc<crate::sounds::Pcm>, String>>,
+    _capture: capture::Capture,
+    /// The stall limit's `RecordEnd`, set once the stream runs; unsent once this is finished.
+    late: Rc<RefCell<Option<Later>>>,
+    heard: Rc<RefCell<Vec<i16>>>,
+    wanted: usize,
+    reply: Reply<Result<Arc<crate::sounds::Pcm>, String>>,
 }
 
-pub(super) const RECORD_RATE: u32 = 48_000;
+const RATE: u32 = 48_000;
 
-/// Starts recording `secs` seconds from the default microphone; `RecordEnd` comes when that
-/// much sound has arrived (counted in sound, not on a clock: the microphone takes a moment
-/// to start), or two seconds late if the microphone stalls.
+/// Starts recording `secs` seconds from the default microphone; `Msg::RecordEnd` comes when
+/// that much sound has arrived (counted in sound, not on a clock: the microphone takes a
+/// moment to start), or two seconds late if the microphone stalls.
 pub(super) fn record(
-    ctx: &mut Context,
+    core: &pw::core::CoreRc,
+    rt: &tokio::runtime::Handle,
     secs: u32,
     reply: Reply<Result<Arc<crate::sounds::Pcm>, String>>,
-    tx: &mpsc::Sender<Command>,
+    tx: &pw::channel::Sender<Msg>,
 ) -> Option<Recording> {
-    use pulse::stream::{FlagSet as StreamFlags, PeekResult, State as StreamState, Stream};
-    let spec = pulse::sample::Spec {
-        format: pulse::sample::Format::S16le,
-        channels: 1,
-        rate: RECORD_RATE,
-    };
-    let wanted = spec.usec_to_bytes(pulse::time::MicroSeconds(u64::from(secs) * 1_000_000));
-    let stream = Rc::new(RefCell::new(Stream::new(
-        ctx,
-        "kestrel microphone test",
-        &spec,
-        None,
-    )?));
+    let wanted = secs as usize * RATE as usize;
     let heard = Rc::new(RefCell::new(Vec::with_capacity(wanted)));
-    let (s, h, full) = (stream.clone(), heard.clone(), tx.clone());
-    stream
-        .borrow_mut()
-        .set_read_callback(Some(Box::new(move |_| {
-            let Ok(mut s) = s.try_borrow_mut() else {
-                return;
-            };
-            loop {
-                match s.peek() {
-                    Ok(PeekResult::Data(d)) => h.borrow_mut().extend_from_slice(d),
-                    // A gap (nothing captured for a moment): silence in its place.
-                    Ok(PeekResult::Hole(n)) => {
-                        let len = h.borrow().len();
-                        h.borrow_mut().resize(len + n, 0);
-                    }
-                    Ok(PeekResult::Empty) | Err(_) => break,
-                }
-                if s.discard().is_err() {
-                    break;
-                }
-            }
-            if h.borrow().len() >= wanted {
-                let _ = full.send(Command::RecordEnd);
-            }
-        })));
-    let (s, late) = (stream.clone(), tx.clone());
-    stream
-        .borrow_mut()
-        .set_state_callback(Some(Box::new(move || {
-            match s.try_borrow().map(|s| s.get_state()) {
-                Ok(StreamState::Ready) => {
-                    let late = late.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("kestrel-mic-test".into())
-                        .spawn(move || {
-                            let wait = u64::from(secs) + 2;
-                            std::thread::sleep(std::time::Duration::from_secs(wait));
-                            let _ = late.send(Command::RecordEnd);
-                        });
-                }
-                Ok(StreamState::Failed) => {
-                    let _ = late.send(Command::RecordEnd);
-                }
-                _ => {}
-            }
-        })));
-    // Delivered every 50 ms (left to the server, a recording may arrive in 2 s pieces).
-    let fragment = spec.usec_to_bytes(pulse::time::MicroSeconds(50_000));
-    let attr = pulse::def::BufferAttr {
-        maxlength: u32::MAX,
-        tlength: u32::MAX,
-        prebuf: u32::MAX,
-        minreq: u32::MAX,
-        fragsize: u32::try_from(fragment).unwrap_or(u32::MAX),
+    let (h, full) = (heard.clone(), tx.clone());
+    let mut said = false;
+    let on_samples = move |s: &[f32], _rate: u32| {
+        let mut h = h.borrow_mut();
+        h.extend(
+            s.iter()
+                .map(|&v| (v.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16),
+        );
+        if h.len() >= wanted && !said {
+            said = true;
+            let _ = full.send(Msg::RecordEnd);
+        }
     };
-    if stream
-        .borrow_mut()
-        .connect_record(None, Some(&attr), StreamFlags::ADJUST_LATENCY)
-        .is_err()
-    {
+    let late = Rc::new(RefCell::new(None));
+    let (timer, ended, rt) = (late.clone(), tx.clone(), rt.clone());
+    let on_state = move |st: &pw::stream::StreamState| match st {
+        pw::stream::StreamState::Streaming => {
+            let mut timer = timer.borrow_mut();
+            if timer.is_none() {
+                let after = std::time::Duration::from_secs(u64::from(secs) + 2);
+                *timer = Some(Later::new(&rt, after, &ended, Msg::RecordEnd));
+            }
+        }
+        pw::stream::StreamState::Error(e) => {
+            log::warn!("microphone test: {e}");
+            let _ = ended.send(Msg::RecordEnd);
+        }
+        _ => {}
+    };
+    // Delivered every 50 ms (the latency asked of the graph).
+    let latency = format!("{}/{RATE}", RATE / 20);
+    let Some(capture) = capture::start(
+        core,
+        "kestrel microphone test",
+        &[
+            (*pw::keys::APP_NAME, "kestrel"),
+            (*pw::keys::MEDIA_NAME, "kestrel microphone test"),
+            (*pw::keys::NODE_LATENCY, latency.as_str()),
+        ],
+        Some(RATE),
+        pw::stream::StreamFlags::empty(),
+        on_samples,
+        on_state,
+    ) else {
         reply.send(Err("The microphone could not be opened".into()));
         return None;
-    }
+    };
     Some(Recording {
-        stream,
+        _capture: capture,
+        late,
         heard,
         wanted,
         reply,
@@ -109,26 +90,25 @@ pub(super) fn record(
 
 /// The microphone test is over: its stream closed and what it heard handed back.
 pub(super) fn finish_recording(r: Recording) {
-    let mut s = r.stream.borrow_mut();
-    s.set_read_callback(None);
-    s.set_state_callback(None);
-    let _ = s.disconnect();
-    drop(s);
-    let mut heard = r.heard.borrow_mut();
-    heard.truncate(r.wanted);
+    let Recording {
+        _capture: capture,
+        late,
+        heard,
+        wanted,
+        reply,
+    } = r;
+    // The stream closed first: nothing is added after this, and its stall limit goes unsent.
+    drop(capture);
+    drop(late.take());
+    let mut samples = std::mem::take(&mut *heard.borrow_mut());
+    samples.truncate(wanted);
     let pcm = crate::sounds::Pcm {
         file: "microphone-test".into(),
-        rate: RECORD_RATE,
+        rate: RATE,
         channels: 1,
-        samples: heard
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| i16::from_le_bytes(*b))
-            .collect(),
-        keep: false,
+        samples,
     };
-    r.reply.send(if pcm.samples.is_empty() {
+    reply.send(if pcm.samples.is_empty() {
         Err("The microphone could not be recorded".into())
     } else {
         Ok(Arc::new(pcm))

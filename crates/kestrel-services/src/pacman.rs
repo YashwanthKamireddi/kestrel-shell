@@ -1,19 +1,26 @@
-//! Pending package updates, asked of pacman's own library (libalpm) and the AUR's web API: no
-//! `checkupdates`, `fakeroot`, `pacman` or `yay` processes.
+//! Pending package updates, read from pacman's own databases and the AUR's web API: no
+//! `checkupdates`, `fakeroot`, `pacman` or `yay` processes, and no libalpm (its formats and
+//! rules are ported: `db`, `sync`, `vercmp`).
 //!
 //! Repo updates are found as checkupdates finds them: the sync databases are downloaded into a
-//! temporary database folder of their own (the same one checkupdates uses), whose `local` is a
-//! link to the system's installed-package database, so the system's own databases are never
-//! touched; then every installed package is compared with the newest the repos offer, ignored
-//! packages left out (as `pacman -Qu` marks them). AUR updates are found as `yay -Qua` finds
+//! temporary database folder of their own (the same one checkupdates uses; `sync` says how,
+//! and why signatures are not verified), so the system's own databases are never touched;
+//! then every installed package (the system's local database, only read) is compared with the
+//! version the first repo that has it offers, ignored packages left out (as `pacman -Qu`
+//! marks them). AUR updates are found as `yay -Qua` finds
 //! them: installed packages no repo has, compared with the AUR's versions by pacman's rules.
 //!
 //! `/etc/pacman.conf` is read as pacman reads it: sections, `Include` (files that may open
 //! sections of their own), `$repo` and `$arch` in servers (and CachyOS's `$arch_vN`), signature
 //! levels, ignored packages and groups.
 
-use alpm::{Alpm, SigLevel};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+mod db;
+mod sync;
+mod vercmp;
+pub use vercmp::vercmp;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Repo {
@@ -177,38 +184,6 @@ fn conf_from(path: &Path) -> Conf {
     c
 }
 
-/// A SigLevel line, for the database side (the only side used here: nothing is installed).
-/// pacman's default when none is given: `Required DatabaseOptional`.
-fn siglevel(line: Option<&str>) -> SigLevel {
-    let mut db = (true, true); // (checked, optional)
-    for w in line
-        .unwrap_or("Required DatabaseOptional")
-        .split_whitespace()
-    {
-        let (scope_pkg, word) = if let Some(w) = w.strip_prefix("Package") {
-            (true, w)
-        } else if let Some(w) = w.strip_prefix("Database") {
-            (false, w)
-        } else {
-            (false, w)
-        };
-        if scope_pkg {
-            continue;
-        }
-        match word {
-            "Never" => db = (false, false),
-            "Optional" => db = (true, true),
-            "Required" => db = (true, false),
-            _ => {}
-        }
-    }
-    match db {
-        (false, _) => SigLevel::empty(),
-        (true, true) => SigLevel::DATABASE | SigLevel::DATABASE_OPTIONAL,
-        (true, false) => SigLevel::DATABASE,
-    }
-}
-
 /// One pending update: name, version now, version offered, from the AUR.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Update {
@@ -232,62 +207,62 @@ pub struct RepoCheck {
     pub foreign: Vec<(String, String)>,
 }
 
-/// The repos' updates. None if the databases could not be brought up to date (offline):
-/// nothing is known then.
-pub fn repo_updates() -> Option<RepoCheck> {
-    let c = conf();
-    let dir = check_db();
-    std::fs::create_dir_all(&dir).ok()?;
-    let local = dir.join("local");
-    if std::fs::symlink_metadata(&local).is_err() {
-        std::os::unix::fs::symlink(c.dbpath.join("local"), &local).ok()?;
-    }
-    let mut h = Alpm::new("/", dir.to_str()?).ok()?;
-    let _ = h.set_gpgdir(c.gpgdir.to_string_lossy().as_bytes());
-    h.set_disable_sandbox_filesystem(true);
-    h.set_parallel_downloads(c.parallel.max(1));
-    let default = siglevel(c.siglevel.as_deref());
-    let _ = h.set_default_siglevel(default);
-    for r in &c.repos {
-        let level = r.siglevel.as_deref().map_or(default, |l| siglevel(Some(l)));
-        let Ok(db) = h.register_syncdb_mut(r.name.as_str(), level) else {
-            continue;
-        };
-        for s in &r.servers {
-            let _ = db.add_server(s.as_str());
-        }
-    }
-    if let Err(e) = h.syncdbs_mut().update(false) {
+/// The repos' updates. None if the databases could not be brought up to date (offline) or
+/// read: nothing is known then.
+pub async fn repo_updates() -> Option<RepoCheck> {
+    let c = tokio::task::spawn_blocking(conf).await.ok()?;
+    let root = check_db();
+    if let Err(e) = sync::refresh(&c, &root).await {
         log::warn!("updates: the package databases could not be refreshed: {e}");
         return None;
     }
-    let ignored = |p: &alpm::Package| {
-        c.ignore_pkgs.iter().any(|i| i == p.name())
-            || p.groups()
+    tokio::task::spawn_blocking(move || compare(&c, &root.join("sync")))
+        .await
+        .ok()?
+}
+
+/// Every installed package against the first repo (in pacman.conf's order) that has one of
+/// its name, as alpm_sync_get_new_version does; packages no repo has are foreign.
+fn compare(c: &Conf, sync: &Path) -> Option<RepoCheck> {
+    let local = db::local(&c.dbpath)
+        .map_err(|e| log::warn!("updates: the installed packages could not be read: {e}"))
+        .ok()?;
+    let wanted: HashSet<&str> = local.iter().map(|(n, _)| n.as_str()).collect();
+    let mut repos = Vec::with_capacity(c.repos.len());
+    for r in &c.repos {
+        let path = sync.join(format!("{}.db", r.name));
+        match db::sync(&path, &wanted) {
+            Ok(pkgs) => repos.push(pkgs),
+            Err(e) => {
+                log::warn!("updates: {} could not be read: {e}", path.display());
+                return None;
+            }
+        }
+    }
+    let ignored = |p: &db::Pkg| {
+        c.ignore_pkgs.contains(&p.name)
+            || p.groups
                 .iter()
                 .any(|g| c.ignore_groups.iter().any(|i| i == g))
     };
-    let mut repo = Vec::new();
+    let mut updates = Vec::new();
     let mut foreign = Vec::new();
-    for p in h.localdb().pkgs() {
-        if let Some(n) = p.sync_new_version(h.syncdbs()) {
-            if !ignored(n) {
-                repo.push(Update {
-                    name: p.name().to_string(),
-                    from: p.version().to_string(),
-                    to: n.version().to_string(),
-                    aur: false,
-                });
+    for (name, version) in &local {
+        match repos.iter().find_map(|r| r.get(name)) {
+            Some(n) => {
+                if vercmp(&n.version, version) == std::cmp::Ordering::Greater && !ignored(n) {
+                    updates.push(Update {
+                        name: name.clone(),
+                        from: version.clone(),
+                        to: n.version.clone(),
+                        aur: false,
+                    });
+                }
             }
-        } else if !h.syncdbs().iter().any(|db| db.pkg(p.name()).is_ok()) {
-            foreign.push((p.name().to_string(), p.version().to_string()));
+            None => foreign.push((name.clone(), version.clone())),
         }
     }
-    repo.sort_by(|a, b| a.name.cmp(&b.name));
-    Some(RepoCheck {
-        updates: repo,
-        foreign,
-    })
+    Some(RepoCheck { updates, foreign })
 }
 
 /// The installed packages (`foreign`: name, version) the AUR has newer, asked of its web API
@@ -331,7 +306,7 @@ pub async fn aur_updates(foreign: &[(String, String)]) -> Option<Vec<Update>> {
             let Some((_, from)) = batch.iter().find(|(n, _)| n == name) else {
                 continue;
             };
-            if alpm::vercmp(to, from.as_str()) == std::cmp::Ordering::Greater {
+            if vercmp(to, from) == std::cmp::Ordering::Greater {
                 out.push(Update {
                     name: name.to_string(),
                     from: from.clone(),
@@ -388,19 +363,6 @@ mod tests {
         assert_eq!(c.ignore_pkgs, ["a", "b"]);
         let _ = std::fs::remove_dir_all(&d);
     }
-
-    #[test]
-    fn signature_levels() {
-        assert_eq!(
-            siglevel(None),
-            SigLevel::DATABASE | SigLevel::DATABASE_OPTIONAL
-        );
-        assert_eq!(
-            siglevel(Some("Required DatabaseRequired TrustedOnly")),
-            SigLevel::DATABASE
-        );
-        assert_eq!(siglevel(Some("Never")), SigLevel::empty());
-    }
 }
 
 #[cfg(test)]
@@ -447,10 +409,7 @@ mod live_updates {
         let super::RepoCheck {
             updates: repo,
             foreign,
-        } = tokio::task::spawn_blocking(super::repo_updates)
-            .await
-            .unwrap()
-            .expect("databases refreshed");
+        } = super::repo_updates().await.expect("databases refreshed");
         println!("repo {} in {:?}", repo.len(), t.elapsed());
         for u in &repo {
             println!("R {} {} -> {}", u.name, u.from, u.to);

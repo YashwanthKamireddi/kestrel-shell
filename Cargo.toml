@@ -6,8 +6,13 @@ edition = "2024"
 license = "MIT"
 rust-version = "1.98"
 
+# The design kit's lint (clippy.toml) is switched on file by file as surfaces move onto the kit
+# (`#![deny(clippy::disallowed_methods)]` at a file's top); allowed elsewhere until all have.
+[lints.clippy]
+disallowed_methods = "allow"
+
 [workspace]
-members = [".", "crates/kestrel-services", "crates/kestrel-scene", "crates/kestrel-ui", "crates/kestrel-runtime", "crates/kestrel-video"]
+members = [".", "crates/kestrel-api", "crates/kestrel-surfaces", "crates/kestrel-lua", "crates/kestrel-config", "crates/kestrel-guard", "crates/kestrel-kit", "crates/kestrel-services", "crates/kestrel-scene", "crates/kestrel-ui", "crates/kestrel-runtime", "crates/kestrel-video", "crates/kestrel-icons"]
 exclude = ["tools/pointer"]
 
 [dependencies]
@@ -17,14 +22,23 @@ kestrel-scene = { path = "crates/kestrel-scene" }
 # Live wallpapers: the clips, decoded by the GPU through VA-API (docs/LIVE-WALLPAPER.md).
 kestrel-video = { path = "crates/kestrel-video" }
 kestrel-ui = { path = "crates/kestrel-ui" }
+# The design kit: the theme and the views every surface is built from.
+kestrel-api = { path = "crates/kestrel-api" }
+kestrel-lua = { path = "crates/kestrel-lua" }
+kestrel-surfaces = { path = "crates/kestrel-surfaces" }
+kestrel-config = { path = "crates/kestrel-config" }
+kestrel-guard = { path = "crates/kestrel-guard" }
+kestrel-kit = { path = "crates/kestrel-kit" }
 kestrel-runtime = { path = "crates/kestrel-runtime" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "time", "process", "sync"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Objects keep their keys in the order written (`preserve_order`): a file of the user's that kestrel
+# edits (Claude Code's settings.json, `agent_setup`) is written back with the user's order, not sorted.
+serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.9"
-toml_edit = "0.25"
+toml_edit = { version = "0.25", features = ["serde"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # The launcher's time zones and date maths ("5pm london in tokyo", "days until dec 25"): the
 # system's own time zone database (/usr/share/zoneinfo, kept current by tzdata), DST-correct.
@@ -33,7 +47,6 @@ jiff = { version = "1", default-features = false, features = ["std", "tz-system"
 log = "0.4"
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
-libpulse-binding = { version = "2.30", features = ["pa_v15"] }
 inotify = { version = "0.11", default-features = false, features = ["stream"] }
 libc = "0.2"
 # The lock screen's typed password is wiped from memory when cleared, checked or dropped.
@@ -48,8 +61,11 @@ resvg = { version = "0.45", default-features = false }
 # TLS through ring: aws-lc (reqwest's default) is a large C library whose build script
 # re-ran on every build (~1 min each time).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-mlua = { version = "0.11", features = ["lua54", "vendored"] }
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
 material-colors = { version = "0.5", features = ["quantize"] }
+serde_ignored = "0.1"
+# The config file's JSON Schema (`kestrel config schema`), from its types and their doc comments.
+schemars = "1.2"
 
 [patch.crates-io]
 # 8×8 anti-aliasing samples per pixel instead of 4×4 (vendor/tiny-skia, one constant): curves
@@ -67,6 +83,9 @@ cros-libva = { path = "vendor/cros-libva" }
 # Matroska/WebM seeking through the Cues landed in the wrong cluster, and MaxCLL/MaxFALL read
 # the wrong element (vendor/README.md, patch 48).
 matroska-demuxer = { path = "vendor/matroska-demuxer" }
+# Node and device param enumerations return their result, whose sequence number is the one the
+# replies carry (vendor/README.md, patch 54).
+pipewire = { path = "vendor/pipewire" }
 
 [profile.release]
 lto = "thin"
@@ -88,9 +107,15 @@ strip = false
 [features]
 # A heap tracer for finding what holds memory (`kestrel memdump` writes a report). Debug only:
 # `cargo build --release --features memtrace`; never in the installed package.
-memtrace = []
+memtrace = ["kestrel-api/memtrace"]
 # `kestrel preview <prompt>` opens a system prompt with a made-up request, for testing its look
 # in the rig (the real agents only answer the live session). Answers go nowhere.
-devtools = []
+devtools = ["kestrel-scene/devtools", "kestrel-api/devtools", "kestrel-surfaces/devtools"]
 
 [dev-dependencies]
+# The shell's tests read and write config and state under a temporary folder, never the user's own
+# (an installed build has no dev-dependencies, so never this feature).
+kestrel-config = { path = "crates/kestrel-config", features = ["test-paths"] }
+kestrel-api = { path = "crates/kestrel-api", features = ["testing"] }
+kestrel-lua = { path = "crates/kestrel-lua", features = ["testing"] }
+kestrel-surfaces = { path = "crates/kestrel-surfaces", features = ["testing"] }

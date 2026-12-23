@@ -21,9 +21,19 @@ use kestrel_scene::{Client, Content, LayerId, Op, Rect, RenderThread, Transactio
 /// CPU's either way).
 pub(crate) fn priority<M: Send + 'static>(gpu_now: bool) -> kestrel_runtime::Task<M> {
     kestrel_scene::on_thread_start(crate::services::rtkit::raise_this_thread);
+    // A GL context is made only once its thread's raise is answered: Mesa's driver thread
+    // for it (`gdrv0`, the GL calls the render threads queue) is created then, and inherits
+    // that level (it ran at nice 0 under the raised render threads it serves).
+    kestrel_scene::on_context(crate::services::rtkit::wait_this_thread_raised);
+    // Marked changes on screen (a bar's first frame, an input's frame): `latency`.
+    kestrel_scene::on_lit(crate::latency::lit);
     // And every live wallpaper's decode thread: it needs little CPU but must wake on time
     // with every core busy (docs/LIVE-WALLPAPER.md, Measurements).
     kestrel_video::on_thread_start(crate::services::rtkit::raise_this_thread);
+    // The thread that creates the others (render threads, live wallpapers, helpers), made now,
+    // before the GPU's driver or the video decoder load: a thread created on this one while a
+    // library loads waits for the whole load (`kestrel_scene::starter`).
+    kestrel_scene::starter::prepare();
     // On the GPU unless the config says not (each process: the shell, the lock, the prompt).
     kestrel_scene::gpu::set_enabled(crate::config::load().gpu);
     // The compositor's globals bound (and the GPU started) now, off this thread, not when the
@@ -35,16 +45,23 @@ pub(crate) fn priority<M: Send + 'static>(gpu_now: bool) -> kestrel_runtime::Tas
     kestrel_runtime::Task::future(crate::services::rtkit::serve()).discard()
 }
 
-/// The scene gets the shell's fonts (once): its typeface and the icon font.
+const INTER_REGULAR: &[u8] = include_bytes!("../../assets/fonts/kestrel-Inter-Regular.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/kestrel-Inter-SemiBold.ttf");
+const INTER_DISPLAY_REGULAR: &[u8] =
+    include_bytes!("../../assets/fonts/kestrel-InterDisplay-Regular.ttf");
+const INTER_DISPLAY_SEMIBOLD: &[u8] =
+    include_bytes!("../../assets/fonts/kestrel-InterDisplay-SemiBold.ttf");
+
+/// The scene gets the shell's fonts (once): its typefaces and the icon font.
 pub(crate) fn fonts() {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
         let fonts = [
-            crate::theme::RUBIK_MEDIUM,
-            crate::theme::RUBIK_SEMIBOLD,
-            crate::theme::RUBIK_BOLD,
+            INTER_REGULAR,
+            INTER_SEMIBOLD,
+            INTER_DISPLAY_REGULAR,
+            INTER_DISPLAY_SEMIBOLD,
             crate::ui::icon::BYTES,
-            crate::theme::CLOCK_FONT,
         ];
         kestrel_scene::text::set_coverage(crate::look::coverage);
         // fontconfig read (its config and cache) on a thread of its own now, not by the first
@@ -54,8 +71,19 @@ pub(crate) fn fonts() {
             .spawn(|| {
                 let _ = fontconfig::Fontconfig::new();
             });
-        kestrel_scene::text::register_fonts(&fonts, crate::theme::FONT_NAME);
+        // The text face is the family every run without one of its own is set in
+        // (`theme::text::Face::Text`).
+        kestrel_scene::text::register_fonts(&fonts, crate::theme::text::TEXT_FAMILY);
     });
+}
+
+/// What a view's handlers sent, as the shell takes it: each the surfaces' own message
+/// (`app::Message::Panel`, which the shell maps to its own where a surface asks it).
+pub(crate) fn asked(out: crate::ui::core::Outbox) -> Vec<crate::app::Message> {
+    out.messages
+        .into_iter()
+        .map(crate::app::Message::Panel)
+        .collect()
 }
 
 mod bars;
@@ -63,34 +91,17 @@ mod input;
 mod live;
 mod panels;
 
-/// The key of what a card adds under the row it grew from (the island's card): it fades as the
-/// card heads back (`panels::PanelView::retarget_into`).
-pub const CARD_BODY: &str = "card-body";
 mod stills;
 mod vis;
 mod windows;
 
-pub use bars::Bars;
+pub use crate::shell::surface::{Card, Lift, Still};
+pub use bars::{Bars, Chrome};
 use input::ui_input;
 pub use live::{Lives, Want};
-pub use panels::{Morph, Panels, Shown};
+pub use panels::{Panels, Shown};
 pub use stills::Stills;
 pub use windows::Windows;
-
-/// A picture for a layer: `rgba` (straight alpha, `w` × `h`) premultiplied, as tiny-skia
-/// draws it.
-pub fn pixmap(w: u32, h: u32, mut rgba: Vec<u8>) -> Option<Arc<Pixmap>> {
-    for px in rgba.as_chunks_mut::<4>().0 {
-        let a = u16::from(px[3]);
-        if a < 255 {
-            for c in &mut px[..3] {
-                *c = ((u16::from(*c) * a + 127) / 255) as u8;
-            }
-        }
-    }
-    let size = kestrel_scene::tiny_skia::IntSize::from_wh(w, h)?;
-    Pixmap::from_vec(rgba, size).map(Arc::new)
-}
 
 /// A key the core view does not use, for the panel's own key handler on surface `id`.
 fn to_panel(
@@ -112,6 +123,12 @@ fn panel_key(k: kestrel_runtime::keyboard::key::Named, shift: bool) -> Option<cr
     use crate::panels::Key;
     use kestrel_runtime::keyboard::key::Named as N;
     Some(match k {
+        // Shift held: rows marked on the way (`panels::Key::Mark`).
+        N::ArrowUp if shift => Key::Mark(-1),
+        N::ArrowDown if shift => Key::Mark(1),
+        // Shift held: what the keys chose moved that way (`panels::Key::Move`).
+        N::ArrowLeft if shift => Key::Move(-1),
+        N::ArrowRight if shift => Key::Move(1),
         N::ArrowUp => Key::Up,
         N::ArrowDown => Key::Down,
         N::ArrowLeft => Key::Left,
@@ -139,14 +156,22 @@ fn panel_key(k: kestrel_runtime::keyboard::key::Named, shift: bool) -> Option<cr
 const SCROLL_LINE: f32 = 60.0;
 const SCROLL_PAGE: f32 = 320.0;
 
-/// A render thread ended: what it allocated in small pieces (its font system, glyphs, shaped
-/// text) is free but stays resident in the allocator's arena; it is handed back to the system
-/// (measured: without this the shell held ~80 MB more after 45 panel opens, 2026-11-21).
+/// A render thread let go of its surface: what it allocated in small pieces for it (its scene,
+/// glyphs, shaped text; its font system too if the thread ended) is free but stays resident in
+/// the allocator's arena; it is handed back to the system (measured: without this the shell held ~80 MB more after 45 panel opens, 2026-11-21).
 pub(crate) fn trim() {
     // SAFETY: malloc_trim only returns free memory to the system.
     unsafe {
         libc::malloc_trim(0);
     }
+}
+
+/// `trim` on a thread of its own, for the UI thread: `malloc_trim` walks every arena under
+/// its lock and `madvise`s each free run, milliseconds with a large heap and more under
+/// memory pressure (when it is asked for), which the UI thread spent in its update. The thread
+/// is created by the starter (`kestrel_scene::starter`), not by the caller.
+pub(crate) fn trim_off_thread() {
+    drop(kestrel_scene::starter::start("kestrel-trim", trim));
 }
 
 /// Whether a surface whose render thread ended on its own (`Client::alive`: a panic while
@@ -156,12 +181,87 @@ pub(crate) fn trim() {
 /// each kind of surface (`what`): a thread that panics on every frame would otherwise be
 /// restarted at every update; past that it stays as it last showed, and says so once.
 fn revive(what: &'static str, client: &Client) -> bool {
-    !client.alive() && may_restart(what)
+    !client.alive() && may_restart(what, "its render thread ended")
 }
 
-/// Whether a surface of kind `what` whose thread ended may be started again now (`revive`'s
-/// limit: `MAX` times a minute per kind).
-fn may_restart(what: &'static str) -> bool {
+/// Why a surface's view did not start.
+enum NotStarted {
+    /// The compositor has not configured it yet: asked again at the next sync.
+    Waiting,
+    /// Taking it over or starting its render thread failed: why.
+    Failed(String),
+}
+
+/// Takes surface `id` over (drawing with blur behind) and starts its render thread: the client,
+/// the thread and the surface's size. `what` names it in the watchdog's log
+/// (`kestrel_scene::stuck`).
+fn take_over(what: &str, id: SurfaceId) -> Result<(Client, RenderThread, (u32, u32)), NotStarted> {
+    fonts();
+    let h = kestrel_runtime::hand_over(id).ok_or(NotStarted::Waiting)?;
+    let (w, ht) = h.size;
+    let mut target = Target::new(&h.conn, h.surface, w, ht)
+        .map_err(|e| NotStarted::Failed(format!("surface not taken over: {e}")))?
+        .leased(h.lease)
+        .with_blur();
+    // A layer surface is placed by its render thread, with the frame drawn for the place
+    // (`kestrel_scene::Place`).
+    if let Some(p) = h.placer {
+        target = target.placed(Box::new(move |at: kestrel_scene::Place| {
+            p.place(at.size, at.margin);
+        }));
+    }
+    let (clock, sink) = target.split();
+    let (client, thread) = kestrel_scene::spawn(w, ht, clock, sink)
+        .map_err(|e| NotStarted::Failed(format!("render thread not started: {e}")))?;
+    client.set_name(format!("{what} ({w}x{ht})"));
+    // Its keyboard or input region changed reaches the screen with a commit from its thread at
+    // once (`kestrel_runtime::set_committer`).
+    kestrel_runtime::set_committer(id, client.committer());
+    Ok((client, thread, h.size))
+}
+
+/// A host's surfaces whose start failed (`NotStarted::Failed`). Each failure is said once
+/// through `guard`, and the surface is tried again only within `may_restart`'s limit: before,
+/// "not configured yet" and a real failure were one `None`, so a failure was tried and logged
+/// at every sync, many times a second, while the surface stayed blank unsaid (QA 2026-12-05).
+#[derive(Default)]
+pub(crate) struct Starts(std::collections::HashSet<SurfaceId>);
+
+impl Starts {
+    /// Surface `id`'s view from `start`, unless an earlier failure has used up its kind's
+    /// tries for now.
+    fn start<V>(
+        &mut self,
+        what: &'static str,
+        id: SurfaceId,
+        start: impl FnOnce() -> Result<V, NotStarted>,
+    ) -> Option<V> {
+        if self.0.contains(&id) && !may_restart(what, "it could not start") {
+            return None;
+        }
+        match start() {
+            Ok(v) => {
+                self.0.remove(&id);
+                Some(v)
+            }
+            Err(NotStarted::Waiting) => None,
+            Err(NotStarted::Failed(why)) => {
+                crate::guard::not_started(format!("The {what}: {why}"));
+                self.0.insert(id);
+                None
+            }
+        }
+    }
+
+    /// Forgets surfaces that are gone.
+    fn keep(&mut self, live: impl Fn(SurfaceId) -> bool) {
+        self.0.retain(|id| live(*id));
+    }
+}
+
+/// Whether a surface of kind `what` that ended or could not start (`why`) may be started
+/// again now (`revive`'s limit: `MAX` times a minute per kind).
+fn may_restart(what: &'static str, why: &str) -> bool {
     use std::time::{Duration, Instant};
     const MAX: usize = 5;
     const WITHIN: Duration = Duration::from_secs(60);
@@ -180,12 +280,17 @@ fn may_restart(what: &'static str) -> bool {
             }
             new
         }) {
-            log::error!("{what}: its render thread keeps ending; not started again for now");
+            log::error!("{what}: {why} again and again; not started again for now");
         }
         return false;
     }
     r.push((what, now));
-    log::warn!("{what}: its render thread ended; the surface is started again");
+    // The budget refilled: a later give-up is said again (once it was said only the first
+    // time in a session: QA 2026-12-05).
+    if let Ok(mut g) = GAVE_UP.lock() {
+        g.retain(|w| *w != what);
+    }
+    log::warn!("{what}: {why}; the surface is started again");
     true
 }
 
@@ -206,10 +311,4 @@ pub(crate) fn headless(w: u32, h: u32) -> (Client, RenderThread) {
     }
     fonts();
     kestrel_scene::spawn(w, h, Now, Nowhere).expect("a headless render thread")
-}
-
-fn spring(token: (f32, f32)) -> Option<kestrel_scene::Motion> {
-    crate::motion::tuning()
-        .spring(token)
-        .map(kestrel_scene::Motion::spring)
 }

@@ -1,6 +1,6 @@
 //! Installed applications from `.desktop` files, and launching them through Hyprland.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +19,8 @@ pub struct App {
     pub mime: String,
     /// Its own actions ("New Private Window"), in the order its `Actions=` key lists them.
     pub actions: Vec<AppAction>,
+    /// What kind of app it is (`Categories=`: "Network;InstantMessaging;"), as the entry says.
+    pub categories: String,
 }
 
 /// One of an app's own actions: a `[Desktop Action <id>]` group its entry lists.
@@ -121,6 +123,7 @@ fn parse_text(text: &str, id: String) -> Option<App> {
         wm_class: f.get("StartupWMClass").unwrap_or(&"").to_string(),
         mime: f.get("MimeType").unwrap_or(&"").to_string(),
         actions,
+        categories: f.get("Categories").unwrap_or(&"").to_string(),
     })
 }
 
@@ -172,14 +175,15 @@ pub fn load() -> Vec<App> {
 }
 
 /// (name, icon) of a desktop entry, by window class (lowercased).
-type Entries = HashMap<String, (String, String)>;
+/// An entry as a window class finds it: its name, its icon and its `Categories=`.
+type Entries = HashMap<String, (String, String, String)>;
 
 /// Every visible entry by the window classes it may be matched by: its StartupWMClass, its
 /// desktop file name (also its last dotted part), and its shown name last.
 fn by_class(apps: Vec<App>) -> Entries {
     let mut m = HashMap::new();
     for a in apps {
-        let v = (a.name.clone(), a.icon.clone());
+        let v = (a.name.clone(), a.icon.clone(), a.categories.clone());
         let id = a.id.trim_end_matches(".desktop").to_lowercase();
         // org.kde.dolphin -> dolphin, too.
         if let Some(last) = id.rsplit('.').next() {
@@ -205,15 +209,83 @@ static READ: crate::stale::Stamp = crate::stale::Stamp::new();
 /// ones are in (they read all of them again in whichever caller noticed first, which could be
 /// the bar's view).
 fn reread() {
-    let fresh = by_class(load());
+    let apps = load();
+    let fresh = by_class(apps.clone());
+    *INSTALLED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(apps);
     *ENTRIES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh);
 }
 
-/// (name, icon) of the desktop entry a window class belongs to: matched against each entry's
-/// StartupWMClass, then its desktop file name (also its last dotted part).
-fn entry_for_class(class: &str) -> Option<(String, String)> {
+/// Every visible app (`load`), as last read: read once, then again on the watching thread
+/// when an applications folder changes (`crate::stale`, which then says so through
+/// `stale::rebuilt`). What the launcher lists: kept current before it opens, so opening it
+/// reads nothing (it read every desktop file and stat'ed every program on PATH at each open,
+/// on threads competing with its first frame).
+static INSTALLED: std::sync::Mutex<Option<Vec<App>>> = std::sync::Mutex::new(None);
+
+/// The installed apps (`INSTALLED`). Blocking the first time only: for a background thread.
+pub fn installed() -> Vec<App> {
+    READ.check(watched, reread);
+    let mut apps = INSTALLED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    apps.get_or_insert_with(load).clone()
+}
+
+/// The programs on PATH, by name, as last read: read once, then again on the watching thread
+/// when a PATH folder changes (a package installed or removed), as `installed`.
+static PROGRAMS: std::sync::Mutex<Option<std::sync::Arc<HashSet<String>>>> =
+    std::sync::Mutex::new(None);
+static PROGRAMS_READ: crate::stale::Stamp = crate::stale::Stamp::new();
+
+/// The programs on PATH (`PROGRAMS`). Blocking the first time only: for a background thread.
+pub fn programs() -> std::sync::Arc<HashSet<String>> {
+    PROGRAMS_READ.check(path_dirs, || {
+        let fresh = std::sync::Arc::new(read_programs());
+        *PROGRAMS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh);
+    });
+    let mut p = PROGRAMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    p.get_or_insert_with(|| std::sync::Arc::new(read_programs()))
+        .clone()
+}
+
+/// The folders on PATH.
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default()
+}
+
+/// Every executable file on PATH, by name: a stat per entry, followed through links (/usr/bin
+/// holds many), as a shell's lookup does.
+fn read_programs() -> HashSet<String> {
+    let mut seen = HashSet::new();
+    path_dirs()
+        .into_iter()
+        // A folder named twice in PATH is read once.
+        .filter(|d| seen.insert(d.clone()))
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|rd| rd.flatten())
+        .filter(|e| {
+            std::fs::metadata(e.path()).is_ok_and(|m| {
+                m.is_file()
+                    && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+            })
+        })
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect()
+}
+
+/// (name, icon, categories) of the desktop entry a window class belongs to: matched against
+/// each entry's StartupWMClass, then its desktop file name (also its last dotted part).
+fn entry_for_class(class: &str) -> Option<(String, String, String)> {
     READ.check(watched, reread);
     let mut entries = ENTRIES
         .lock()
@@ -239,17 +311,31 @@ fn watched() -> Vec<PathBuf> {
     out
 }
 
-/// Icon name for a window class (the class itself when no entry matches).
-pub fn icon_for_class(class: &str) -> String {
-    entry_for_class(class).map_or_else(|| class.to_lowercase(), |(_, icon)| icon)
+/// The icon name of the app a window class belongs to: its desktop entry's `Icon`. `None`
+/// when no entry matches (the class lowercased was used as an icon name, a guess that could
+/// pick an unrelated theme icon): the caller draws the kit's no-icon state.
+pub fn icon_for_class(class: &str) -> Option<String> {
+    entry_for_class(class)
+        .map(|(_, icon, _)| icon)
+        .filter(|i| !i.is_empty())
 }
 
-/// The human name of the app a window belongs to. Falls back to the class itself.
+/// What kind of app a window class (or a desktop entry's id) belongs to: its entry's
+/// `Categories=` ("Network;InstantMessaging;"), empty when no entry matches or it says none.
+pub fn categories_for_class(class: &str) -> String {
+    entry_for_class(class)
+        .map(|(_, _, c)| c)
+        .unwrap_or_default()
+}
+
+/// The human name of the app a window belongs to. Without a desktop entry it is the class
+/// itself, its last reverse-DNS word capitalised: a label, and the class is the window's real
+/// name (as GNOME's and KDE's task lists show it), not a stand-in for a failed read.
 pub fn name_for_class(class: &str) -> String {
     if class.is_empty() {
         return String::new();
     }
-    if let Some((n, _)) = entry_for_class(class) {
+    if let Some((n, _, _)) = entry_for_class(class) {
         return n;
     }
     // Fallback: "org.gnome.Nautilus" -> "Nautilus", "kitty" -> "Kitty".
@@ -266,16 +352,16 @@ pub fn name_for_class(class: &str) -> String {
 }
 
 /// The Exec line without field codes.
-pub fn command_line(app: &App) -> String {
+pub fn command_line(app: &App) -> Result<String, String> {
     exec_line(&app.exec, app.terminal)
 }
 
 /// One of the app's own actions' Exec line, the same way (in a terminal when the app is).
-pub fn action_line(app: &App, action: &AppAction) -> String {
+pub fn action_line(app: &App, action: &AppAction) -> Result<String, String> {
     exec_line(&action.exec, app.terminal)
 }
 
-fn exec_line(exec: &str, terminal: bool) -> String {
+fn exec_line(exec: &str, terminal: bool) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = exec.chars().peekable();
     while let Some(c) = chars.next() {
@@ -287,82 +373,128 @@ fn exec_line(exec: &str, terminal: bool) -> String {
             out.push(c);
         }
     }
-    let cmd = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Kept as written (the shell splits it; collapsing spaces changed quoted arguments), only
+    // the ends trimmed where a field code went.
+    let cmd = out.trim().to_string();
     if terminal {
-        format!("kitty -e {cmd}")
+        // The default terminal, as every other terminal command (it was always kitty).
+        crate::defaults::in_terminal(&cmd, None)
     } else {
-        cmd
+        Ok(cmd)
     }
 }
 
-/// Fuzzy score of `query` against `text` (higher is better); None if not all characters match
-/// in order.
+/// `text`'s characters lowercased one for one (a letter whose lowercase is longer, 'İ', keeps
+/// its first: an index into one is an index into the other), and where each word starts: the
+/// first character, one after a character that is no letter or digit, a capital after a small
+/// letter ("EasyEffects", "openJDK").
+fn folded(text: &str) -> (Vec<char>, Vec<bool>) {
+    let raw: Vec<char> = text.chars().collect();
+    let low = raw
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let starts = (0..raw.len())
+        .map(|i| {
+            i == 0
+                || !raw[i - 1].is_alphanumeric()
+                || (raw[i].is_uppercase() && raw[i - 1].is_lowercase())
+        })
+        .collect();
+    (low, starts)
+}
+
+fn lower(query: &str) -> Vec<char> {
+    query
+        .chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect()
+}
+
+/// Where `q` is found in `t`, each place.
+fn places(t: &[char], q: &[char]) -> impl Iterator<Item = usize> {
+    (0..=t.len().saturating_sub(q.len()))
+        .filter(move |&i| q.len() <= t.len() && t[i..i + q.len()] == *q)
+}
+
+/// How well `query` finds a name (higher is better), word starts first, as Spotlight and Alfred
+/// match the starts of words and fzf ranks a match on a word's edge over one inside it: the
+/// name's start, then the query at a word's start, then its letters in runs that each start a
+/// word ("vsc" and "vscode" for Visual Studio Code); far below every word start, the query
+/// inside a word. Letters scattered inside words are no match ("ki" found Blender through
+/// "tracking", 2026-12-15 audit gap 10).
 pub fn score(query: &str, text: &str) -> Option<i32> {
-    let q: Vec<char> = query.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let q = lower(query);
     if q.is_empty() {
         return Some(0);
     }
-    let tl = text.to_lowercase();
-    let ql = query.to_lowercase();
-    if tl.starts_with(&ql) {
-        return Some(1000 - t.len() as i32);
-    }
-    if let Some(i) = tl.find(&ql) {
-        // Word starts beat middles.
-        // The character before, read in the same (lowercased) text the match was found in:
-        // lowercasing can change the length ('İ' is two characters), so an index into the
-        // original could miss or overrun.
-        let word = !tl[..i]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-        return Some(if word { 800 } else { 600 } - i as i32);
-    }
-    let mut score = 0;
-    let mut ti = 0;
-    let mut last = None;
-    for qc in q {
-        let mut found = false;
-        while ti < t.len() {
-            if t[ti] == qc {
-                score += if last == Some(ti.wrapping_sub(1)) {
-                    8
-                } else {
-                    2
-                };
-                if ti == 0 || !t[ti - 1].is_alphanumeric() {
-                    score += 6;
-                }
-                last = Some(ti);
-                ti += 1;
-                found = true;
-                break;
-            }
-            ti += 1;
+    let (t, starts) = folded(text);
+    let mut inside = None;
+    for i in places(&t, &q) {
+        if i == 0 {
+            return Some(1000 - t.len() as i32);
         }
-        if !found {
-            return None;
+        if starts[i] {
+            return Some(800 - i as i32);
         }
+        inside.get_or_insert(i);
     }
-    Some(score)
+    if let Some(runs) = word_runs(&t, &starts, &q) {
+        return Some(500 - 10 * runs as i32 - t.len() as i32 / 4);
+    }
+    inside.map(|i| 200 - i.min(150) as i32)
 }
 
-/// Like `score`, but the text must contain `query` as typed (no letters picked out one by one):
-/// for descriptions and keyword lists, where a scattered match finds nearly anything ("zzqx"
-/// matched Xarchiver through its list of archive formats).
-pub fn score_contains(query: &str, text: &str) -> Option<i32> {
-    let (tl, ql) = (text.to_lowercase(), query.to_lowercase());
-    if ql.is_empty() {
+/// `q`'s letters in `t` as runs that each begin a word, how many runs (None: they are not).
+/// Each letter goes on the run it is in when it can, else starts the next word that begins with
+/// it.
+fn word_runs(t: &[char], starts: &[bool], q: &[char]) -> Option<usize> {
+    let mut at: Option<usize> = None;
+    let mut runs = 0;
+    for &c in q {
+        let next = at.map_or(0, |a| a + 1);
+        if at.is_some() && t.get(next) == Some(&c) {
+            at = Some(next);
+            continue;
+        }
+        let j = (next..t.len()).find(|&j| starts[j] && t[j] == c)?;
+        at = Some(j);
+        runs += 1;
+    }
+    Some(runs)
+}
+
+/// The query as typed at a word's start in `text` (never letters picked out, never inside a
+/// word): for keywords, generic names and everyday words, where a match inside a word finds
+/// nearly anything ("zzqx" matched Xarchiver through its list of archive formats).
+pub fn score_word(query: &str, text: &str) -> Option<i32> {
+    let q = lower(query);
+    if q.is_empty() {
         return Some(0);
     }
-    let i = tl.find(&ql)?;
-    let word = i == 0
-        || !tl[..i]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-    Some(if word { 800 } else { 600 } - i.min(400) as i32)
+    let (t, starts) = folded(text);
+    places(&t, &q)
+        .find(|&i| starts[i])
+        .map(|i| 800 - i.min(400) as i32)
+}
+
+/// The query as typed anywhere in `text`, a word's start first and far over a place inside a
+/// word: for titles and file names, where what is typed may sit inside a word ("git" in
+/// "digit-ocr").
+pub fn score_contains(query: &str, text: &str) -> Option<i32> {
+    let q = lower(query);
+    if q.is_empty() {
+        return Some(0);
+    }
+    let (t, starts) = folded(text);
+    let mut inside = None;
+    for i in places(&t, &q) {
+        if starts[i] {
+            return Some(800 - i.min(400) as i32);
+        }
+        inside.get_or_insert(i);
+    }
+    inside.map(|i| 200 - i.min(150) as i32)
 }
 
 #[cfg(test)]
@@ -376,6 +508,26 @@ mod tests {
     }
 
     use super::*;
+
+    /// Word starts first: the name's start, a word's start, letters that start words; inside a
+    /// word far below; scattered letters inside words never.
+    #[test]
+    fn matches_are_ranked_by_word_starts() {
+        let s = |q, t| score(q, t);
+        assert!(s("ki", "kitty") > s("ki", "Snapshot Kit"));
+        assert!(s("ki", "Snapshot Kit") > s("ki", "Picking"));
+        assert!(s("vsc", "Visual Studio Code").is_some());
+        assert!(s("vscode", "Visual Studio Code").is_some());
+        assert!(s("vsc", "Visual Studio Code") > s("vsc", "Ravscope"));
+        assert!(s("ee", "EasyEffects").is_some(), "camelCase starts a word");
+        assert_eq!(s("ki", "Blender"), None);
+        assert_eq!(s("bnr", "Blender"), None, "letters scattered inside a word");
+        // Keywords: at a word's start only ("ki" is no keyword match in "tracking").
+        assert_eq!(score_word("ki", "3d;tracking;render"), None);
+        assert!(score_word("track", "3d;tracking;render").is_some());
+        assert!(score_contains("git", "gitops-infra") > score_contains("git", "digit-ocr"));
+        assert!(score_contains("git", "digit-ocr").is_some());
+    }
 
     #[test]
     fn an_apps_own_actions_are_read_in_the_order_it_lists_them() {
@@ -395,18 +547,17 @@ mod tests {
         assert_eq!(names, ["New Private Window", "New Window"]);
         assert_eq!(app.actions[0].icon, "private");
         assert_eq!(
-            action_line(&app, &app.actions[0]),
-            "firefox --private-window"
+            action_line(&app, &app.actions[0]).as_deref(),
+            Ok("firefox --private-window")
         );
     }
 
     #[test]
     fn keyword_lists_need_the_text_as_typed() {
         let formats = "archive;zip;compression;bzip2;7z;tar;lzop;zpaq;rar;xz";
-        assert!(
-            score("zzqx", formats).is_some(),
-            "the scattered match is what went wrong"
-        );
+        // Letters scattered inside words were what went wrong: no match even for a name.
+        assert!(score("zzqx", formats).is_none());
+        assert!(score_word("zzqx", formats).is_none());
         assert!(score_contains("zzqx", formats).is_none());
         assert!(score_contains("zip", formats).is_some());
         assert!(score_contains("comp", formats) > score_contains("press", formats));

@@ -214,7 +214,8 @@ pub async fn rename(name: String) -> Result<(), String> {
     if host.is_empty() || host.len() > 63 {
         return Err("Use letters and numbers".into());
     }
-    let c = zbus::Connection::system()
+    // polkit may ask for the password first: the kept connection for such calls.
+    let c = crate::dbus::system_asking()
         .await
         .map_err(|e| e.to_string())?;
     let p = crate::dbus::proxy(
@@ -231,10 +232,14 @@ pub async fn rename(name: String) -> Result<(), String> {
             log::warn!("rename {host}: {e}");
             "Could not rename the computer".to_string()
         })?;
-    let _ = p
-        .call::<_, _, ()>("SetPrettyHostname", &(name.as_str(), true))
-        .await;
-    Ok(())
+    // The name shown (with its spaces and capitals) is half of the rename: its failure is
+    // said, not thrown away.
+    p.call::<_, _, ()>("SetPrettyHostname", &(name.as_str(), true))
+        .await
+        .map_err(|e| {
+            log::error!("rename {name}: {e}");
+            "Renamed, but its display name was not set".to_string()
+        })
 }
 
 /// The user: login name, full name, whether an administrator (in wheel).

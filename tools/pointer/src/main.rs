@@ -1,4 +1,4 @@
-//! rig-pointer move X Y | click X Y [right|middle] | drag X1 Y1 X2 Y2 | hold X1 Y1 X2 Y2 MS | sweep X1 Y1 X2 Y2 N MS | scroll X Y LINES
+//! rig-pointer move X Y | click X Y [right|middle] | drag X1 Y1 X2 Y2 | hold X1 Y1 X2 Y2 MS | sweep X1 Y1 X2 Y2 N MS | glide X1 Y1 X2 Y2 MS | scroll X Y LINES
 //! Drives a virtual pointer on the compositor in WAYLAND_DISPLAY (the test rig).
 
 use wayland_client::protocol::{wl_registry, wl_seat};
@@ -87,6 +87,31 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(ms));
             }
         }
+        "glide" => {
+            // A hand's movement from X1 Y1 to X2 Y2 over MS: eased in and out (smoothstep's
+            // cubic: slow start, quick middle, settling end) along a slight arc (a quadratic
+            // Bézier whose control point sits off the straight line by 8 % of its length), at
+            // 120 updates a second (for showcase recordings).
+            let (x1, y1, x2, y2) = (num(1) as f64, num(2) as f64, num(3) as f64, num(4) as f64);
+            let ms = f64::from(num(5).max(1));
+            let (dx, dy) = (x2 - x1, y2 - y1);
+            let (cx, cy) = ((x1 + x2) / 2.0 - dy * 0.08, (y1 + y2) / 2.0 + dx * 0.08);
+            let steps = ((ms / 1000.0) * 120.0).ceil().max(1.0) as u32;
+            let start = std::time::Instant::now();
+            for i in 0..=steps {
+                let k = f64::from(i) / f64::from(steps);
+                let e = k * k * (3.0 - 2.0 * k);
+                let u = 1.0 - e;
+                let x = u * u * x1 + 2.0 * u * e * cx + e * e * x2;
+                let y = u * u * y1 + 2.0 * u * e * cy + e * e * y2;
+                mv(x.round().clamp(0.0, 1919.0) as u32, y.round().clamp(0.0, 1079.0) as u32);
+                conn.flush().ok();
+                let due = std::time::Duration::from_secs_f64(ms / 1000.0 * k);
+                if let Some(wait) = due.checked_sub(start.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+            }
+        }
         "scroll" => {
             mv(num(1), num(2));
             let lines: f64 = a[3].parse().unwrap();
@@ -112,7 +137,7 @@ fn main() {
             p.axis_stop(t(), Axis::VerticalScroll);
             p.frame();
         }
-        _ => eprintln!("rig-pointer move X Y | click X Y [right|middle] | drag X1 Y1 X2 Y2 | hold X1 Y1 X2 Y2 MS | sweep X1 Y1 X2 Y2 N MS | scroll X Y LINES | fingers X Y PX N"),
+        _ => eprintln!("rig-pointer move X Y | click X Y [right|middle] | drag X1 Y1 X2 Y2 | hold X1 Y1 X2 Y2 MS | sweep X1 Y1 X2 Y2 N MS | glide X1 Y1 X2 Y2 MS | scroll X Y LINES | fingers X Y PX N"),
     }
     q.roundtrip(&mut S).ok();
     std::thread::sleep(std::time::Duration::from_millis(50));

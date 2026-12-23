@@ -2,7 +2,7 @@
 # kestrel test rig: runs kestrel inside a nested Hyprland on a hidden workspace
 # (special:rig) with a headless 1920x1080 output, so nothing touches the real desktop.
 # kestrel gets its own HOME and its own D-Bus session (it must not take over the desktop's
-# notification service); system services (NetworkManager, BlueZ, UPower) are shared.
+# notification service); system services (NetworkManager, BlueZ, UPower) are seen READ-ONLY (sysbus_proxy).
 #
 #   tools/rig/rig.sh start          start the nested compositor
 #   tools/rig/rig.sh run            (re)start kestrel in it
@@ -12,11 +12,14 @@
 #   tools/rig/rig.sh type TEXT|-k KEY   type into the focused surface (wtype)
 #   tools/rig/rig.sh msg ARGS       send an IPC command to the rig's kestrel
 #   tools/rig/rig.sh prompt WHICH   the prompt process (`kestrel prompt`, devtools build) asking a
-#                                   made-up question: password|password-wrong|wifi|wifi-wrong|pair-*
+#                                   made-up question: password|password-wrong|wifi|wifi-wrong|pair-*;
+#                                   approve: no question, only agent approvals on the rig's own
+#                                   socket ($WORK/prompt.sock, KESTREL_PROMPT_SOCKET)
 #   tools/rig/rig.sh lock           the lock screen (`kestrel lock`) in the nested compositor; in a
 #                                   devtools build it takes the password "kestrel", not PAM
 #                                   (KESTREL_LOCK_PAM=1 for the real check). docs/LOCK.md
 #   tools/rig/rig.sh bus CMD...     run CMD on the rig's private session bus
+#   tools/rig/rig.sh app CMD...     start a program inside the rig (its display, HOME and buses)
 #   tools/rig/rig.sh bench          measure a fresh kestrel idle and under CPU load (RUNS=3 runs,
 #                                   WINDOW=60 s each); table on screen, dated lines in bench.tsv
 #   tools/rig/rig.sh stop
@@ -26,6 +29,10 @@ WORK=${WORK:-$HOME/.cache/kestrel-rig}
 BIN=${BIN:-$HERE/../../target/release/kestrel}
 mkdir -p "$WORK/home/.config/kestrel"
 
+# The rig's compositor and shell take the CPU only when the desktop leaves it (SCHED_IDLE, as
+# every background build here): a sweep opening a panel a second stuttered the live desktop
+# (2026-12-19). RIG_FULL_SPEED=1 for timings (`bench`, KESTREL_TRACE latencies).
+IDLE=$([ -n "${RIG_FULL_SPEED:-}" ] || echo "chrt --idle 0")
 sig() { cat "$WORK/sig"; }
 display() { cat "$WORK/display"; }
 # Never the desktop's own compositor: a wrong signature once put a headless output on the
@@ -43,11 +50,76 @@ nested() {
 # desktop's kestrel happened to be listed after the rig's.)
 rig_kestrels() {
     for p in $(pgrep -x kestrel || true); do
-        if tr '\0' '\n' </proc/"$p"/environ 2>/dev/null | grep -q "^HOME=$WORK/home$"; then echo "$p"; fi
+        # (2> first: redirections apply in order, and the lock's and the prompts' environ is
+        # root's to read, PR_SET_DUMPABLE 0, so the `<` failed before 2> was in place.)
+        if tr '\0' '\n' 2>/dev/null </proc/"$p"/environ | grep -q "^HOME=$WORK/home$"; then echo "$p"; fi
     done
 }
 kill_kestrel() {
     for p in $(rig_kestrels); do kill "$p"; done
+}
+# The rig's own session bus, with the services that keep state in the shared runtime folder
+# ($XDG_RUNTIME_DIR, the desktop's: the rig shares it for PipeWire) refused: started on the
+# rig's bus they take the desktop's mount or socket there. The rig's portal started its own
+# document portal, which took /run/user/1000/doc, and the desktop's exited (status 21: "flatpak
+# document portal service failed", a notice 2026-12-19). gvfs mounts $XDG_RUNTIME_DIR/gvfs,
+# the accessibility bus keeps its socket in it, dconf its change flag. A directory listed
+# before the standard ones wins for a name (dbus-daemon(1), <servicedir>).
+session_conf() {
+    local d="$WORK/dbus"
+    mkdir -p "$d/services"
+    for name in org.freedesktop.portal.Documents org.gtk.vfs.Daemon org.a11y.Bus ca.desrt.dconf; do
+        printf '[D-BUS Service]\nName=%s\nExec=/bin/false\n' "$name" >"$d/services/$name.service"
+    done
+    cat >"$d/session.conf" <<CONF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <servicedir>$d/services</servicedir>
+  <include>/usr/share/dbus-1/session.conf</include>
+</busconfig>
+CONF
+    echo "$d/session.conf"
+}
+# The system bus as the rig sees it: READ-ONLY. The rig shows the machine's real Wi-Fi,
+# Bluetooth, battery and sessions, but nothing in it can change them: a click on the Desk's
+# Bluetooth tile in the rig turned the real adapter off and dropped the connected AirPods (2026-12-14).
+# xdg-dbus-proxy (from flatpak) passes signals and the read calls below; every other call is
+# refused by the bus itself, so no rig run can switch a radio, a profile, a unit or power.
+SYSBUS="$WORK/system-bus.sock"
+READS=(
+    org.freedesktop.DBus.Properties.Get org.freedesktop.DBus.Properties.GetAll
+    org.freedesktop.DBus.ObjectManager.GetManagedObjects
+    org.freedesktop.DBus.Introspectable.Introspect 'org.freedesktop.DBus.Peer.*'
+    org.freedesktop.NetworkManager.GetDevices org.freedesktop.NetworkManager.GetAllDevices
+    org.freedesktop.NetworkManager.Settings.ListConnections
+    org.freedesktop.NetworkManager.Settings.Connection.GetSettings
+    org.freedesktop.NetworkManager.Device.Wireless.GetAllAccessPoints
+    org.freedesktop.systemd1.Manager.ListUnitsFiltered org.freedesktop.systemd1.Manager.Subscribe
+    org.freedesktop.systemd1.Manager.GetUnit org.freedesktop.systemd1.Manager.LoadUnit
+    org.freedesktop.login1.Manager.GetSession org.freedesktop.login1.Manager.ListInhibitors
+    org.freedesktop.login1.Manager.CanRebootToFirmwareSetup
+    org.freedesktop.login1.Manager.CanRebootToBootLoaderEntry
+    org.freedesktop.timedate1.ListTimezones org.freedesktop.UPower.GetCriticalAction
+    org.freedesktop.UPower.EnumerateDevices org.freedesktop.UPower.GetDisplayDevice
+    org.freedesktop.UPower.KbdBacklight.GetBrightness org.freedesktop.UPower.KbdBacklight.GetMaxBrightness
+    org.freedesktop.fwupd.GetUpgrades org.freedesktop.fwupd.GetDevices
+)
+sysbus_proxy() {
+    if [ -s "$WORK/sysbus.pid" ] && [ "$(cat /proc/"$(cat "$WORK/sysbus.pid")"/comm 2>/dev/null)" = xdg-dbus-proxy ]; then
+        return
+    fi
+    rm -f "$SYSBUS"
+    local args=(--filter) name rule
+    for name in 'org.freedesktop.*' org.bluez 'net.hadess.*' 'com.ubuntu.*'; do
+        args+=("--see=$name" "--broadcast=$name=*")
+        for rule in "${READS[@]}"; do args+=("--call=$name=$rule"); done
+    done
+    setsid xdg-dbus-proxy unix:path=/run/dbus/system_bus_socket "$SYSBUS" "${args[@]}" </dev/null >/dev/null 2>&1 &
+    echo $! >"$WORK/sysbus.pid"
+    for _ in $(seq 20); do [ -S "$SYSBUS" ] && return; sleep 0.1; done
+    echo "rig: the read-only system bus did not start" >&2
+    exit 1
 }
 # The Wayland sockets in the runtime dir (to find the one the nested compositor adds).
 wayland_sockets() {
@@ -167,7 +239,7 @@ start)
     # The rig's HOME, so what it starts (an app kestrel opens, a screenshot, a recording) uses
     # the rig's profile and folders: with the real HOME, a file opened in the rig became a tab
     # in the running Chromium (2026-11-16) and captures landed in the real Pictures.
-    HOME="$WORK/home" setsid Hyprland -c "$HERE/hyprland.lua" >"$WORK/hypr.log" 2>&1 </dev/null &
+    HOME="$WORK/home" setsid $IDLE Hyprland -c "$HERE/hyprland.lua" >"$WORK/hypr.log" 2>&1 </dev/null &
     pid=$!
     echo "$pid" >"$WORK/pid"
     # Its instance is the one whose lock file names its process (not simply the newest).
@@ -195,17 +267,21 @@ start)
     ;;
 run)
     kill_kestrel; sleep 0.3
+    sysbus_proxy
     env -i HOME="$WORK/home" PATH=/usr/bin:/usr/sbin XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+        DBUS_SYSTEM_BUS_ADDRESS="unix:path=$SYSBUS" \
         WAYLAND_DISPLAY="$(display)" HYPRLAND_INSTANCE_SIGNATURE="$(sig)" LANG=en_US.UTF-8 \
         RUST_LOG="${RUST_LOG:-kestrel=info}" KESTREL_SOCKET="$WORK/kestrel.sock" KESTREL_NO_AIRPODS=1 KESTREL_NO_BT_AGENT=1 ${KESTREL_TRACE:+KESTREL_TRACE=1} ${KESTREL_RENDER_THREAD:+KESTREL_RENDER_THREAD=$KESTREL_RENDER_THREAD} ${KESTREL_GPU_CHECK:+KESTREL_GPU_CHECK=1} ${WAYLAND_DEBUG:+WAYLAND_DEBUG=$WAYLAND_DEBUG} \
-        setsid dbus-run-session -- "$BIN" >"$WORK/kestrel.log" 2>&1 </dev/null &
+        setsid $IDLE dbus-run-session --config-file="$(session_conf)" -- "$BIN" >"$WORK/kestrel.log" 2>&1 </dev/null &
     sleep "${WAIT:-2}"
     tail -5 "$WORK/kestrel.log"
     ;;
 prompt) # the prompt process with a made-up question, no real agents (devtools builds)
+    sysbus_proxy
     env -i HOME="$WORK/home" PATH=/usr/bin:/usr/sbin XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+        DBUS_SYSTEM_BUS_ADDRESS="unix:path=$SYSBUS" \
         WAYLAND_DISPLAY="$(display)" LANG=en_US.UTF-8 RUST_LOG="${RUST_LOG:-kestrel=info}" \
-        KESTREL_PREVIEW="${2:?which question}" \
+        KESTREL_PREVIEW="${2:?which question}" KESTREL_PROMPT_SOCKET="$WORK/prompt.sock" \
         setsid "$BIN" prompt >"$WORK/prompt.log" 2>&1 </dev/null &
     sleep "${WAIT:-1}"
     tail -5 "$WORK/prompt.log"
@@ -222,13 +298,15 @@ lock) # the lock screen, locking only the nested compositor (never the desktop's
     [ -n "${KESTREL_LOCK_PAM:-}" ] && preview=
     # The rig's own session bus and Hyprland: without them its readers (music, layout) went to
     # the desktop's ($XDG_RUNTIME_DIR/bus).
-    pid=$(rig_kestrels | head -1)
+    pid=$(rig_kestrels | sed -n 1p)
     bus=$([ -n "$pid" ] && tr '\0' '\n' </proc/"$pid"/environ | grep ^DBUS_SESSION_BUS_ADDRESS= | cut -d= -f2-)
     if [ -z "$bus" ]; then
         echo "rig: no rig kestrel to take the private bus from (rig.sh run first)" >&2
         exit 1
     fi
+    sysbus_proxy
     env -i HOME="$WORK/home" PATH=/usr/bin:/usr/sbin XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+        DBUS_SYSTEM_BUS_ADDRESS="unix:path=$SYSBUS" \
         WAYLAND_DISPLAY="$d" KESTREL_SOCKET="$WORK/kestrel.sock" LANG=en_US.UTF-8 RUST_LOG="${RUST_LOG:-kestrel=info}" \
         DBUS_SESSION_BUS_ADDRESS="$bus" HYPRLAND_INSTANCE_SIGNATURE="$(sig)" \
         ${preview:+KESTREL_PREVIEW=$preview} ${KESTREL_TRACE:+KESTREL_TRACE=1} \
@@ -240,18 +318,49 @@ lock) # the lock screen, locking only the nested compositor (never the desktop's
     ;;
 shot)
     out=${2:-$WORK/shot.png}
-    WAYLAND_DISPLAY=$(display) timeout 10 grim -o KRIG "$out"
+    # grim is not installed (2026-12-02): a second recorded, its last picture kept (the
+    # lock screen too, which wf-recorder sees).
+    tmp=$(mktemp --suffix .mkv)
+    # -k 2: killed 2 s after the INT if it is still waiting for a first frame (a screen that did
+    # not change held a shot, and the script, forever: 2026-12-16).
+    WAYLAND_DISPLAY=$(display) timeout -k 2 -s INT 1 wf-recorder -y -o KRIG -f "$tmp" >/dev/null 2>&1 || true
+    ffmpeg -v error -sseof -0.1 -i "$tmp" -frames:v 1 -y "$out"
+    rm -f "$tmp"
     echo "$out"
+    ;;
+app) # start a program INSIDE the rig: its display, HOME, private session bus and read-only
+    # system bus. Never start an app for the rig from your own shell: with the desktop's
+    # session bus it takes the desktop's names (a rig Thunar owned FileManager1 and opened the live
+    # folders in the rig, 2026-12-15).
+    shift
+    pid=$(rig_kestrels | sed -n 1p)
+    bus=$([ -n "$pid" ] && tr '\0' '\n' </proc/"$pid"/environ | grep ^DBUS_SESSION_BUS_ADDRESS= | cut -d= -f2-)
+    if [ -z "$bus" ]; then
+        echo "rig: no rig kestrel to take the private bus from (rig.sh run first)" >&2
+        exit 1
+    fi
+    sysbus_proxy
+    env -i HOME="$WORK/home" PATH=/usr/bin:/usr/sbin XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+        DBUS_SYSTEM_BUS_ADDRESS="unix:path=$SYSBUS" DBUS_SESSION_BUS_ADDRESS="$bus" \
+        WAYLAND_DISPLAY="$(display)" HYPRLAND_INSTANCE_SIGNATURE="$(sig)" LANG=en_US.UTF-8 \
+        setsid "$@" >>"$WORK/apps.log" 2>&1 </dev/null &
+    echo $!
     ;;
 hypr) shift; nested "$@" ;;
 pointer) shift; WAYLAND_DISPLAY=$(display) "$HERE/../../target/rig-pointer/release/rig-pointer" "$@" ;;
 type) shift; WAYLAND_DISPLAY=$(display) wtype "$@" ;;
 bus) # run a command on kestrel's private session bus (e.g. notify-send)
     shift
-    pid=$(rig_kestrels | head -1)
+    pid=$(rig_kestrels | sed -n 1p)
     addr=$(tr '\0' '\n' </proc/"$pid"/environ | grep ^DBUS_SESSION_BUS_ADDRESS= | cut -d= -f2-)
     DBUS_SESSION_BUS_ADDRESS="$addr" "$@" ;;
-msg) shift; KESTREL_SOCKET="$WORK/kestrel.sock" "$BIN" "$@" ;;
+msg) shift
+    # `kestrel` with no command IS the shell: a bare `rig.sh msg` once started a second (stale)
+    # shell on the live desktop, its bar over the live one (2026-12-03). A message is never empty, and it
+    # runs with the rig's HOME and display, so a wrong one stays in the rig.
+    if [ $# -eq 0 ]; then echo "rig: msg needs a command (kestrel help lists them)" >&2; exit 2; fi
+    HOME="$WORK/home" WAYLAND_DISPLAY=$(display) HYPRLAND_INSTANCE_SIGNATURE=$(sig) \
+        KESTREL_SOCKET="$WORK/kestrel.sock" "$BIN" "$@" ;;
 bench) # Phase 0's numbers: idle, then beside a busy loop per core; RUNS runs and their spread
     RUNS=${RUNS:-3} WINDOW=${WINDOW:-60} SETTLE=${SETTLE:-10} PANEL_REPEATS=${PANEL_REPEATS:-5}
     BENCH_PANELS=${BENCH_PANELS:-launcher overview control calendar clipboard emoji media}
@@ -329,6 +438,10 @@ bench) # Phase 0's numbers: idle, then beside a busy loop per core; RUNS runs an
     ;;
 stop)
     kill_kestrel
+    if [ -s "$WORK/sysbus.pid" ] && [ "$(cat /proc/"$(cat "$WORK/sysbus.pid")"/comm 2>/dev/null)" = xdg-dbus-proxy ]; then
+        kill "$(cat "$WORK/sysbus.pid")"
+    fi
+    : >"$WORK/sysbus.pid"
     # The pid kept at start (a pattern match could hit any shell whose command names it).
     if [ -s "$WORK/pid" ] && [ "$(cat /proc/"$(cat "$WORK/pid")"/comm 2>/dev/null)" = Hyprland ]; then
         kill "$(cat "$WORK/pid")"

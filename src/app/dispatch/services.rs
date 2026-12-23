@@ -9,65 +9,10 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
             let s = s.with_events_of(&app.hypr);
             handle(app, Message::Hypr(s))
         }
-        Message::Hypr(s) => {
-            app.hypr_seen += 1;
-            // An app the bar has not shown before: its icon prepared off the UI thread first,
-            // then the state shown (the workspaces drew it from disk while drawing: 25 ms at
-            // start, 2026-11-23). A newer state drops this one.
-            let new: Vec<String> = s
-                .workspaces
-                .iter()
-                .map(|w| w.app.clone())
-                .filter(|a| !a.is_empty() && !app.icons_ready.contains(a))
-                .collect();
-            if new.is_empty() {
-                return hypr_state(app, s);
-            }
-            // Known ready only once warmed (`HyprReady`): marked here, a second state arriving
-            // while the first was still being warmed was shown at once, and the bar read the
-            // icon itself (kitty's, at every start).
-            let seen = app.hypr_seen;
-            // Nothing is applied until the icons are warm (`HyprReady`).
-            app.touched = Touched::NONE;
-            Task::perform(
-                async move {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        for class in &new {
-                            crate::ui::core::warm_app_icon(class, crate::modules::workspaces::ICON);
-                        }
-                    })
-                    .await;
-                    s
-                },
-                move |s| Message::HyprReady(seen, s),
-            )
-        }
-        Message::HyprReady(seen, s) => {
-            // Its apps' icons are warm now, whether or not a newer state came meanwhile.
-            app.icons_ready.extend(
-                s.workspaces
-                    .iter()
-                    .filter(|w| !w.app.is_empty())
-                    .map(|w| w.app.clone()),
-            );
-            if seen == app.hypr_seen {
-                hypr_state(app, s)
-            } else {
-                // Dropped for a newer state: the icons are ready, nothing else changed.
-                app.touched = Touched::NONE;
-                Task::none()
-            }
-        }
+        Message::Hypr(s) => hypr_state(app, s),
         Message::Entries => {
             // An app's icon may now be another file: the ones the bar and the sound lists show
             // prepared again off the UI thread (as when they first came), then drawn.
-            let classes: Vec<String> = app
-                .hypr
-                .workspaces
-                .iter()
-                .map(|w| w.app.clone())
-                .filter(|a| !a.is_empty())
-                .collect();
             let sounds: Vec<_> = app
                 .audio
                 .apps
@@ -76,29 +21,30 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 .cloned()
                 .collect();
             let tray = app.tray.items.clone();
-            Task::perform(
+            // The launcher's apps and programs, as the watching thread has them now.
+            let launcher =
+                panels::command::reload().map(|m| Message::Panel(panels::Message::Command(m)));
+            let icons = Task::perform(
                 async move {
                     let _ = tokio::task::spawn_blocking(move || {
-                        for class in &classes {
-                            crate::ui::core::warm_app_icon(class, crate::modules::workspaces::ICON);
-                        }
                         for a in &sounds {
                             if let Some(p) = a.icon_path() {
                                 crate::ui::warm_picture(
                                     &p,
                                     crate::panels::settings::AUDIO_APP_ICON,
                                 );
-                                crate::ui::warm_picture(&p, crate::panels::control::AUDIO_APP_ICON);
+                                crate::ui::warm_picture(&p, crate::panels::desk::AUDIO_APP_ICON);
                             }
                         }
                         for item in &tray {
-                            crate::modules::tray::warm(item);
+                            crate::ui::core::warm_tray_icon(item);
                         }
                     })
                     .await;
                 },
                 |()| Message::EntriesReady,
-            )
+            );
+            Task::batch([launcher, icons])
         }
         // Every surface is drawn again after an update.
         Message::EntriesReady => Task::none(),
@@ -119,8 +65,9 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 app.audio_changed(s);
                 return Task::none();
             }
-            app.icons_ready
-                .extend(new.iter().map(|a| format!("audio:{}", a.icon)));
+            // Known ready only once warmed (`AudioReady`), as the workspaces' icons: marked
+            // here, a second state arriving meanwhile was shown at once and the Sound list
+            // decoded the icon while drawing (QA 2026-12-05).
             let seen = app.audio_seen;
             Task::perform(
                 async move {
@@ -131,7 +78,7 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                                     &p,
                                     crate::panels::settings::AUDIO_APP_ICON,
                                 );
-                                crate::ui::warm_picture(&p, crate::panels::control::AUDIO_APP_ICON);
+                                crate::ui::warm_picture(&p, crate::panels::desk::AUDIO_APP_ICON);
                             }
                         }
                     })
@@ -141,21 +88,22 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 move |s| Message::AudioReady(seen, s),
             )
         }
-        Message::AudioReady(seen, s) if seen == app.audio_seen => {
-            app.audio_changed(s);
+        Message::AudioReady(seen, s) => {
+            // Its apps' icons are warm now, whether or not a newer state came meanwhile.
+            app.icons_ready.extend(
+                s.apps
+                    .iter()
+                    .chain(&s.recorders)
+                    .map(|a| format!("audio:{}", a.icon)),
+            );
+            if seen == app.audio_seen {
+                app.audio_changed(s);
+            }
             Task::none()
         }
-        Message::AudioReady(..) => Task::none(),
-        Message::Net(s) => {
+        Message::Net(mut s) => {
+            crate::app::change::hold(&mut app.asked.wifi, &mut s.wifi_enabled);
             let before = std::mem::replace(&mut app.net, *s);
-            // Connected: the bar's Wi-Fi bars light up one by one (`modules::network`).
-            if before.link != crate::services::network::Link::Wifi
-                && app.net.link == crate::services::network::Link::Wifi
-                && app.born.elapsed() > std::time::Duration::from_millis(1500)
-                && crate::motion::secs(crate::theme::tok::WIFI_STEP) > 0.0
-            {
-                app.wifi_lit = Some(std::time::Instant::now());
-            }
             app.panels.lists_changed(&app.net, &app.bt);
             app.captive_portal();
             // Settings' Network page reads its connection again when it moved (only while
@@ -164,11 +112,13 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 return Task::none();
             }
             let a = panels::settings::network_changed(&app.panels.settings, &app.net, &before);
-            panels::action::perform(app, a, |m| Message::Panel(panels::Message::Settings(m)))
+            crate::app::route::perform(app, a, |m| Message::Panel(panels::Message::Settings(m)))
         }
-        Message::Bt(s) => {
-            // A device connecting or leaving gets an OSD (not on the first snapshot, nor when
-            // the adapter itself goes off and takes every device with it).
+        Message::Bt(mut s) => {
+            crate::app::change::hold(&mut app.asked.bt, &mut s.powered);
+            // A device connecting or leaving is told to scripts (not on the first snapshot, nor
+            // when the adapter itself goes off and takes every device with it). No pop-up: it
+            // shows where it lives, the bar's Bluetooth and its Desk page (DESIGN-v2 §12 rule 3).
             if !app.bt.adapter.is_empty() && app.bt.powered && s.powered {
                 for d in &s.devices {
                     let was = app
@@ -187,77 +137,48 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                                 "disconnected"
                             }
                         );
-                        crate::lua::event(
-                            "device",
-                            vec![
-                                ("name", crate::lua::Val::Str(d.name.clone())),
-                                ("connected", crate::lua::Val::Bool(d.connected)),
-                            ],
-                        );
-                        let mut sub = if d.connected {
-                            "Connected"
-                        } else {
-                            "Disconnected"
-                        }
-                        .to_string();
-                        if let (true, Some(b)) = (d.connected, d.battery) {
-                            sub.push_str(&format!(" · {b}%"));
-                        }
-                        // AirPods report their charge a moment later, over their own channel.
-                        if services::airpods::is_airpods(&d.modalias, &d.icon) {
-                            app.pods_fresh = d.connected;
-                        }
-                        app.show_event(PopUp::Devices, device_icon(&d.icon), d.name.clone(), sub);
+                        crate::api::emit(crate::api::Kind::Device, || crate::api::Event::Device {
+                            name: d.name.clone(),
+                            connected: d.connected,
+                        });
                     }
                 }
             }
             app.bt = s;
             app.panels.lists_changed(&app.net, &app.bt);
-            if crate::panels::pods::device(&app.bt).is_none() {
+            app.devices_battery();
+            if crate::panels::desk::column::pods::device(&app.bt).is_none() {
                 app.pods = None;
-                // Their panel goes with them.
-                if app
-                    .panel
-                    .as_ref()
-                    .is_some_and(|p| p.open && p.kind == PanelKind::Pods)
-                {
-                    return app.close();
-                }
+                // Their page says they are gone (`desk::pods`).
             }
             Task::none()
         }
         Message::Pods(p) => {
-            if let Some(p) = &p
-                && app.pods_fresh
-                && (p.left.is_some() || p.right.is_some() || p.headset.is_some())
-            {
-                app.pods_fresh = false;
-                log::info!("airpods: first reading");
-                let name = crate::panels::pods::device(&app.bt)
+            // Their lowest bud warned about when low (`device_battery`).
+            if let Some(p) = &p {
+                let name = crate::panels::desk::column::pods::device(&app.bt)
                     .map_or_else(|| "AirPods".to_string(), |d| d.name.clone());
-                let pct = |c: Option<services::airpods::Charge>| {
-                    c.map_or_else(|| "–".to_string(), |c| format!("{}%", c.level))
-                };
-                let sub = match p.headset {
-                    Some(h) => format!("Connected · {}%", h.level),
-                    None => format!("L {}  ·  R {}", pct(p.left), pct(p.right)),
-                };
-                app.show_event(PopUp::Devices, Icon::Earbuds, name, sub);
-                // A click opens their own panel (each bud, the case, noise control), not the
-                // control centre.
-                if let Some(o) = &mut app.osd {
-                    o.action = Some(Message::Ipc("toggle airpods".into()));
-                }
+                app.device_battery(&name, p.level(), p.charging());
             }
             app.pods = p;
             Task::none()
         }
+        // The backlight read back after any change. Its pop-up shows for a change the user's key or
+        // the bar's wheel asked for (DESIGN-v2 §12 rule 3), at the level the screen has, never
+        // the one asked for; another change (the idle dim before the lock and back, the
+        // charger's level, Settings' slider) shows where it was made, or nowhere.
+        Message::Backlight(v) => {
+            // While the keys step, the level stays the one last asked for (each step from it,
+            // so held keys never lose one); otherwise it is the screen's.
+            if app.brightness_by_key() {
+                app.say(Said::Brightness(v));
+            } else {
+                app.brightness = Some(v);
+            }
+            Task::none()
+        }
         Message::KeyboardLight(level, top) => {
-            app.show_osd(
-                PopUp::Keyboard,
-                Icon::Keyboard,
-                level as f32 / top.max(1) as f32,
-            );
+            app.say(Said::KeyboardLight(level as f32 / top.max(1) as f32));
             Task::none()
         }
         Message::Power(s) => {
@@ -266,33 +187,16 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
             // showed "Charging" and switched the power mode with the charger out.
             let battery = app.power.has_battery && s.has_battery;
             let plugged_changed = battery && app.power.on_battery != s.on_battery;
-            let on_battery = s.on_battery;
             if s.has_battery && app.power.percent.round() != s.percent.round() {
-                crate::lua::event(
-                    "battery",
-                    vec![(
-                        "percent",
-                        crate::lua::Val::Num(f64::from(s.percent.round())),
-                    )],
-                );
+                crate::api::emit(crate::api::Kind::Battery, || crate::api::Event::Battery {
+                    percent: s.percent.round() as i64,
+                });
             }
             if plugged_changed {
-                crate::lua::event(
-                    "power",
-                    vec![
-                        ("charging", crate::lua::Val::Bool(!s.on_battery)),
-                        (
-                            "percent",
-                            crate::lua::Val::Num(f64::from(s.percent.round())),
-                        ),
-                    ],
-                );
-                let pct = format!("{:.0}%", s.percent);
-                if on_battery {
-                    app.show_event(PopUp::Power, Icon::Battery, "On battery".into(), pct);
-                } else {
-                    app.show_event(PopUp::Power, Icon::PlugZap, "Charging".into(), pct);
-                }
+                crate::api::emit(crate::api::Kind::Power, || crate::api::Event::Power {
+                    charging: !s.on_battery,
+                    percent: s.percent.round() as i64,
+                });
             }
             app.battery_warning(&s);
             let before = std::mem::replace(&mut app.power, s);
@@ -302,6 +206,7 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
         }
         Message::LowSpace(low) => app.low_space(&low),
         Message::FailedUnits(f) => app.failed_units(f),
+        Message::RestartNeeded(k) => app.restart_needed(k.as_ref()),
         Message::Media(mut s) => {
             app.media_seen += 1;
             // A player's cover on the web (Spotify's, most streaming players'): fetched into the
@@ -378,11 +283,27 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
         Message::MediaReady(seen, s) if seen == app.media_seen => media_state(app, s),
         Message::MediaReady(..) => Task::none(),
         Message::Camera(apps) => {
-            app.camera_apps = apps;
+            app.privacy.camera = apps;
+            Task::none()
+        }
+        Message::Dictation(e) => {
+            let level = matches!(e, services::dictation::Event::Level(_));
+            app.dictation(e);
+            // A level, 25 a second while it listens, touches only where its pop-up is drawn:
+            // the island in the bars, and its copy over a fullscreen window (a card).
+            if level {
+                app.touched = if !app.dictation_shown() {
+                    Touched::NONE
+                } else if app.pop_up_over_fullscreen().is_some() {
+                    Touched::BARS | Touched::PANELS
+                } else {
+                    Touched::BARS
+                };
+            }
             Task::none()
         }
         Message::ScreenShared(apps) => {
-            app.screen_apps = apps;
+            app.privacy.screen = apps;
             Task::none()
         }
         Message::Ddc(found) => {
@@ -405,8 +326,12 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 Some(v) => {
                     app.ddc_level.insert(bus, v);
                 }
-                // Stopped answering: dimming takes over.
-                None => app.ddc.retain(|d| d.bus != bus),
+                // Stopped answering: said, and its level forgotten, so the keys say they
+                // can't change it (it was dropped and the picture dimmed instead).
+                None => {
+                    log::error!("ddc: monitor on bus {bus} stopped answering its brightness");
+                    app.ddc_level.remove(&bus);
+                }
             }
             Task::none()
         }
@@ -436,13 +361,13 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 app.tray = s;
                 return Task::none();
             }
-            app.icons_ready.extend(new.iter().map(tray_key));
+            // Known ready only once warmed (`TrayReady`), as the audio and workspace icons.
             let seen = app.tray_seen;
             Task::perform(
                 async move {
                     let _ = tokio::task::spawn_blocking(move || {
                         for item in &new {
-                            crate::modules::tray::warm(item);
+                            crate::ui::core::warm_tray_icon(item);
                         }
                     })
                     .await;
@@ -451,19 +376,22 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 move |s| Message::TrayReady(seen, s),
             )
         }
-        Message::TrayReady(seen, s) if seen == app.tray_seen => {
-            panels::tray::tray_changed(&mut app.panels.tray, &s.items);
-            app.tray = s;
+        Message::TrayReady(seen, s) => {
+            app.icons_ready.extend(s.items.iter().map(tray_key));
+            if seen == app.tray_seen {
+                panels::tray::tray_changed(&mut app.panels.tray, &s.items);
+                app.tray = s;
+            }
             Task::none()
         }
-        Message::TrayReady(..) => Task::none(),
         Message::Notification(e) => app.notification(e),
-        Message::NotificationReady(n) => {
-            if app.notes_pending.remove(&n.id) {
-                app.notify(notifications::Event::Added(n))
-            } else {
-                Task::none()
+        Message::NotificationReady(seq, n) => {
+            // Only the newest update to it: an older one done first waits for it.
+            if app.notes.pending.get(&n.id) == Some(&seq) {
+                app.notes.pending.remove(&n.id);
+                app.notify(notifications::Event::Added(n));
             }
+            Task::none()
         }
         Message::PictureSaved(id, to) => {
             app.picture_saved(id, &to);
@@ -471,12 +399,17 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
         }
         Message::VolumeStep(lines) => {
             // 5 % a notch (a touchpad's small scrolls add up to one), up to Settings > Sound's
-            // maximum like the volume keys, and heard again if muted as they do.
+            // maximum like the volume keys, and heard again if muted as they do; its level in
+            // the island (the bar's glyph does not say it).
             let n = notches(&mut app.volume_scroll, lines);
-            if n != 0 {
-                app.step_volume(n as f32 * 5.0);
+            if n == 0 {
+                return Task::none();
             }
-            Task::none()
+            let r = app.step_volume(n as f32 * 5.0);
+            if r.is_ok() {
+                app.say(Said::Volume);
+            }
+            super::super::change::sound(r)
         }
         Message::Weather(w) => {
             let changed = app.weather.as_ref() != Some(&w);
@@ -484,22 +417,8 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 let kept = w.clone();
                 crate::disk::write(move || services::web::keep_weather(&kept));
             }
-            // Its icons drawn now, off the UI thread: the bar and the panel only look them up.
-            let warm = changed.then(|| {
-                let w = w.clone();
-                Task::future(async move {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::ui::warm_weather(
-                            &w,
-                            &[tok::WEATHER_BAR, tok::WEATHER_ICON, tok::WEATHER_HERO],
-                        );
-                    })
-                    .await;
-                })
-                .discard()
-            });
             app.weather = Some(w);
-            warm.unwrap_or_else(Task::none)
+            Task::none()
         }
         // The level stream yields nothing now (its readings are read each frame).
         Message::Level(_) => {
@@ -517,24 +436,74 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
             // The history recorded the copy before "Copied" arrived: read again in the
             // background, so Super+V opens on a list that is already there, never "Loading…".
             Task::perform(panels::clipboard::clip_list(), |c| {
-                Message::Panel(panels::Message::Clipboard(
-                    panels::clipboard::Message::Loaded(c),
-                ))
+                Message::Panel(panels::Message::Command(panels::command::Message::Clips(c)))
             })
+        }
+        // Read and written once only: a second key would read the history in again.
+        Message::HistoryKey(Ok(_)) if services::vault::key().is_some() => Task::none(),
+        Message::HistoryKey(Ok(key)) => {
+            services::vault::set(key);
+            Task::perform(
+                async {
+                    tokio::task::spawn_blocking(|| {
+                        services::clips::unlocked();
+                        crate::history::read_saved()
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("its reader failed: {e}")))
+                },
+                Message::HistoryRead,
+            )
+        }
+        Message::HistoryKey(Err(why)) => {
+            log::error!(
+                "history key: {why}; the clipboard and notification histories are kept in \
+                 memory only, nothing is written until the keyring gives it"
+            );
+            Task::none()
+        }
+        Message::HistoryRead(read) => {
+            let readable = read.is_ok();
+            crate::history::unlocked(&mut app.notes.list, read);
+            app.notes_changed();
+            // Written sealed at once: what came in meanwhile, and a file from before sealing
+            // replaced by its sealed copy.
+            if readable {
+                crate::history::save(&app.notes.list);
+            }
+            app.notes.saved = crate::history::fingerprint(&app.notes.list);
+            // The history's icons and pictures prepared off the UI thread, so the list's first
+            // open finds them (it read them from disk while drawing).
+            let history = app.notes.list.clone();
+            let warm = Task::future(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for n in &history {
+                        crate::panels::notifications::warm(n);
+                    }
+                })
+                .await;
+            })
+            .discard();
+            // The clipboard history was read in with the key too.
+            let clips = Task::perform(panels::clipboard::clip_list(), |c| {
+                Message::Panel(panels::Message::Command(panels::command::Message::Clips(c)))
+            });
+            Task::batch([warm, clips])
         }
         Message::Updates(s) => {
             app.updates = s;
             Task::none()
         }
         Message::System(s) => {
-            // Read every 3 s, shown only in the bar (`modules::system`): an unchanged reading
-            // touches nothing.
-            app.touched = if app.system == s {
+            // Read every 3 s; the bar shows only what stalls (`modules::system`): a reading
+            // that changes nothing there touches nothing.
+            app.touched = if app.system.stall == s.stall {
                 Touched::NONE
             } else {
                 Touched::BARS
             };
             app.system = s;
+            app.system_alert();
             Task::none()
         }
         Message::Locks(caps, num, is_caps) => {
@@ -543,14 +512,16 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
             } else {
                 ("Num Lock", num)
             };
-            app.show_osd(PopUp::Keyboard, Icon::Keyboard, 0.0);
-            if let Some(o) = &mut app.osd {
-                o.text = Some(format!("{name} {}", if on { "on" } else { "off" }));
-            }
+            app.say(Said::Lock { name, on });
             Task::none()
         }
         Message::Vpn(s) => {
             app.vpn = s;
+            Task::none()
+        }
+        Message::Effects(s) => {
+            app.effects = s;
+            app.effects_seen = true;
             Task::none()
         }
         _ => unreachable!("routed here by app::dispatch"),
@@ -559,19 +530,35 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
 
 /// A player state, its covers decoded: shown, artwork settling as before.
 fn media_state(app: &mut App, s: mpris::State) -> Task<Message> {
+    // The main player paused: when, and a wake once the island lets it go.
+    let paused = s.main().is_some_and(|p| !p.playing);
+    let wake = match (paused, app.paused_since) {
+        (false, _) => {
+            app.paused_since = None;
+            Task::none()
+        }
+        (true, Some(_)) => Task::none(),
+        (true, None) => {
+            app.paused_since = Some(std::time::Instant::now());
+            Task::perform(
+                async { tokio::time::sleep(crate::theme::tok::HOLD_PAUSED).await },
+                |()| Message::Batch(Vec::new()),
+            )
+        }
+    };
+    Task::batch([wake, media_state_now(app, s)])
+}
+
+fn media_state_now(app: &mut App, s: mpris::State) -> Task<Message> {
     let key = |m: &mpris::State| m.main().map(|p| (p.title.clone(), p.playing));
     if key(&s) != key(&app.media)
         && let Some(p) = s.main()
     {
-        use crate::lua::Val;
-        crate::lua::event(
-            "media",
-            vec![
-                ("title", Val::Str(p.title.clone())),
-                ("artist", Val::Str(p.artist.clone())),
-                ("playing", Val::Bool(p.playing)),
-            ],
-        );
+        crate::api::emit(crate::api::Kind::Media, || crate::api::Event::Media {
+            title: p.title.clone(),
+            artist: p.artist.clone(),
+            playing: p.playing,
+        });
     }
     for p in &s.players {
         if let Some(old) = app.media.players.iter().find(|o| o.bus == p.bus)
@@ -632,97 +619,63 @@ fn media_state(app: &mut App, s: mpris::State) -> Task<Message> {
             )
         })
         .collect();
-    // A pause, a play or a new track while the media panel shows: its position is read
-    // again at once (it kept the one read on opening, 0:00 on a video at 1:58).
-    if app
-        .panel
-        .as_ref()
-        .is_some_and(|p| p.open && p.kind == PanelKind::Media)
-    {
-        tasks.push(Task::done(Message::Panel(panels::Message::Media(
-            panels::media::Message::Poll,
-        ))));
-    }
+    // A pause, a play or a new track: where the song is is read again at once, whatever
+    // shows (`media::Message::Locate`), so the Desk opens on the song's real place; while the
+    // Desk shows it, with its lyrics too (`Poll`).
+    let shown =
+        app.desk_on(panels::desk::DeskPage::Now) || app.desk_on(panels::desk::DeskPage::Main);
+    tasks.push(Task::done(Message::Panel(panels::Message::Media(
+        if shown {
+            panels::media::Message::Poll
+        } else {
+            panels::media::Message::Locate
+        },
+    ))));
     Task::batch(tasks)
 }
 
 /// A Hyprland state, its workspaces' app icons ready: shown.
 fn hypr_state(app: &mut App, s: hyprland::State) -> Task<Message> {
+    // A screen turned off has nothing to light: readiness waits for the others only.
+    if app.first_light.is_some() && s.screens_off != app.hypr.screens_off {
+        app.hypr.screens_off.clone_from(&s.screens_off);
+        app.first_light_check();
+    }
     // Choosing a part of the screen: what can be picked follows the screen (a workspace
     // switched under the picker).
     if let Some(p) = app.panels.picker.area_mut() {
         p.follow(&s);
     }
-    // A recording starting or ending says so at once in the island (where it is
-    // saved, when it ends).
-    // Started: the recorder is running and Hyprland says the screen is being captured.
+    // A recording ending says where it is saved, in a banner (its notification). Started, it
+    // shows where it lives (the privacy item's stop mark, or the island's): no pop-up
+    // (DESIGN-v2 §12 rule 3).
     // Ended: the recorder process is gone (Hyprland's screencast flag flickers during a
     // recording, which announced "saved" again on every flicker), once per file.
-    let started = match &s.recording {
-        Some(f) if s.screencast && app.started_recording.as_deref() != Some(f.as_str()) => {
-            app.started_recording = Some(f.clone());
-            true
-        }
-        _ => false,
-    };
     let ended = match (&app.hypr.recording, &s.recording) {
         (Some(f), None) if app.saved_recording.as_deref() != Some(f.as_str()) => Some(f.clone()),
         _ => None,
     };
-    if started && app.pop_up_on(PopUp::Recording) {
-        app.new_moment();
-        app.put_flash(Flash {
-            icon: Icon::ScreenShare,
-            title: "Recording".into(),
-            detail: String::new(),
-            until: Instant::now() + tok::HOLD_FLASH,
-            // Its card shows its time and Stop (a click or the pointer grows it).
-            action: s.recording_pid.map(|_| Message::ExpandOsd),
-            card: s.recording_pid.map(|_| crate::app::FlashCard::Recording),
-        });
-    } else if let Some(file) = &ended {
+    if let Some(file) = &ended {
+        // The source made for its sound, if it had one (`Sound::Both`), goes with it.
+        // Not taken only while PipeWire is gone, and the source went with it (logged by
+        // `command`): nothing is left to end.
+        let _ = crate::services::audio::command(crate::services::audio::Command::EndMix);
         app.saved_recording = Some(file.clone());
-        let name = std::path::Path::new(file)
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let folder = std::path::Path::new(file)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // Saved: a card out of the island with what can be done with it (Open, Copy, Show in
-        // folder), not the one-line flash.
-        let note = app.remember(
-            "media-record",
-            "Recording saved".into(),
-            name,
-            None,
-            vec![
-                (format!("kestrel-open:{file}"), "Open".into()),
-                (format!("kestrel-copy:{file}"), "Copy".into()),
-                (format!("kestrel-open:{folder}"), "Folder".into()),
-            ],
-        );
-        if app.pop_up_on(PopUp::Recording) {
-            let secs = Duration::from_secs(app.config.notifications.banner.clamp(2, 30));
-            app.show_banner(note, secs);
-        }
+        app.say(Said::Recording(file.clone()));
     }
     // Scripts hear about a new workspace or a new focused app.
-    use crate::lua::{Val, event};
+    use crate::api::{Event, Kind, emit};
     let ws = |h: &hyprland::State| h.active_on(&h.focused_monitor);
     if ws(&s) != ws(&app.hypr)
         && let Some(id) = ws(&s)
     {
-        event("workspace", vec![("id", Val::Num(f64::from(id)))]);
+        emit(Kind::Workspace, || Event::Workspace { id });
     }
     if s.window_class != app.hypr.window_class || s.window_title != app.hypr.window_title {
-        event(
-            "window",
-            vec![
-                ("class", Val::Str(s.window_class.clone())),
-                ("title", Val::Str(s.window_title.clone())),
-            ],
-        );
+        emit(Kind::Window, || Event::Window {
+            class: s.window_class.clone(),
+            title: s.window_title.clone(),
+        });
     }
     // A window opened or closed: take the switcher's pictures now, in the background,
     // so it never opens on icons.
@@ -745,12 +698,7 @@ fn hypr_state(app: &mut App, s: hyprland::State) -> Task<Message> {
         s.layout.clone_from(&app.hypr.layout);
     } else if !app.hypr.layout.is_empty() && s.layout != app.hypr.layout {
         log::info!("keyboard layout: {} -> {}", app.hypr.layout, s.layout);
-        app.show_event(
-            PopUp::Keyboard,
-            Icon::Keyboard,
-            s.layout.clone(),
-            "Keyboard layout".into(),
-        );
+        app.say(Said::Layout(s.layout.clone()));
     }
     // The overview is for choosing a window; switching workspace from the keyboard while
     // it is open (Super+5) means you went somewhere else: it closes.
@@ -759,38 +707,57 @@ fn hypr_state(app: &mut App, s: hyprland::State) -> Task<Message> {
         .panel
         .as_ref()
         .is_some_and(|p| p.open && p.kind == PanelKind::Overview);
-    // The window just left, kept fresh for the overview (`overview::refresh_left`).
+    // The window just left, kept fresh for the switcher (`overview::refresh_left`).
     let left = (s.window_address != app.hypr.window_address && !overview_open)
         .then(|| app.hypr.window_address.clone())
         .filter(|a| !a.is_empty());
-    // A recording announced (a flash, a banner) shows whatever else changed.
-    app.touched = if started || ended.is_some() {
+    // A recording announced (its banner) shows whatever else changed.
+    app.touched = if ended.is_some() {
         Touched::ALL
     } else {
         hypr_touches(&app.hypr, &s)
     };
+    // Present ends with its copy, however that ended (Present off, the copy ended in Settings,
+    // the projector unplugged): Do not disturb and night light as they were before it.
+    // The first state after the shell started: Present remembered but nothing copied (it
+    // ended while the shell was not running) is over, its layout put back too.
+    let presented = if app.hypr.mirrored && !s.mirrored {
+        app.present_over(false)
+    } else if app.hypr.connected == 0
+        && s.connected > 0
+        && !s.mirrored
+        && crate::state::get(|st| st.toggles.present.is_some())
+    {
+        app.present_over(true)
+    } else {
+        Task::none()
+    };
     app.hypr = s;
+    app.landed();
     let left = left.map_or_else(Task::none, |a| {
         let act = panels::overview::refresh_left(&mut app.panels.overview, &a);
-        panels::action::perform(app, act, |m| Message::Panel(panels::Message::Overview(m)))
+        crate::app::route::perform(app, act, |m| Message::Panel(panels::Message::Overview(m)))
     });
     // A window chosen as a panel closed, once Hyprland no longer shows its layer.
-    let after =
-        if app.after_close.is_some() && !app.hypr.layers.iter().any(|n| n == "kestrel-panel") {
-            app.after_close.take().map_or_else(Task::none, Task::done)
-        } else {
-            Task::none()
-        };
+    let panel_shown = app.hypr.layers.iter().any(|n| {
+        n == crate::app::surfaces::PANEL_NAMESPACE || n == crate::services::hyprland::PRIVATE_LAYER
+    });
+    let after = if app.after_close.is_some() && !panel_shown {
+        app.after_close.take().map_or_else(Task::none, Task::done)
+    } else {
+        Task::none()
+    };
+    let after = Task::batch([after, presented]);
     if moved && overview_open {
         let a = panels::overview::refresh_missing(&app.panels.overview, &app.hypr);
         let refresh =
-            panels::action::perform(app, a, |m| Message::Panel(panels::Message::Overview(m)));
+            crate::app::route::perform(app, a, |m| Message::Panel(panels::Message::Overview(m)));
         return Task::batch([app.close(), refresh, after, left]);
     }
     if changed {
         let a = panels::overview::refresh_missing(&app.panels.overview, &app.hypr);
         let refresh =
-            panels::action::perform(app, a, |m| Message::Panel(panels::Message::Overview(m)));
+            crate::app::route::perform(app, a, |m| Message::Panel(panels::Message::Overview(m)));
         return Task::batch([refresh, after, left]);
     }
     Task::batch([after, left])
@@ -813,9 +780,11 @@ pub(crate) fn hypr_touches(old: &hyprland::State, new: &hyprland::State) -> Touc
         window_title: _,
         window_class,
         window_address,
+        recent: _,
         fullscreen,
         screencast,
         mirrored,
+        connected,
         recording,
         recording_since,
         recording_pid,
@@ -825,15 +794,36 @@ pub(crate) fn hypr_touches(old: &hyprland::State, new: &hyprland::State) -> Touc
         origins,
         scales,
         special,
+        urgent,
+        // Shown nowhere: only whether the shell is ready waits on it (`first_light_check`).
+        screens_off: _,
+        submap,
+        submap_exit,
+        config_errors,
     } = new;
+    // A switch of workspace or of the focused window changes only what the bars and an open
+    // panel show: they are all that is synced for it (every surface was, twice per switch:
+    // a held workspace key stuttered, audit 2026-12-03).
+    // A window asking for attention marks its workspace in the bar (`urgent_on`: by the
+    // windows' workspaces too, so a marked window moving moves its mark).
+    let shown_only = *active != old.active
+        || *window_class != old.window_class
+        || *window_address != old.window_address
+        || *urgent != old.urgent
+        // The key-binding mode in force, said in the island (`modules::island`).
+        || *submap != old.submap
+        || *submap_exit != old.submap_exit
+        // What Hyprland's configuration has wrong: the island's attention slot.
+        || *config_errors != old.config_errors
+        || (!urgent.is_empty() && *windows != old.windows)
+        // A window put away in the scratchpad, or the last one taken out: its slot in the bar.
+        || scratch(windows) != scratch(&old.windows);
     let rest = *workspaces == old.workspaces
-        && *active == old.active
         && *focused_monitor == old.focused_monitor
-        && *window_class == old.window_class
-        && *window_address == old.window_address
         && *fullscreen == old.fullscreen
         && *screencast == old.screencast
         && *mirrored == old.mirrored
+        && *connected == old.connected
         && *recording == old.recording
         && *recording_since == old.recording_since
         && *recording_pid == old.recording_pid
@@ -844,11 +834,18 @@ pub(crate) fn hypr_touches(old: &hyprland::State, new: &hyprland::State) -> Touc
         && *special == old.special;
     if !rest {
         Touched::ALL
+    } else if shown_only {
+        Touched::BARS | Touched::PANELS | Touched::WINDOWS
     } else if *windows != old.windows {
         Touched::PANELS | Touched::WINDOWS
     } else {
         Touched::NONE
     }
+}
+
+/// Whether windows are put away in a special workspace (the scratchpad).
+fn scratch(windows: &[crate::services::hyprland::Window]) -> bool {
+    windows.iter().any(|w| !w.special.is_empty())
 }
 
 /// What a tray item's picture is prepared under (`App::icons_ready`): the item and its icon.

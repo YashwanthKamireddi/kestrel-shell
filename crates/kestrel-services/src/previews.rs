@@ -1,9 +1,10 @@
-//! Live window previews: a picture of any window, on any workspace, for the overview. Uses
-//! Hyprland's toplevel export protocol (the one its portal uses to share a window) on its own
-//! Wayland connection. `capture` takes one picture of each window; `live` keeps following
-//! them while the overview is open (Hyprland answers a copy on its next monitor redraw, so a
-//! still screen sends nothing), reusing one shared buffer per window and scaling straight from
-//! it into the tile's picture.
+//! Live window previews: a picture of any window, on any workspace, for the overview and the
+//! window switcher. Uses Hyprland's toplevel export protocol (the one its portal uses to share
+//! a window) on its own Wayland connection. `snapshot` takes one picture of each window; `live`
+//! keeps following them while the overview is open (Hyprland answers a copy on its next monitor
+//! redraw, so a still screen sends nothing), reusing one shared buffer per window and scaling
+//! straight from it into each picture it is wanted at: one copy from the compositor serves
+//! every size (the switcher's card and the overview's tile), never one copy per size.
 //!
 //! Protocol definition: protocols/hyprland-toplevel-export-v1.xml, from hyprwm/hyprland-protocols
 //! (BSD-3-Clause), unchanged.
@@ -25,11 +26,17 @@ pub mod protocol {
     wayland_scanner::generate_client_code!("protocols/hyprland-toplevel-export-v1.xml");
 }
 
+use crate::gpu_frame::{ARGB8888, Allocator, GpuFrame, LiveFrame, XRGB8888};
 use protocol::hyprland_toplevel_export_frame_v1::{self as frame, HyprlandToplevelExportFrameV1};
 use protocol::hyprland_toplevel_export_manager_v1::HyprlandToplevelExportManagerV1;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
 use wayland_client::protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
+    zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+};
 
 /// One picture of each job's window, already cropped, scaled and rounded to its size. All
 /// windows are asked for at once (the live follower's first round), so it takes about one frame
@@ -43,7 +50,7 @@ use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 /// does one get a thread and connection of its own, so an overview opening never waits
 /// behind a picture taken in the background.
 pub async fn snapshot(jobs: Vec<Job>, limit: std::time::Duration) -> Vec<Frame> {
-    let want: std::collections::HashSet<String> = jobs.iter().map(|j| j.address.clone()).collect();
+    let want: usize = jobs.iter().map(|j| j.targets.len()).sum();
     let (tx, rx) = futures::channel::mpsc::unbounded();
     let Some((stop, held)) = stop_pipe() else {
         return Vec::new();
@@ -70,7 +77,7 @@ pub async fn snapshot(jobs: Vec<Job>, limit: std::time::Duration) -> Vec<Frame> 
             return Vec::new();
         }
     }
-    let got = gather(rx, want.len(), limit).await;
+    let got = gather(rx, want, limit).await;
     // Done: the follower stops at once.
     drop(held);
     got
@@ -136,7 +143,7 @@ fn stop_pipe() -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     })
 }
 
-/// The first picture of each window from `rx` until `want` windows are in, the follower ends,
+/// The first picture of each window at each size from `rx` until `want` are in, the follower ends,
 /// or `limit` has passed (whichever is first). Dropping the receiver ends the follower.
 async fn gather(
     mut rx: futures::channel::mpsc::UnboundedReceiver<Vec<Frame>>,
@@ -151,7 +158,7 @@ async fn gather(
                 return;
             };
             for f in batch {
-                if !got.iter().any(|g| g.address == f.address) {
+                if !got.iter().any(|g| g.same(&f)) {
                     got.push(f);
                 }
             }
@@ -168,23 +175,41 @@ fn handle(address: &str) -> Option<u32> {
         .map(|v| v as u32)
 }
 
-/// A window to keep live: its address and the picture's size on screen (pixels), with the
-/// corner radius it is rounded to.
+/// A window to keep live: its address and every picture of it wanted.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Job {
     pub address: String,
+    pub targets: Vec<Target>,
+}
+
+/// One picture of a window: its size on screen (pixels) and the corner radius it is rounded
+/// to.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct Target {
     pub width: u32,
     pub height: u32,
     pub radius: u32,
 }
 
-/// A fresh picture of a window, already cropped, scaled and rounded to its job's size.
+/// A fresh picture of a window, already cropped, scaled and rounded to one of its job's
+/// targets.
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub address: String,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// The live overview's picture in GPU memory instead (`rgba` empty, `width` × `height` the
+    /// window's own), sent once a window: the compositor's later copies are published into it
+    /// and reach the renderer without passing here (docs/research/OVERVIEW-GPU-2026-12-19.md).
+    pub gpu: Option<Arc<LiveFrame>>,
+}
+
+impl Frame {
+    /// The same window at the same size (a newer picture of it replaces this one).
+    fn same(&self, o: &Frame) -> bool {
+        self.address == o.address && (self.width, self.height) == (o.width, o.height)
+    }
 }
 
 /// One window being followed: its buffer (kept and reused while the window keeps its size).
@@ -203,8 +228,114 @@ struct Slot {
     /// When the picture in flight was asked for (the next is due a frame after that, so the
     /// compositor's own delay overlaps the wait instead of adding to it).
     asked: std::time::Instant,
-    /// Rounded-corner coverage for the job's size (0..=255 per pixel).
-    mask: Vec<u8>,
+    /// Rounded-corner coverage for each of the job's targets (0..=255 per pixel).
+    masks: Vec<Vec<u8>>,
+    /// The GPU copy offered (fourcc, width, height: `linux_dmabuf`), the window's two buffers
+    /// (the compositor copies into the one not shown), the next to copy into, and the one a
+    /// copy is in flight to.
+    gpu_offer: Option<(u32, u32, u32)>,
+    gpu: Vec<GpuBuf>,
+    gpu_next: usize,
+    gpu_copy: Option<usize>,
+    /// The window's live picture, once its first copy came (sent once; then published into).
+    live: Option<Arc<LiveFrame>>,
+}
+
+/// One of a window's two GPU buffers: the picture and the Wayland buffer the compositor copies
+/// into (destroyed with it; the picture lives on while the renderer still draws it).
+struct GpuBuf {
+    key: (u32, u32, u32),
+    frame: Arc<GpuFrame>,
+    buffer: wl_buffer::WlBuffer,
+    /// The buffer mapped for reading (linear), to tell a changed picture (`sample`).
+    map: *const u8,
+    len: usize,
+}
+
+impl Drop for GpuBuf {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        // SAFETY: mapped in `GpuBuf::new`, unmapped once here.
+        unsafe { libc::munmap(self.map as *mut libc::c_void, self.len) };
+    }
+}
+
+/// `DMA_BUF_IOCTL_SYNC` and its flags (linux/dma-buf.h): a CPU read of the buffer between
+/// START and END sees the GPU's writes finished.
+const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+const DMA_BUF_SYNC_READ: u64 = 1;
+const DMA_BUF_SYNC_END: u64 = 4;
+
+impl GpuBuf {
+    fn new(
+        gpu: &Allocator,
+        dmabuf: &ZwpLinuxDmabufV1,
+        qh: &QueueHandle<Live>,
+        key: (u32, u32, u32),
+    ) -> Option<GpuBuf> {
+        let (fourcc, w, h) = key;
+        let frame = gpu
+            .frame(w, h, fourcc)
+            .map_err(|e| log::warn!("previews: {e}"))
+            .ok()?;
+        let params = dmabuf.create_params(qh, ());
+        params.add(
+            frame.fd.as_fd(),
+            0,
+            frame.offset,
+            frame.stride,
+            (frame.modifier >> 32) as u32,
+            (frame.modifier & 0xffff_ffff) as u32,
+        );
+        let buffer = params.create_immed(
+            w as i32,
+            h as i32,
+            fourcc,
+            zwp_linux_buffer_params_v1::Flags::empty(),
+            qh,
+            (),
+        );
+        params.destroy();
+        let len = (frame.offset + frame.stride * h) as usize;
+        // SAFETY: the DMA-BUF just made, `len` bytes, mapped for reading only (unmapped in drop).
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                frame.fd.as_raw_fd(),
+                0,
+            )
+        };
+        if map == libc::MAP_FAILED {
+            buffer.destroy();
+            return None;
+        }
+        Some(GpuBuf {
+            key,
+            frame: Arc::new(frame),
+            buffer,
+            map: map as *const u8,
+            len,
+        })
+    }
+
+    /// The picture's fingerprint (`signature`'s sampled grid, about 3000 pixels: a few
+    /// microseconds), read between the buffer's sync marks so it sees the copy finished.
+    fn sample(&self) -> u64 {
+        let f = &self.frame;
+        let sync = |flags: u64| {
+            // SAFETY: an ioctl on the buffer's own descriptor with its documented argument.
+            unsafe { libc::ioctl(f.fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC, &flags) };
+        };
+        sync(DMA_BUF_SYNC_READ);
+        // SAFETY: the mapping lives as long as `self`.
+        let src = unsafe { std::slice::from_raw_parts(self.map, self.len) };
+        let sig = signature(&src[f.offset as usize..], (f.width, f.height, f.stride));
+        sync(DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END);
+        sig
+    }
 }
 
 struct Shared {
@@ -276,6 +407,10 @@ struct Live {
     shm: Option<wl_shm::WlShm>,
     manager: Option<HyprlandToplevelExportManagerV1>,
     slots: Vec<Slot>,
+    /// The live overview's GPU copies (`follow`): the compositor's DMA-BUF buffers and the
+    /// allocator; none for the snapshots (a capture needs the pixels) or where either is missing.
+    dmabuf: Option<ZwpLinuxDmabufV1>,
+    gpu: Option<Allocator>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Live {
@@ -298,6 +433,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Live {
                 "hyprland_toplevel_export_manager_v1" => {
                     st.manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                // `create_immed` is version 2.
+                "zwp_linux_dmabuf_v1" if version >= 2 => {
+                    st.dmabuf = Some(registry.bind(name, version.min(3), qh, ()));
+                }
                 _ => {}
             }
         }
@@ -316,7 +455,9 @@ ignore_live!(
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
     wl_buffer::WlBuffer,
-    HyprlandToplevelExportManagerV1
+    HyprlandToplevelExportManagerV1,
+    ZwpLinuxDmabufV1,
+    ZwpLinuxBufferParamsV1
 );
 
 impl Dispatch<HyprlandToplevelExportFrameV1, usize> for Live {
@@ -332,7 +473,15 @@ impl Dispatch<HyprlandToplevelExportFrameV1, usize> for Live {
         let Some(slot) = st.slots.get_mut(*k) else {
             return;
         };
+        let gpu = st.gpu.as_ref().zip(st.dmabuf.as_ref());
         match event {
+            frame::Event::LinuxDmabuf {
+                format,
+                width,
+                height,
+            } if gpu.is_some() && matches!(format, ARGB8888 | XRGB8888) => {
+                slot.gpu_offer = Some((format, width, height));
+            }
             frame::Event::Buffer {
                 format: WEnum::Value(format),
                 width,
@@ -344,6 +493,24 @@ impl Dispatch<HyprlandToplevelExportFrameV1, usize> for Live {
                 }
             }
             frame::Event::BufferDone => {
+                // Into GPU memory when offered (the live overview): no pixel read back.
+                if let (Some(key), Some((alloc, dmabuf))) = (slot.gpu_offer, gpu) {
+                    if slot.gpu.first().is_none_or(|b| b.key != key) {
+                        slot.gpu = (0..2)
+                            .filter_map(|_| GpuBuf::new(alloc, dmabuf, qh, key))
+                            .collect();
+                        slot.gpu_next = 0;
+                    }
+                    if let Some(b) = slot.gpu.get(slot.gpu_next).filter(|_| slot.gpu.len() == 2) {
+                        // At once, changed or not (the shm copies answered at the next redraw
+                        // too): into GPU memory Hyprland otherwise waits for the window to
+                        // change, and a still one held every other window's turn. A still
+                        // picture is told by its fingerprint (`GpuBuf::sample`).
+                        f.copy(&b.buffer, 1);
+                        slot.gpu_copy = Some(slot.gpu_next);
+                        return;
+                    }
+                }
                 let Some(key) = slot.offer else {
                     slot.failed = true;
                     return;
@@ -385,10 +552,15 @@ fn corner_mask(w: u32, h: u32, r: f32) -> Vec<u8> {
 /// The window's picture in shared memory (BGRA rows), cropped to the target's shape (centred),
 /// scaled down by averaging a small grid of samples per pixel, and rounded: straight from the
 /// compositor's buffer to the final picture in one pass.
-fn compose(src: &[u8], key: (wl_shm::Format, u32, u32, u32), job: &Job, mask: &[u8]) -> Vec<u8> {
+fn compose(
+    src: &[u8],
+    key: (wl_shm::Format, u32, u32, u32),
+    target: &Target,
+    mask: &[u8],
+) -> Vec<u8> {
     let (format, sw, sh, stride) = key;
     let alpha = format == wl_shm::Format::Argb8888;
-    let (tw, th) = (job.width.max(1), job.height.max(1));
+    let (tw, th) = (target.width.max(1), target.height.max(1));
     let (cw, ch) = if u64::from(sw) * u64::from(th) > u64::from(sh) * u64::from(tw) {
         ((u64::from(sh) * u64::from(tw) / u64::from(th)) as u32, sh)
     } else {
@@ -452,7 +624,7 @@ fn compose(src: &[u8], key: (wl_shm::Format, u32, u32, u32), job: &Job, mask: &[
 /// A fingerprint of a window's pixels: a 64 x 48 grid of samples, hashed (cheap: about three
 /// thousand reads of a buffer the compositor just wrote). Text scrolling, a cursor, video all
 /// change it; a still window keeps it.
-fn signature(src: &[u8], (_, w, h, stride): (wl_shm::Format, u32, u32, u32)) -> u64 {
+fn signature(src: &[u8], (w, h, stride): (u32, u32, u32)) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (w, h).hash(&mut hasher);
@@ -479,6 +651,9 @@ const FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 /// desktop to 11-13 frames a second while the overview was open (measured with a screen
 /// recorder, 2026-12-01). Windows whose picture just changed come round again first.
 const SPACING: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// How long a copy may go unanswered before it is let go (`follow_loop`).
+const STUCK: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long an unchanged window waits before it is looked at again.
 const QUIET: std::time::Duration = std::time::Duration::from_millis(400);
@@ -539,6 +714,12 @@ fn follow(
 ) -> Option<()> {
     own_capture_now();
     let mut s = Session::connect()?;
+    // The live overview's pictures go into GPU memory where the compositor offers it.
+    if s.st.dmabuf.is_some() {
+        s.st.gpu = Allocator::open()
+            .map_err(|e| log::warn!("previews: pictures through shared memory ({e})"))
+            .ok();
+    }
     follow_on(&mut s, jobs, tx, stop)
 }
 
@@ -581,7 +762,11 @@ fn follow_loop(
         .filter_map(|job| {
             let handle = handle(&job.address)?;
             Some(Slot {
-                mask: corner_mask(job.width, job.height, job.radius as f32),
+                masks: job
+                    .targets
+                    .iter()
+                    .map(|t| corner_mask(t.width.max(1), t.height.max(1), t.radius as f32))
+                    .collect(),
                 job,
                 handle,
                 frame: None,
@@ -592,6 +777,11 @@ fn follow_loop(
                 next: Instant::now(),
                 asked: Instant::now(),
                 last: None,
+                gpu_offer: None,
+                gpu: Vec::new(),
+                gpu_next: 0,
+                gpu_copy: None,
+                live: None,
             })
         })
         .collect();
@@ -634,12 +824,18 @@ fn follow_loop(
         conn.flush().ok()?;
         // Sleep until the compositor speaks or the next picture is due (never long, so a
         // closed overview is noticed at once).
-        let due = st
-            .slots
-            .iter()
-            .filter(|s| s.frame.is_none())
-            .map(|s| s.next.max(last_ask + SPACING))
-            .min();
+        // While a copy is in flight no other is asked for (one at a time), so nothing is due
+        // before it answers: counting the others as due made the wait 0 and the thread spun
+        // (a copy the compositor held for a still window: 97 % of a core in the rig, 2026-12-19).
+        let in_flight = st.slots.iter().any(|s| s.frame.is_some());
+        let due = if in_flight {
+            None
+        } else {
+            st.slots
+                .iter()
+                .map(|s| s.next.max(last_ask + SPACING))
+                .min()
+        };
         let wait = due
             .map_or(100, |d| {
                 d.saturating_duration_since(Instant::now()).as_millis() as i32
@@ -670,28 +866,82 @@ fn follow_loop(
         }
         queue.dispatch_pending(st).ok()?;
         let now = Instant::now();
+        // A copy unanswered for long (a window gone mid-copy, a compositor that holds it) is let
+        // go and tried again later, so one window never stops the others' turns.
         for slot in &mut st.slots {
-            if slot.ready {
+            if slot.frame.is_some()
+                && !slot.ready
+                && !slot.failed
+                && now.saturating_duration_since(slot.asked) > STUCK
+            {
+                if let Some(f) = slot.frame.take() {
+                    f.destroy();
+                }
+                slot.gpu_copy = None;
+                slot.next = now + QUIET;
+            }
+        }
+        for slot in &mut st.slots {
+            if slot.ready
+                && let Some(i) = slot.gpu_copy.take()
+                && let Some(b) = slot.gpu.get(i)
+            {
+                // Copied into GPU memory: sent as it is, for every size (the renderer scales
+                // it), nothing scaled here. Whether it changed is read from a sampled grid
+                // (Hyprland 0.57 says every frame damaged whole): a changed one is shown and the
+                // next copy goes into the other buffer, so the shown one is never written; an
+                // unchanged one is not sent (the other stays shown), its buffer used again, and
+                // the window looked at again later (`QUIET`), as before.
+                let sig = b.sample();
+                let changed = slot.last != Some(sig);
+                slot.next = slot.asked + if changed { FRAME } else { QUIET };
+                if changed {
+                    slot.last = Some(sig);
+                    slot.gpu_next = 1 - i;
+                    match &slot.live {
+                        // Published: the render thread draws it at its next frame, nothing
+                        // sent to the UI thread.
+                        Some(live) => live.publish(b.frame.clone()),
+                        None => {
+                            let live = Arc::new(LiveFrame::new(b.frame.clone()));
+                            slot.live = Some(live.clone());
+                            let f = Frame {
+                                address: slot.job.address.clone(),
+                                width: b.frame.width,
+                                height: b.frame.height,
+                                rgba: Vec::new(),
+                                gpu: Some(live),
+                            };
+                            batch.retain(|o| o.address != f.address);
+                            batch.push(f);
+                        }
+                    }
+                }
+            } else if slot.ready {
                 slot.next = slot.asked + QUIET;
                 if let (Some(b), Some(key)) = (&slot.buffer, slot.offer) {
                     // Safety: the mapping lives as long as `b`; the compositor finished writing.
                     let src = unsafe { std::slice::from_raw_parts(b.ptr as *const u8, b.size) };
                     // Unchanged since the last picture (most windows, most of the time): nothing
                     // is scaled, sent or redrawn.
-                    let sig = signature(src, key);
+                    let sig = signature(src, (key.1, key.2, key.3));
                     let changed = slot.last != Some(sig);
                     // Changing windows come round again soonest; still ones later.
                     slot.next = slot.asked + if changed { FRAME } else { QUIET };
                     if changed {
                         slot.last = Some(sig);
-                        let rgba = compose(src, key, &slot.job, &slot.mask);
-                        batch.retain(|f| f.address != slot.job.address);
-                        batch.push(Frame {
-                            address: slot.job.address.clone(),
-                            width: slot.job.width.max(1),
-                            height: slot.job.height.max(1),
-                            rgba,
-                        });
+                        // One copy from the compositor, every size it is wanted at.
+                        for (t, mask) in slot.job.targets.iter().zip(&slot.masks) {
+                            let f = Frame {
+                                address: slot.job.address.clone(),
+                                width: t.width.max(1),
+                                height: t.height.max(1),
+                                rgba: compose(src, key, t, mask),
+                                gpu: None,
+                            };
+                            batch.retain(|o| !o.same(&f));
+                            batch.push(f);
+                        }
                     }
                 }
             } else if slot.failed {
@@ -737,7 +987,7 @@ pub fn live(jobs: Vec<Job>) -> impl futures::Stream<Item = Vec<Frame>> {
             // Behind: take everything waiting and keep each window's newest picture only.
             while let Ok(more) = rx.try_recv() {
                 for f in more {
-                    v.retain(|o| o.address != f.address);
+                    v.retain(|o| !o.same(&f));
                     v.push(f);
                 }
             }
@@ -762,6 +1012,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![0; 4],
+            gpu: None,
         }
     }
 
@@ -811,8 +1062,7 @@ mod bench {
     fn compose_speed() {
         let key = (super::wl_shm::Format::Xrgb8888, 1920, 1080, 1920 * 4);
         let src: Vec<u8> = (0..1920 * 1080 * 4).map(|i| (i % 251) as u8).collect();
-        let job = super::Job {
-            address: String::new(),
+        let target = super::Target {
             width: 236,
             height: 126,
             radius: 7,
@@ -820,7 +1070,7 @@ mod bench {
         let mask = super::corner_mask(236, 126, 7.0);
         let t = std::time::Instant::now();
         for _ in 0..100 {
-            std::hint::black_box(super::compose(&src, key, &job, &mask));
+            std::hint::black_box(super::compose(&src, key, &target, &mask));
         }
         eprintln!("compose: {} us per frame", t.elapsed().as_micros() / 100);
     }

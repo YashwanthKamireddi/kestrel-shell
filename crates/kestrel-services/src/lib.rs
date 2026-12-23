@@ -2,9 +2,11 @@
 //!
 //! Each service talks to its source directly (sockets, D-Bus, sysfs) and exposes a `stream()` of
 //! full state snapshots plus async commands. None spawns helper processes for data, except where
-//! a module documents it (clipboard history, update checks, night light), and only on demand.
+//! a module documents it (update checks), and only on demand.
 
 pub mod about;
+pub mod activation;
+pub mod agents;
 pub mod airpods;
 pub mod appchooser;
 pub mod apps;
@@ -14,25 +16,34 @@ pub mod away;
 pub mod bluetooth;
 pub mod browser_host;
 pub mod camera;
+pub mod ci;
 pub mod clipboard;
 pub mod clips;
 pub mod clock;
 pub mod compositor;
 pub mod containers;
+pub mod ctm;
 pub mod dbus;
 pub mod ddc;
 pub mod defaults;
+pub mod dev;
+pub mod dictation;
 pub mod disks;
 pub mod displays;
+pub mod easyeffects;
 pub mod filechooser;
 pub mod files;
+pub mod git;
+pub mod gpu_frame;
 pub mod gsettings;
 pub mod health;
+pub mod herdr;
 pub mod housekeeping;
 pub mod hyprland;
 pub mod icons;
 pub mod idle;
 pub mod idle_notify;
+pub mod inhibit;
 pub mod keyring;
 pub mod keys;
 pub mod level;
@@ -53,15 +64,18 @@ pub mod ports;
 pub mod power;
 pub mod pressure;
 pub mod previews;
+pub mod qr;
 pub mod rates;
 pub mod recent;
 pub mod region;
 pub mod rtkit;
 pub mod screensaver;
 pub mod screenshot;
+pub mod screenshot_portal;
 pub mod search;
 pub mod session;
 pub mod sounds;
+pub mod sqlite;
 pub mod stale;
 pub mod stream;
 pub mod system;
@@ -72,6 +86,8 @@ pub mod toggles;
 pub mod trash;
 pub mod tray;
 pub mod updates;
+pub mod upgrade;
+pub mod vault;
 pub mod vpn;
 pub mod wallpapers;
 pub mod web;

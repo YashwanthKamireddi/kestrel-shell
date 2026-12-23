@@ -6,30 +6,97 @@
 //! High priority (a nice level), not realtime: realtime needs RLIMIT_RTTIME, and a thread that
 //! runs past it is killed (a long first frame would take the shell down). PipeWire's own
 //! fallback level is the one used.
+//!
+//! Linux copies a thread's nice level into the threads it creates, so a thread raised before it
+//! creates others raises them too: the GL contexts are made on raised threads, after their
+//! raise is answered (`wait_this_thread_raised`), and Mesa's driver threads made with each
+//! context (iris's threaded context, `gdrv0`, which runs the GL calls the render threads
+//! queue) start at the same level.
+
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 
 /// PipeWire's `nice.level` for its threads (module-rt), within rtkit's MinNiceLevel (-15).
 const NICE: i32 = -11;
 
+/// A thread's raise, answered (raised or refused) once rtkit replied.
+#[derive(Default)]
+struct Ticket {
+    answered: Mutex<bool>,
+    came: Condvar,
+}
+
+impl Ticket {
+    fn answer(&self) {
+        *self.answered.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.came.notify_all();
+    }
+}
+
 type Queue = (
-    mpsc::UnboundedSender<u64>,
-    std::sync::Mutex<Option<mpsc::UnboundedReceiver<u64>>>,
+    mpsc::UnboundedSender<(u64, Arc<Ticket>)>,
+    Mutex<Option<mpsc::UnboundedReceiver<(u64, Arc<Ticket>)>>>,
 );
 
 /// Threads waiting to be raised: queued from any thread at any time, taken by `serve`.
 static QUEUE: std::sync::LazyLock<Queue> = std::sync::LazyLock::new(|| {
     let (tx, rx) = mpsc::unbounded_channel();
-    (tx, std::sync::Mutex::new(Some(rx)))
+    (tx, Mutex::new(Some(rx)))
 });
 
+thread_local! {
+    /// This thread's raise, once asked (`raise_this_thread`).
+    static ASKED: std::cell::RefCell<Option<Arc<Ticket>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Raises the calling thread (any thread; the request is made in the background): a short
-/// time slice at once (`short_slice`), then the priority through rtkit.
+/// time slice at once (`short_slice`), then the priority through rtkit. Once per thread.
 pub fn raise_this_thread() {
-    short_slice();
-    // SAFETY: gettid has no preconditions.
-    let tid = unsafe { libc::gettid() };
-    let _ = QUEUE.0.send(tid as u64);
+    ASKED.with(|a| {
+        let mut a = a.borrow_mut();
+        if a.is_some() {
+            return;
+        }
+        short_slice();
+        let ticket = Arc::new(Ticket::default());
+        // SAFETY: gettid has no preconditions.
+        let tid = unsafe { libc::gettid() };
+        if QUEUE.0.send((tid as u64, ticket.clone())).is_err() {
+            ticket.answer();
+        }
+        *a = Some(ticket);
+    });
+}
+
+/// How long a thread waits for its raise to be answered before it goes on at its own level:
+/// rtkit answers in about a millisecond; the system bus may still be connecting at start.
+const ANSWER_WITHIN: Duration = Duration::from_millis(250);
+
+/// Raises the calling thread (`raise_this_thread`, if it has not asked yet) and waits until
+/// rtkit answered, at most `ANSWER_WITHIN`: for a thread about to create others that must run
+/// at its level (a GL context's driver thread). A refusal answers at once; the thread then
+/// goes on at its own level, as every thread does when rtkit says no.
+pub fn wait_this_thread_raised() {
+    raise_this_thread();
+    let Some(ticket) = ASKED.with(|a| a.borrow().clone()) else {
+        return;
+    };
+    let answered = ticket
+        .answered
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (answered, waited) = ticket
+        .came
+        .wait_timeout_while(answered, ANSWER_WITHIN, |a| !*a)
+        .unwrap_or_else(PoisonError::into_inner);
+    if !*answered && waited.timed_out() {
+        log::warn!(
+            "rtkit: no answer in {} ms; a thread made at its own priority",
+            ANSWER_WITHIN.as_millis()
+        );
+    }
 }
 
 /// The slice the shell's threads ask the scheduler for: they wake, do a frame's work in a
@@ -81,31 +148,39 @@ fn short_slice() {
 
 /// Asks rtkit for every thread queued by `raise_this_thread`, on the runtime it is spawned on.
 /// A refusal (no rtkit, a policy that says no) is logged once and the thread keeps its normal
-/// priority.
+/// priority. Every request is answered (`wait_this_thread_raised`), raised or not.
 pub async fn serve() {
     let Some(mut rx) = QUEUE.1.lock().ok().and_then(|mut r| r.take()) else {
         return;
     };
-    let Ok(bus) = zbus::Connection::system().await else {
-        log::warn!("rtkit: no system bus; threads keep their priority");
-        return;
+    // Calls give up after `dbus::CALL_TIMEOUT`: a wedged rtkit no longer holds every queued
+    // thread's request forever.
+    let bus = match crate::dbus::connect(crate::dbus::Bus::System).await {
+        Ok(bus) => Some(bus),
+        Err(e) => {
+            log::warn!("rtkit: no system bus ({e}); threads keep their priority");
+            None
+        }
     };
     let mut told = false;
-    while let Some(tid) = rx.recv().await {
-        let r = bus
-            .call_method(
-                Some("org.freedesktop.RealtimeKit1"),
-                "/org/freedesktop/RealtimeKit1",
-                Some("org.freedesktop.RealtimeKit1"),
-                "MakeThreadHighPriority",
-                &(tid, NICE),
-            )
-            .await;
-        if let Err(e) = r
-            && !told
-        {
-            told = true;
-            log::warn!("rtkit: thread priority not raised ({e})");
+    while let Some((tid, ticket)) = rx.recv().await {
+        if let Some(bus) = &bus {
+            let r = bus
+                .call_method(
+                    Some("org.freedesktop.RealtimeKit1"),
+                    "/org/freedesktop/RealtimeKit1",
+                    Some("org.freedesktop.RealtimeKit1"),
+                    "MakeThreadHighPriority",
+                    &(tid, NICE),
+                )
+                .await;
+            if let Err(e) = r
+                && !told
+            {
+                told = true;
+                log::warn!("rtkit: thread priority not raised ({e})");
+            }
         }
+        ticket.answer();
     }
 }

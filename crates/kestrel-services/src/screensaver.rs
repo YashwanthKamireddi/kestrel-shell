@@ -1,8 +1,8 @@
 //! `org.freedesktop.ScreenSaver` on the session bus, served by `kestrel idle`: apps that must
 //! keep the screen on (a browser playing a video, a presentation) call `Inhibit` and get a
-//! cookie, and `UnInhibit` with it when done. xdg-desktop-portal-gtk's Inhibit portal falls back
-//! to this name when there is no gnome-session (its `src/inhibit.c`), so portal apps land here
-//! too.
+//! cookie, and `UnInhibit` with it when done. Portal apps land here too: kestrel's Inhibit
+//! backend (crate::inhibit) asks this name, as xdg-desktop-portal-gtk's does with no
+//! gnome-session (its `src/inhibit.c`).
 //!
 //! As KDE (PowerDevil's `PolicyAgent`), hypridle (`handleDbusScreensaver`) and DMS
 //! (`core/internal/server/freedesktop/screensaver.go`) do it: each inhibitor is kept with the

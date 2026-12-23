@@ -5,13 +5,17 @@
 //!
 //! - FileChooser: kestrel's file picker (crate::filechooser).
 //! - AppChooser: "Open with…" (crate::appchooser).
+//! - Screenshot: a screenshot or a colour off the screen, through kestrel's own picker and
+//!   loupe (crate::screenshot_portal).
+//! - Inhibit: apps keeping the session from idling, sleeping or ending, through the idle
+//!   manager and logind (crate::inhibit).
 //! - Settings: the appearance apps follow (`org.freedesktop.appearance`): dark, kestrel's own
 //!   accent colour (from the wallpaper or chosen), contrast, reduced motion. The frontend asks
 //!   every Settings backend and the first listed wins per key (xdg-desktop-portal 1.22,
 //!   src/settings.c), so GNOME's font, cursor and icon keys still come from the GTK backend
 //!   listed after kestrel.
 
-use crate::{appchooser, filechooser};
+use crate::{appchooser, filechooser, inhibit, screenshot_portal};
 use futures::Stream;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -20,7 +24,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Value};
 
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.kestrel";
-const PATH: &str = "/org/freedesktop/portal/desktop";
+pub(crate) const PATH: &str = "/org/freedesktop/portal/desktop";
 const APPEARANCE: &str = "org.freedesktop.appearance";
 
 /// How apps should look, as kestrel looks.
@@ -30,8 +34,6 @@ pub struct Appearance {
     pub accent: Option<(f64, f64, f64)>,
     /// Higher contrast asked for.
     pub high_contrast: bool,
-    /// Less motion asked for.
-    pub reduced_motion: bool,
 }
 
 impl Appearance {
@@ -41,10 +43,11 @@ impl Appearance {
             // kestrel is dark: apps are asked to be too (1: prefer dark).
             ("color-scheme", OwnedValue::from(1u32)),
             ("contrast", OwnedValue::from(u32::from(self.high_contrast))),
-            (
-                "reduced-motion",
-                OwnedValue::from(u32::from(self.reduced_motion)),
-            ),
+            // Reduce (1): the whole desktop has no motion (an order 2026-12-14: kestrel's own
+            // removed, Hyprland's window animations off), so apps that honour it (GTK 4 and
+            // libadwaita, browsers' prefers-reduced-motion) are asked for none either. Said here,
+            // so the GTK backend listed after kestrel does not answer it instead.
+            ("reduced-motion", OwnedValue::from(1u32)),
         ];
         if let Some((r, g, b)) = self.accent
             && let Ok(c) = OwnedValue::try_from(Value::from((r, g, b)))
@@ -154,6 +157,8 @@ pub enum Event {
     File(filechooser::Event),
     /// Which app should open something ("Open with…").
     OpenWith(appchooser::Event),
+    /// A screenshot or a colour off the screen, or a request the app took back.
+    Shot(screenshot_portal::Event),
 }
 
 /// Apps' requests, as they come. Owns the backend's name while it runs.
@@ -162,12 +167,14 @@ pub fn stream() -> impl Stream<Item = Event> {
     crate::stream::channel(4, async |mut out| {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (atx, mut arx) = tokio::sync::mpsc::unbounded_channel();
+        let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel();
         let conn = async {
             crate::dbus::builder(crate::dbus::Bus::Session, crate::dbus::CALL_TIMEOUT)?
                 .serve_at(PATH, filechooser::Chooser::new(tx))?
                 .serve_at(PATH, appchooser::Chooser::new(atx))?
+                .serve_at(PATH, screenshot_portal::Shooter::new(stx))?
                 .serve_at(PATH, Settings)?
-                .name(BUS_NAME)?
+                .serve_at(PATH, inhibit::Inhibit)?
                 .build()
                 .await
         }
@@ -175,20 +182,28 @@ pub fn stream() -> impl Stream<Item = Event> {
         let conn = match conn {
             Ok(c) => c,
             Err(e) => {
-                log::warn!("portal: {e}");
+                log::error!("portal: the bus connection could not be made ({e})");
                 return;
             }
         };
+        if let Err(e) = crate::dbus::own(&conn, BUS_NAME).await {
+            log::error!("portal: {e}");
+            return;
+        }
         *CONN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
+        let follow = inhibit::follow_idle_manager(&conn);
+        let mut follow = std::pin::pin!(follow);
         loop {
             // Until the bus goes (the choosers keep their senders, so nothing else would end
             // this): then the name is taken again on a new connection.
             let e = tokio::select! {
                 Some(r) = rx.recv() => Event::File(r),
                 Some(a) = arx.recv() => Event::OpenWith(a),
+                Some(s) = srx.recv() => Event::Shot(s),
                 () = conn.closed() => break,
+                () = &mut follow => break,
                 else => break,
             };
             if out.send(e).await.is_err() {
@@ -198,6 +213,7 @@ pub fn stream() -> impl Stream<Item = Event> {
         *CONN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        inhibit::clear();
     })
 }
 

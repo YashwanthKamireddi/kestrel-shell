@@ -28,6 +28,10 @@ pub mod keyboard {
         },
         /// Shift, Ctrl, Alt, Super or Caps Lock changed.
         ModifiersChanged(Modifiers),
+        /// The surface got the keyboard (`wl_keyboard.enter`): keys come to it from now on.
+        Entered,
+        /// The surface lost the keyboard (`wl_keyboard.leave`).
+        Left,
     }
 
     /// A key: a named one, or the character it stands for.
@@ -103,6 +107,16 @@ pub mod keyboard {
         #[must_use]
         pub const fn empty() -> Self {
             Self(0)
+        }
+        /// Its flags as bits (for keeping it in an atomic).
+        #[must_use]
+        pub const fn bits(self) -> u8 {
+            self.0
+        }
+        /// From `bits`; bits of no flag are dropped.
+        #[must_use]
+        pub const fn from_bits(bits: u8) -> Self {
+            Self(bits & 31)
         }
         #[must_use]
         pub const fn contains(self, other: Self) -> bool {

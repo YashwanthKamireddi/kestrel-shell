@@ -7,6 +7,7 @@
 //! has it): messages come from input, outputs, the session lock, configures, its tasks and its
 //! subscriptions, one at a time, on this loop's thread.
 
+pub mod activation;
 mod cursor;
 pub mod event;
 pub mod geom;
@@ -22,7 +23,8 @@ pub use event::Event;
 pub use event::{keyboard, mouse, window};
 pub use geom::{Point, Rectangle, Size};
 pub use handover::{
-    Below, Handover, Lease, configured_size, connection, hand_over, hand_over_below, set_committer,
+    Below, Handover, Lease, Placer, configured_size, connection, hand_over, hand_over_below,
+    set_committer,
 };
 pub use run::{Application, Error, application};
 pub use settings::{
@@ -31,3 +33,4 @@ pub use settings::{
 };
 pub use subscription::{Subscription, stream, time};
 pub use task::Task;
+pub use wayland::{last_press, modifiers};

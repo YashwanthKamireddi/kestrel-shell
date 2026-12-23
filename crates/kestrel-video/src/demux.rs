@@ -227,20 +227,24 @@ impl Demuxer {
             return Err("not an MP4, MOV, MKV or WebM file".into());
         };
         // What the container did not say about colour, from the first picture's bitstream
-        // (its parameter sets and SEI, or the AV1 sequence header and metadata OBUs).
-        if let Some(p) = d.next_packet()? {
-            use crate::colour::{from_av1, from_h264, from_hevc};
-            let stream = match d.info.codec {
-                Codec::H264 => from_h264(&p.data),
-                Codec::Hevc => from_hevc(&p.data),
-                Codec::Av1 => from_av1(&p.data),
-                _ => Default::default(),
-            };
-            d.info.colour = d.info.colour.or(stream);
-            d.info.stream = crate::caps::stream_of(d.info.codec, &p.data)
-                .inspect_err(|e| log::info!("video: {}: {e}", path.display()))
-                .ok();
-        }
+        // (its parameter sets and SEI, or the AV1 sequence header and metadata OBUs). A stream
+        // whose header can't be read is not opened: read as unknown, it went to the decoder
+        // unchecked (`caps::check`), the clip that most needed checking (QA 2026-12-05).
+        let p = d
+            .next_packet()?
+            .ok_or_else(|| "the clip has no pictures".to_string())?;
+        use crate::colour::{from_av1, from_h264, from_hevc};
+        let stream = match d.info.codec {
+            Codec::H264 => from_h264(&p.data),
+            Codec::Hevc => from_hevc(&p.data),
+            Codec::Av1 => from_av1(&p.data),
+            _ => Default::default(),
+        };
+        d.info.colour = d.info.colour.or(stream);
+        d.info.stream = Some(
+            crate::caps::stream_of(d.info.codec, &p.data)
+                .map_err(|e| format!("its stream's header can't be read: {e}"))?,
+        );
         d.rewind()?;
         Ok(d)
     }

@@ -1,6 +1,10 @@
 # What kestrel's surfaces do (behaviour only, no look)
 
-The base for kestrel's own design (2026-11-19: build our own look; learn how things
+**2026-12-14: no motion.** Decided: every change is drawn at once. Where a line below says
+how something animates (grows, fades, springs, staggers, breathes), only the behaviour stays;
+the motion is gone (docs/DESIGN.md, Motion).
+
+The base for kestrel's own design (a call, 2026-11-19: build our own look; learn how things
 work from the best shells). Every line here is behaviour: what happens, when, and why. How it
 looks (shapes, colours, sizes, fonts) is decided from pictures, separately.
 Source of each idea: docs/research/P3DROVFX.md (section in brackets) unless said otherwise.
@@ -48,7 +52,7 @@ Source of each idea: docs/research/P3DROVFX.md (section in brackets) unless said
   appears only while it has something to say (mic only when muted, VPN while connected...);
   appearing = reserve the room, then show the icon; leaving = hide the icon, then release the
   room (a glyph never clipped by a container resizing at once); state changes animate *a part
-  of the glyph* (no pulses for p3dro; kestrel keeps its breathing icons); nothing
+  of the glyph* (no pulses for p3dro; a call: kestrel keeps its breathing icons); nothing
   animates for 1.4 s after start (§7.8).
 - **Battery**: low under 20 %, critical 5 %; "full" only if configured; charging / held at
   limit shown distinctly (§7.9).
