@@ -91,6 +91,14 @@ pub async fn system() -> zbus::Result<Connection> {
     CONN.get().await
 }
 
+/// The system bus, kept for calls polkit may answer by asking the user for the user's password (a time
+/// zone, the computer's name, a drive opened): a person typing gets as long as a Bluetooth
+/// pairing does, not the 25 s a daemon gets.
+pub async fn system_asking() -> zbus::Result<Connection> {
+    static CONN: Kept = Kept::with_timeout(Bus::System, Duration::from_secs(180));
+    CONN.get().await
+}
+
 pub async fn proxy<'a>(
     c: &Connection,
     dest: &'a str,
@@ -158,24 +166,21 @@ pub async fn get_all(
 /// For an agent registered with a daemon (polkit, BlueZ): resolves once `c` closes (the bus
 /// went) or `name` gets a new owner (the daemon restarted and forgot its agents), so the
 /// agent's stream ends and `stream::forever` registers it again. Listening starts when this is
-/// called, before the registration it guards, so a restart in between is not missed.
+/// called, before the registration it guards, so a restart in between is not missed. An error
+/// when the listening can't be set up, so the registration fails and is tried again: before,
+/// it waited forever and a daemon restart was never seen (password and pairing prompts stopped
+/// until the shell restarted).
 pub async fn restarted(
     c: &Connection,
     name: &'static str,
-) -> impl std::future::Future<Output = ()> + use<> {
+) -> zbus::Result<impl std::future::Future<Output = ()> + use<>> {
     let c = c.clone();
-    let owners = match zbus::fdo::DBusProxy::new(&c).await {
-        Ok(d) => d
-            .receive_name_owner_changed_with_args(&[(0, name)])
-            .await
-            .ok(),
-        Err(_) => None,
-    };
-    async move {
+    let mut owners = zbus::fdo::DBusProxy::new(&c)
+        .await?
+        .receive_name_owner_changed_with_args(&[(0, name)])
+        .await?;
+    Ok(async move {
         let back = async {
-            let Some(mut owners) = owners else {
-                return std::future::pending().await;
-            };
             while let Some(ch) = owners.next().await {
                 if ch.args().is_ok_and(|a| a.new_owner().is_some()) {
                     log::info!("{name} restarted: registering again");
@@ -187,7 +192,7 @@ pub async fn restarted(
             () = c.closed() => {}
             () = back => {}
         }
-    }
+    })
 }
 
 /// What `changes_seen` hands its watcher: a signal from the service, or a sign that everything
@@ -260,7 +265,7 @@ const RETRY_MOST: Duration = Duration::from_secs(60);
 ///   "not available") is shown, never the last answer from before it went;
 /// - it failed for a passing reason (a timeout, a busy daemon): what is shown stays, so
 ///   nothing flashes as missing, and it is read again soon even if the service says nothing
-///   more; said once in the log, not on every try.
+///   more; said once in the log and on its health row (not answering), not on every try.
 ///
 /// Returns when `changes` ends (the connection closed: `stream::forever` connects again) or
 /// the shell stopped listening.
@@ -279,9 +284,18 @@ pub async fn follow<T, R, Fut>(
     let mut retry: Option<Duration> = None;
     loop {
         let got = outcome(read().await);
+        // Said once per change, in the log and on the service's health row ("not answering",
+        // with the reason): the state shown is then known to be from before, and a first read
+        // that fails is seen at all (before, nothing was sent and health said running).
         match (&got, retry) {
-            (Ok(_), Some(_)) => log::info!("{what}: read again"),
-            (Err(e), None) => log::warn!("{what}: read failed, the last state is kept ({e})"),
+            (Ok(_), Some(_)) => {
+                log::info!("{what}: read again");
+                crate::health::answering(Ok(()));
+            }
+            (Err(e), None) => {
+                log::error!("{what}: read failed, the last state is kept ({e})");
+                crate::health::answering(Err(format!("not answering: {e}")));
+            }
             _ => {}
         }
         retry = match &got {
@@ -343,6 +357,24 @@ pub fn debounce<S: Stream<Item = ()> + Unpin>(s: S, quiet: Duration) -> impl Str
             }
         }
     })
+}
+
+/// Takes `name` on `conn` for good: never queued, never given up to another program asking to
+/// replace it (zbus's default flags allow replacement: a notification daemon started with
+/// `--replace` took kestrel's notifications while its health said running, QA 2026-12-05).
+/// An error when another program holds it.
+pub async fn own(conn: &zbus::Connection, name: &str) -> Result<(), String> {
+    let n = zbus::names::WellKnownName::try_from(name).map_err(|e| e.to_string())?;
+    match conn
+        .request_name_with_flags(n, zbus::fdo::RequestNameFlags::DoNotQueue.into())
+        .await
+    {
+        Ok(
+            zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner,
+        ) => Ok(()),
+        Ok(r) => Err(format!("{name} is held by another program ({r:?})")),
+        Err(e) => Err(format!("{name}: {e}")),
+    }
 }
 
 #[cfg(test)]

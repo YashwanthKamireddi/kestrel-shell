@@ -280,32 +280,48 @@ pub fn stream() -> impl futures::Stream<Item = String> {
     use futures::SinkExt;
     use tokio::io::AsyncBufReadExt;
     crate::stream::channel(8, async |mut out| {
+        // The installed path, as the polkit policy names it (its exec.path annotation):
+        // pkexec allows only that program.
         let child = tokio::process::Command::new("pkexec")
             .args(["/usr/bin/kestrel", "keys-helper"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn();
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
-                log::warn!("keys: the helper did not start: {e}");
+                log::error!("keys: the helper did not start: {e}");
                 return;
             }
         };
         // Held until this ends: its closing is what ends the helper.
         let _input = child.stdin.take();
-        let Some(stdout) = child.stdout.take() else {
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            log::error!("keys: the helper's output can't be read");
             return;
         };
+        // What pkexec or the helper says (a refusal, the helper's error) goes to the log:
+        // before, it went nowhere and the key overlay never showed, unsaid. A task of its own,
+        // which ends when the helper does (its pipe closes).
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                log::error!("keys helper: {l}");
+            }
+        });
         let mut lines = tokio::io::BufReader::new(stdout).lines();
         while let Ok(Some(l)) = lines.next_line().await {
             if out.send(l).await.is_err() {
                 return;
             }
         }
-        log::info!("keys: the helper ended");
+        match child.wait().await {
+            Ok(s) if s.success() => log::info!("keys: the helper ended"),
+            Ok(s) => log::error!("keys: the helper ended with {s}"),
+            Err(e) => log::error!("keys: the helper's end can't be read: {e}"),
+        }
     })
 }
 

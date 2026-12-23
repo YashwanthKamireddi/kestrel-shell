@@ -74,6 +74,9 @@ pub struct Request {
     pub choices: Vec<Choice>,
     /// Saving several files (`SaveFiles`): their names, saved into the folder chosen.
     pub files: Vec<String>,
+    /// The app asking (the portal's app id, "" when it has none): each remembers its own last
+    /// folder.
+    pub app: String,
 }
 
 /// What was chosen: the files, the filter in use (an index into the request's filters; `None`
@@ -104,7 +107,7 @@ pub enum Answer {
 #[derive(Clone, Debug)]
 pub enum Event {
     /// Show the picker for this.
-    Ask(Request),
+    Ask(Box<Request>),
     /// The app took request `id` back (`Request.Close`: it gave up, or quit): the picker goes
     /// without an answer.
     Gone(u64),
@@ -144,6 +147,8 @@ pub fn local(
             accept: String::new(),
             choices: Vec::new(),
             files: Vec::new(),
+            // kestrel's own questions remember their folder together.
+            app: "kestrel".into(),
         },
         rx,
     )
@@ -193,11 +198,36 @@ fn byte_path(b: Vec<u8>) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(b))
 }
 
+/// A GTK label as shown: its mnemonic mark (`_` before the access key) taken out, a doubled
+/// `__` kept as one `_` ("_Upload" is "Upload"; "Save__as" is "Save_as"). Taking every `_` out
+/// lost real ones.
+pub fn without_mnemonic(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut c = label.chars().peekable();
+    while let Some(ch) = c.next() {
+        if ch == '_' {
+            if c.peek() == Some(&'_') {
+                c.next();
+                out.push('_');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Where each of `names` goes in `dir`, as GTK's backend does for `SaveFiles`: a name already
 /// there (or given twice) gets " (2)", " (3)"… before its extension, so nothing is overwritten.
+/// Only a name's last part is taken: an app's "../x" or "/etc/x" went outside the folder chosen;
+/// a name with nothing left ("..", "") is saved as "Untitled".
 pub fn unique_in(dir: &std::path::Path, names: &[String]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::with_capacity(names.len());
     for n in names {
+        let n = &std::path::Path::new(n).file_name().map_or_else(
+            || "Untitled".to_string(),
+            |f| f.to_string_lossy().into_owned(),
+        );
         let base = std::path::Path::new(n);
         let stem = base
             .file_stem()
@@ -246,6 +276,7 @@ impl Chooser {
         server: &zbus::ObjectServer,
         handle: OwnedObjectPath,
         how: Ask,
+        app: String,
         title: String,
         o: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
@@ -295,9 +326,20 @@ impl Chooser {
                     initial,
                 })
                 .collect();
-        let mut folder = get::<Vec<u8>>(&o, "current_folder")
-            .map(byte_path)
-            .filter(|p| p.is_dir());
+        // A folder asked for that can't be used is said (it opened home without a word).
+        let asked = get::<Vec<u8>>(&o, "current_folder").map(byte_path);
+        if asked.is_none()
+            && let Some(v) = o.get("current_folder")
+        {
+            log::warn!("file picker: {app}'s current_folder is not bytes: {v:?}");
+        }
+        let mut folder = asked.filter(|p| {
+            let there = p.is_dir();
+            if !there {
+                log::warn!("file picker: {app} asked for {}: not a folder", p.display());
+            }
+            there
+        });
         let mut name: String = get(&o, "current_name").unwrap_or_default();
         // Saving a file that is already somewhere: there, under its name.
         if how == Ask::Save
@@ -330,9 +372,12 @@ impl Chooser {
             current,
             name,
             folder,
-            accept: get(&o, "accept_label").unwrap_or_default(),
+            accept: get::<String>(&o, "accept_label")
+                .map(|l| without_mnemonic(&l))
+                .unwrap_or_default(),
             choices,
             files: files.clone(),
+            app,
         };
         let (tx, rx) = oneshot::channel();
         if let Ok(mut w) = WAITING.lock() {
@@ -349,7 +394,7 @@ impl Chooser {
             )
             .await
             .unwrap_or(false);
-        if self.tx.send(Event::Ask(req)).is_err() {
+        if self.tx.send(Event::Ask(Box::new(req))).is_err() {
             answer(id, Answer::Cancel);
         }
         let got = rx.await;
@@ -395,36 +440,38 @@ impl Chooser {
         &self,
         #[zbus(object_server)] server: &zbus::ObjectServer,
         handle: OwnedObjectPath,
-        _app_id: String,
+        app_id: String,
         _parent_window: String,
         title: String,
         options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        self.ask(server, handle, Ask::Open, title, options).await
+        self.ask(server, handle, Ask::Open, app_id, title, options)
+            .await
     }
 
     async fn save_file(
         &self,
         #[zbus(object_server)] server: &zbus::ObjectServer,
         handle: OwnedObjectPath,
-        _app_id: String,
+        app_id: String,
         _parent_window: String,
         title: String,
         options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        self.ask(server, handle, Ask::Save, title, options).await
+        self.ask(server, handle, Ask::Save, app_id, title, options)
+            .await
     }
 
     async fn save_files(
         &self,
         #[zbus(object_server)] server: &zbus::ObjectServer,
         handle: OwnedObjectPath,
-        _app_id: String,
+        app_id: String,
         _parent_window: String,
         title: String,
         options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        self.ask(server, handle, Ask::SaveMany, title, options)
+        self.ask(server, handle, Ask::SaveMany, app_id, title, options)
             .await
     }
 }
@@ -436,9 +483,22 @@ mod tests {
         let d = std::env::temp_dir().join(format!("kestrel-unique-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("a.txt"), "").unwrap();
+        // Never outside the folder.
+        let out = super::unique_in(&d, &["../x".into(), "/etc/y".into(), "..".into()]);
+        assert!(
+            out.iter().all(|p| p.parent() == Some(d.as_path())),
+            "{out:?}"
+        );
         let got = super::unique_in(&d, &["a.txt".into(), "b".into(), "b".into()]);
         assert_eq!(got, [d.join("a (2).txt"), d.join("b"), d.join("b (2)")]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mnemonic_marks_go_real_underscores_stay() {
+        assert_eq!(super::without_mnemonic("_Upload"), "Upload");
+        assert_eq!(super::without_mnemonic("Save__as_copy"), "Save_ascopy");
+        assert_eq!(super::without_mnemonic("my__file"), "my_file");
     }
 
     #[test]

@@ -2,7 +2,8 @@
 
 Six crates are vendored and patched: tiny-skia, the CPU rasteriser kestrel-scene draws with,
 cosmic-text, which shapes kestrel's text, cros-libva and cros-codecs, the VA-API bindings and
-decoders under kestrel-video, and matroska-demuxer, which reads its MKV/WebM clips. Every
+decoders under kestrel-video, matroska-demuxer, which reads its MKV/WebM clips, and pipewire,
+the bindings the sound service talks to PipeWire through. Every
 change against the published source is listed below (numbered as they were when four crates were
 vendored). In the code most are marked `kestrel patch` or `kestrel:`, so `grep -rn kestrel
 vendor/` finds them.
@@ -10,10 +11,11 @@ vendor/` finds them.
 | Directory | Original | Wired in |
 |---|---|---|
 | `tiny-skia/` | crates.io `tiny-skia` 0.11.4 (BSD-3-Clause) | `[patch.crates-io]` |
-| `cosmic-text/` | crates.io `cosmic-text` 0.15.0 (MIT OR Apache-2.0) | `[patch.crates-io]` |
+| `cosmic-text/` | crates.io `cosmic-text` 0.19.0 (MIT OR Apache-2.0) | `[patch.crates-io]` |
 | `cros-libva/` | crates.io `cros-libva` 0.0.12 (BSD-3-Clause) | `[patch.crates-io]` |
 | `cros-codecs/` | crates.io `cros-codecs` 0.0.6 (BSD-3-Clause) | `[patch.crates-io]` |
 | `matroska-demuxer/` | crates.io `matroska-demuxer` 0.8.1 (Zlib OR MIT OR Apache-2.0) | `[patch.crates-io]` |
+| `pipewire/` | crates.io `pipewire` 0.10.1 (MIT) | `[patch.crates-io]` |
 
 Files that differ only by packaging are not patches: `.cargo-ok`, `Cargo.toml.orig`,
 `.cargo_vcs_info.json` and `Cargo.lock`.
@@ -47,10 +49,14 @@ with its own buffers. Their notes are in git history (this file before that day)
     comment still says "Vendored for one change (SUPERSAMPLE_SHIFT)", which 21 made out of date.
     Not for upstream.
 
-## cosmic-text (0.15.0)
+## cosmic-text (0.19.0)
 
-Vendored 2026-11-22 without its screenshots, sample texts, test fonts and shell scripts (not
-built).
+Vendored 2026-11-22 (0.15.0) without its screenshots, sample texts, test fonts and shell scripts
+(not built); moved to 0.19.0 on 2026-12-16 with patches 40-45 carried over (44 rebased onto
+0.19's variable-weight match: the filter it drops now also took variable faces; the keys stay
+sorted by weight difference). 0.19's own: lazy `Buffer` setters (no font system passed),
+ellipsizing at the start, middle or end, ligature-safe line breaks, variable fonts matched on
+their `wght` axis. kestrel's 146 headless shots are identical but for the clock.
 
 40. **Fallback families at their nearest weight**: the script and common fallback stages take a
     listed family's face closest in weight (the match keys are sorted by weight difference), not
@@ -214,3 +220,14 @@ starved with no picture waiting to be shown). Measured: a 4K 10-bit HEVC clip 15
 (73 MB less), 4K60 H.264 18 to 15 (37 MB), 1440p60 H.264 17 to 14; every test clip and seven
 real clips played through with no picture late and no buffer added.
 
+## 54. pipewire: param enumerations return their sequence number (2026-12-02)
+
+`vendor/pipewire` (`kestrel patch 54`, `src/node.rs` and `src/device.rs`). `Node::enum_params`
+and `Device::enum_params` dropped the C call's return value. Over the native protocol the `seq`
+given is not sent: the request carries its own message's number (`SPA_RESULT_RETURN_ASYNC`),
+which `pw_node_enum_params` returns and every `param` reply carries. pipewire-pulse matches
+replies to their enumeration by that returned number (manager.c); without it the sound
+service's graph matched them by the number it gave, kept none, and found no outputs (seen live:
+replies carried 1073741837.. while 1.. was asked). Both now return the call's `SpaResult`.
+Upstream: 0.10.1 is the latest release, its source marks it `FIXME: Return result?`. Keep until
+upstream returns it.

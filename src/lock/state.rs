@@ -99,6 +99,8 @@ pub struct Lock {
     /// The attempt being checked, if any.
     checking: Option<u64>,
     attempts: u64,
+    /// Locked out by PAM (pam_faillock: "(9 minutes left to unlock)") until about then.
+    pub locked_until: Option<std::time::Instant>,
     /// Accepted before the compositor confirmed the lock: unlock as soon as it does.
     accepted: Option<Accepted>,
 }
@@ -112,6 +114,7 @@ impl Default for Lock {
             session: Session::Asked,
             checking: None,
             attempts: 0,
+            locked_until: None,
             accepted: None,
         }
     }
@@ -131,11 +134,26 @@ impl Lock {
             return Effect::None;
         }
         if self.checking.is_some() {
-            // Typing waits for the answer; Esc gives up on it (a PAM module that hangs can
-            // never leave the screen unusable). Its answer is then ignored.
-            if input == Input::Clear {
-                self.checking = None;
-                self.status = Status::None;
+            // While one attempt is checked, what is typed is the next one (it was dropped: a
+            // retype started during PAM's 3 s delay after a mistake lost its first letters and
+            // failed again, toward faillock's lockout: audit 2026-12-03). Enter waits for the
+            // answer; Esc gives up on it (a PAM module that hangs can never leave the screen
+            // unusable) and its answer is then ignored.
+            match input {
+                Input::Text(chars) => {
+                    for c in chars.iter() {
+                        self.input.push(c);
+                    }
+                }
+                Input::Backspace => {
+                    self.input.pop();
+                }
+                Input::Clear => {
+                    self.checking = None;
+                    self.input.clear();
+                    self.status = Status::None;
+                }
+                Input::Submit => {}
             }
             return Effect::None;
         }
@@ -188,6 +206,10 @@ impl Lock {
                 }
             }
             Verdict::Rejected(said) => {
+                self.locked_until = said
+                    .iter()
+                    .find_map(|l| minutes_left(l))
+                    .map(|m| std::time::Instant::now() + std::time::Duration::from_secs(60 * m));
                 self.status = Status::Wrong(if said.is_empty() {
                     None
                 } else {
@@ -210,6 +232,18 @@ impl Lock {
             None => Effect::None,
         }
     }
+}
+
+/// The minutes PAM says are left before the account may try again ("(9 minutes left to
+/// unlock)", "1 minute left"), if it says so.
+fn minutes_left(line: &str) -> Option<u64> {
+    let lower = line.to_lowercase();
+    let at = lower.find("minute")?;
+    lower[..at]
+        .split(|c: char| !c.is_ascii_digit())
+        .rfind(|w| !w.is_empty())?
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]
@@ -250,6 +284,42 @@ mod tests {
         }
         assert!(l.input.is_empty());
         assert_eq!(l.status, Status::Checking);
+    }
+
+    #[test]
+    fn typing_while_checking_is_kept_for_the_next_attempt() {
+        let mut l = locked();
+        typed(&mut l, "nope");
+        let n = submit(&mut l);
+        typed(&mut l, "right");
+        assert_eq!(l.input.bytes(), b"right");
+        l.verdict(n, Verdict::Rejected(vec![]));
+        assert_eq!(l.input.bytes(), b"right");
+        match l.key(Input::Submit) {
+            Effect::Check(m, p) => {
+                assert_eq!(m, n + 1);
+                assert_eq!(p.bytes(), b"right");
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn a_lockout_is_counted_down_from_pams_minutes() {
+        assert_eq!(minutes_left("(9 minutes left to unlock)"), Some(9));
+        assert_eq!(minutes_left("1 minute left"), Some(1));
+        assert_eq!(minutes_left("The account is locked."), None);
+        let mut l = locked();
+        typed(&mut l, "x");
+        let n = submit(&mut l);
+        l.verdict(
+            n,
+            Verdict::Rejected(vec![
+                "The account is locked.".into(),
+                "(9 minutes left to unlock)".into(),
+            ]),
+        );
+        assert!(l.locked_until.is_some());
     }
 
     #[test]
@@ -335,12 +405,12 @@ mod tests {
     }
 
     #[test]
-    fn typing_waits_while_checking() {
+    fn enter_waits_while_checking() {
         let mut l = locked();
         typed(&mut l, "a");
         submit(&mut l);
         typed(&mut l, "b");
-        assert!(l.input.is_empty());
+        assert_eq!(l.input.bytes(), b"b");
         assert!(matches!(l.key(Input::Submit), Effect::None));
     }
 

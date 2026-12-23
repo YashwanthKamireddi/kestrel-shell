@@ -1,5 +1,5 @@
 //! This Hyprland session's processes. Another session's, or a nested test compositor's, are
-//! not this shell's to show or touch: a recorder, hypridle or hyprsunset is matched by name and
+//! not this shell's to show or touch: a recorder or hypridle is matched by name and
 //! by the session it runs in (its `HYPRLAND_INSTANCE_SIGNATURE`). Before, the recorder check
 //! matched by name only, so a recording in one session showed a recording timer in every
 //! kestrel on the machine.

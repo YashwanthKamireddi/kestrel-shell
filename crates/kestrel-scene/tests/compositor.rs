@@ -1,14 +1,10 @@
-//! Damage, incremental drawing and retargeting through the compositor, on a simulated clock.
+//! Damage and incremental drawing through the compositor, on a simulated clock.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kestrel_scene::{Compositor, Content, Ids, LayerId, Motion, Op, Prop, Px, Rect, Transaction};
+use kestrel_scene::{Compositor, Content, Ids, LayerId, Op, Prop, Px, Rect, Transaction};
 use tiny_skia::Pixmap;
-
-/// Typical opening and closing springs (the shell's `tok::SPRING_OPEN` / `SPRING_CLOSE`).
-const OPEN: (f32, f32) = (19.5, 0.85);
-const CLOSE: (f32, f32) = (30.0, 0.95);
 
 const W: u32 = 200;
 const H: u32 = 160;
@@ -43,18 +39,10 @@ impl Rig {
         self.comp.frame(self.t)
     }
 
-    /// The same scene (with every animation already at rest) drawn whole on a new target.
+    /// The same scene drawn whole on a new target.
     fn fresh(&self) -> Pixmap {
         let mut c = Compositor::new(W, H).expect("size");
-        c.apply(self.log.iter().cloned().map(|op| match op {
-            Op::Set { id, prop, .. } => Op::Set {
-                id,
-                prop,
-                to: self.comp.value(id, prop).unwrap_or(0.0),
-                motion: None,
-            },
-            op => op,
-        }));
+        c.apply(self.log.iter().cloned());
         c.frame(self.t);
         c.pixmap().clone()
     }
@@ -73,12 +61,12 @@ fn changed_pixels(a: &Pixmap, b: &Pixmap) -> Vec<(i32, i32)> {
 fn scene(rig: &mut Rig) -> (LayerId, LayerId) {
     let mut tx = Transaction::new();
     let bg = rig.ids.create(&mut tx, None, Content::Rect);
-    tx.frame(bg, Rect::new(0.0, 0.0, W as f32, H as f32), None)
-        .color(bg, [0.1, 0.1, 0.12, 1.0], None);
+    tx.frame(bg, Rect::new(0.0, 0.0, W as f32, H as f32))
+        .color(bg, [0.1, 0.1, 0.12, 1.0]);
     let card = rig.ids.create(&mut tx, None, Content::RoundedRect);
-    tx.frame(card, Rect::new(20.0, 20.0, 40.0, 40.0), None)
-        .color(card, [0.9, 0.5, 0.2, 1.0], None)
-        .radius(card, [8.0; 4], None);
+    tx.frame(card, Rect::new(20.0, 20.0, 40.0, 40.0))
+        .color(card, [0.9, 0.5, 0.2, 1.0])
+        .radius(card, [8.0; 4]);
     rig.commit(tx);
     (bg, card)
 }
@@ -129,16 +117,13 @@ fn separate_changes_stay_separate() {
             "Hello", 14.0, 400,
         ))),
     );
-    tx.frame(a, Rect::new(10.0, 10.0, 20.0, 20.0), None).frame(
-        b,
-        Rect::new(120.0, 100.0, 50.0, 14.0),
-        None,
-    );
+    tx.frame(a, Rect::new(10.0, 10.0, 20.0, 20.0))
+        .frame(b, Rect::new(120.0, 100.0, 50.0, 14.0));
     rig.commit(tx);
     rig.frame();
     let mut tx = Transaction::new();
-    tx.color(a, [1.0, 0.0, 0.0, 1.0], None)
-        .color(b, [0.0, 1.0, 0.0, 1.0], None);
+    tx.color(a, [1.0, 0.0, 0.0, 1.0])
+        .color(b, [0.0, 1.0, 0.0, 1.0]);
     rig.commit(tx);
     assert!(rig.frame());
     let mut d = rig.comp.damage().to_vec();
@@ -151,11 +136,11 @@ fn removal_and_hiding_damage_what_was_shown() {
     let mut rig = Rig::new();
     let mut tx = Transaction::new();
     let group = rig.ids.create(&mut tx, None, Content::Group);
-    tx.frame(group, Rect::new(50.0, 50.0, 0.0, 0.0), None);
+    tx.frame(group, Rect::new(50.0, 50.0, 0.0, 0.0));
     let child = rig.ids.create(&mut tx, Some(group), Content::Rect);
-    tx.frame(child, Rect::new(10.0, 10.0, 20.0, 20.0), None);
+    tx.frame(child, Rect::new(10.0, 10.0, 20.0, 20.0));
     let other = rig.ids.create(&mut tx, None, Content::Rect);
-    tx.frame(other, Rect::new(150.0, 10.0, 10.0, 10.0), None);
+    tx.frame(other, Rect::new(150.0, 10.0, 10.0, 10.0));
     rig.commit(tx);
     rig.frame();
 
@@ -191,35 +176,30 @@ fn clip_reveal_and_image() {
     img.fill(tiny_skia::Color::from_rgba8(30, 200, 90, 255));
     let mut tx = Transaction::new();
     let panel = rig.ids.create(&mut tx, None, Content::Group);
-    tx.frame(panel, Rect::new(20.0, 20.0, 100.0, 100.0), None)
-        .clip(panel, Rect::new(0.0, 0.0, 100.0, 0.0), None);
+    tx.frame(panel, Rect::new(20.0, 20.0, 100.0, 100.0))
+        .clip(panel, Rect::new(0.0, 0.0, 100.0, 0.0));
     let pic = rig
         .ids
         .create(&mut tx, Some(panel), Content::Image(Arc::new(img)));
-    tx.frame(pic, Rect::new(0.0, 0.0, 100.0, 100.0), None)
-        .radius(pic, [12.0; 4], None);
+    tx.frame(pic, Rect::new(0.0, 0.0, 100.0, 100.0))
+        .radius(pic, [12.0; 4]);
     rig.commit(tx);
     rig.frame();
     assert!(rig.comp.draw_list().is_empty(), "clipped to nothing");
 
-    // Panels grow by clip: the content stays where it is, more of it shows.
+    // The clip opened: the content stays where it is, all of it shows.
     let mut tx = Transaction::new();
-    tx.animate(panel, Prop::ClipHeight, 100.0, Motion::spring(OPEN));
+    tx.set(panel, Prop::ClipHeight, 100.0);
     rig.commit(tx);
-    let mut last = 0;
-    for _ in 0..40 {
-        rig.frame();
-        let shown = rig.comp.draw_list().first().map_or(0, |c| c.clip.height());
-        assert!(
-            shown >= last || shown >= 99,
-            "clip went back: {last} -> {shown}"
-        );
-        last = shown;
-        for d in rig.comp.damage() {
-            assert!(d.x0 >= 19 && d.x1 <= 121, "damage {d:?} outside the panel");
-        }
+    assert!(rig.frame());
+    assert_eq!(
+        rig.comp.draw_list().first().map(|c| c.clip.height()),
+        Some(100)
+    );
+    for d in rig.comp.damage() {
+        assert!(d.x0 >= 19 && d.x1 <= 121, "damage {d:?} outside the panel");
     }
-    assert_eq!(rig.comp.value(panel, Prop::ClipHeight), Some(100.0));
+    assert!(!rig.frame(), "drawn once, then at rest");
     let px = rig.comp.pixmap().pixel(70, 70).expect("in bounds");
     assert_eq!((px.red(), px.green(), px.blue()), (30, 200, 90));
     // Rounded corner left clear.
@@ -228,54 +208,13 @@ fn clip_reveal_and_image() {
 }
 
 #[test]
-fn retarget_mid_flight_continues_from_presented_value_and_velocity() {
-    let mut rig = Rig::new();
-    let (_, card) = scene(&mut rig);
-    rig.frame();
-    let mut tx = Transaction::new();
-    tx.animate(card, Prop::X, 140.0, Motion::spring(OPEN));
-    rig.commit(tx);
-    let mut xs = vec![20.0];
-    for _ in 0..6 {
-        rig.frame();
-        xs.push(rig.comp.value(card, Prop::X).expect("live"));
-    }
-    let v = rig.comp.velocity(card, Prop::X).expect("live");
-    let x = *xs.last().expect("frames");
-    // A new transaction sends it back while it is moving fast to the right.
-    let mut tx = Transaction::new();
-    tx.animate(card, Prop::X, 20.0, Motion::spring(CLOSE));
-    rig.commit(tx);
-    assert_eq!(rig.comp.value(card, Prop::X), Some(x));
-    assert_eq!(rig.comp.velocity(card, Prop::X), Some(v));
-    rig.frame();
-    let next = rig.comp.value(card, Prop::X).expect("live");
-    // Its momentum carries on: against a restart from rest at the same place (what dropping
-    // the velocity would do), it is about one frame of that velocity further along.
-    let mut naive = kestrel_scene::anim::Channel::new(x);
-    naive.animate(20.0, Motion::spring(CLOSE));
-    naive.step(REFRESH.as_secs_f32());
-    let carried = next - naive.value();
-    let one_frame = v * REFRESH.as_secs_f32();
-    assert!(
-        carried > 0.5 * one_frame && carried < 1.5 * one_frame,
-        "momentum lost: {carried} px carried, one frame of velocity is {one_frame} px"
-    );
-    for _ in 0..60 {
-        rig.frame();
-    }
-    assert_eq!(rig.comp.value(card, Prop::X), Some(20.0));
-    assert!(!rig.comp.busy());
-}
-
-#[test]
 fn a_border_sits_inside_the_edge() {
     let mut rig = Rig::new();
     let mut tx = Transaction::new();
     let pill = rig.ids.create(&mut tx, None, Content::RoundedRect);
-    tx.frame(pill, Rect::new(20.0, 20.0, 100.0, 40.0), None);
-    tx.radius(pill, [8.0; 4], None);
-    tx.color(pill, [0.0, 0.0, 1.0, 1.0], None);
+    tx.frame(pill, Rect::new(20.0, 20.0, 100.0, 40.0));
+    tx.radius(pill, [8.0; 4]);
+    tx.color(pill, [0.0, 0.0, 1.0, 1.0]);
     tx.border(pill, 2.0, [1.0, 0.0, 0.0, 1.0]);
     rig.commit(tx);
     rig.frame();
@@ -298,9 +237,9 @@ fn a_hairline_border_is_drawn() {
     let mut rig = Rig::new();
     let mut tx = Transaction::new();
     let pill = rig.ids.create(&mut tx, None, Content::RoundedRect);
-    tx.frame(pill, Rect::new(20.0, 20.0, 100.0, 40.0), None);
-    tx.radius(pill, [8.0; 4], None);
-    tx.color(pill, [0.0, 0.0, 1.0, 1.0], None);
+    tx.frame(pill, Rect::new(20.0, 20.0, 100.0, 40.0));
+    tx.radius(pill, [8.0; 4]);
+    tx.color(pill, [0.0, 0.0, 1.0, 1.0]);
     tx.border(pill, 1.0, [1.0, 0.0, 0.0, 1.0]);
     rig.commit(tx);
     rig.frame();
@@ -316,8 +255,8 @@ fn a_resized_target_redraws_all_of_itself() {
     let mut rig = Rig::new();
     let mut tx = Transaction::new();
     let bg = rig.ids.create(&mut tx, None, Content::Rect);
-    tx.frame(bg, Rect::new(0.0, 0.0, 500.0, 500.0), None);
-    tx.color(bg, [0.0, 1.0, 0.0, 1.0], None);
+    tx.frame(bg, Rect::new(0.0, 0.0, 500.0, 500.0));
+    tx.color(bg, [0.0, 1.0, 0.0, 1.0]);
     rig.commit(tx);
     rig.frame();
     assert!(rig.comp.resize(W + 40, H + 20));

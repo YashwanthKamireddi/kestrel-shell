@@ -1,32 +1,22 @@
 //! The panels', banner's and pop-up's cards, each on a render thread with its view.
 
 use super::*;
+use crate::panels::PanelSpec;
 
-/// Where an open panel's card goes, on its surface (`App::panel_morph`): the button it grows
-/// out of and shrinks back into, the panel's own box, their corners, its fill and whether the
-/// compositor blurs behind it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Morph {
-    pub from: Rect,
-    pub from_radius: f32,
-    pub to: Rect,
-    pub radius: f32,
-    pub fill: [f32; 4],
-    pub blur: bool,
-    /// Closed: shrinking back into the button (the surface goes once it is there).
-    pub closing: bool,
-}
-
-/// What a card surface on the core shows: a panel, or the notification banner (which grows out
-/// of the island as a panel grows out of its button).
+/// What a card surface on the core shows: a panel, or the notification banner (under the
+/// island, as a panel is under its button).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
     Panel(crate::panels::PanelKind),
     Banner,
-    /// The drop-down pop-up (volume, brightness, a device), where the island does not host it.
-    Osd,
+    /// The island's card: its flash grown into what can be done with it (`shell::bar`).
+    IslandCard,
     /// The shortcuts on screen (`shell::keys`).
     Keys,
+    /// A picture pinned on top, by its number (`app::floating`).
+    Pin(u64),
+    /// The scrolling capture's card (`app::floating`).
+    Scrolling,
 }
 
 /// What it is, for the log and the notification a failure gives.
@@ -35,21 +25,23 @@ impl std::fmt::Display for Shown {
         match self {
             Shown::Panel(k) => write!(f, "The {k:?} panel"),
             Shown::Banner => f.write_str("A notification banner"),
-            Shown::Osd => f.write_str("The pop-up"),
+            Shown::IslandCard => f.write_str("The island's card"),
             Shown::Keys => f.write_str("The shortcuts on screen"),
+            Shown::Pin(_) => f.write_str("A pinned picture"),
+            Shown::Scrolling => f.write_str("The scrolling capture"),
         }
     }
 }
 
 impl Shown {
-    /// The keyboard on its first field or button as it appears (`panels::core_starts_focused`).
+    /// The keyboard on its first field or button as it appears (`registry::Keyboard`).
     fn starts_focused(self) -> bool {
-        matches!(self, Shown::Panel(k) if crate::panels::core_starts_focused(k))
+        matches!(self, Shown::Panel(k) if k.spec().keyboard.starts_focused)
     }
 
-    /// It handles its keys itself (`panels::core_owns_keys`).
+    /// It handles its keys itself (`registry::Keyboard`).
     fn owns_keys(self) -> bool {
-        matches!(self, Shown::Panel(k) if crate::panels::core_owns_keys(k))
+        matches!(self, Shown::Panel(k) if k.spec().keyboard.owns_keys)
     }
 }
 
@@ -59,31 +51,41 @@ struct PanelView {
     client: Client,
     _thread: RenderThread,
     size: (u32, u32),
+    /// Its surface's last configure: a new one is followed, while a size given ahead of the
+    /// compositor (`Panels::resize`) stands until then.
+    configured: (u32, u32),
+    /// Closed and kept for the next panel (`App::park_panel_surface`): hidden, its view let
+    /// go, taking no input.
+    parked: bool,
+    /// Its size is the one given with its place (`Panels::place`), not the compositor's.
+    placed: bool,
     card: LayerId,
     content: LayerId,
+    /// Its card's shadow (`Card::lift`): a group clipped to its room, and the box casting it
+    /// in it, under the card; and the surface size its room was cut to.
+    shade: (LayerId, LayerId),
+    shade_size: (u32, u32),
     /// What it shows and its view's state (mounted under `content`).
     core: (Shown, kestrel_ui::Ui<crate::ui::core::Outbox>),
-    shown: Morph,
+    shown: Card,
     /// Its card and content made, not yet committed: they go to the render thread with its
     /// first content, in one transaction (`Panels::sync`).
     setup: Option<Transaction>,
     /// How far a swipe has moved the card sideways (a banner moves whole: `follow`).
     offset: f32,
-    /// Swiped away: it is off the screen, and goes at once when it closes.
-    flung: bool,
     /// Its own view state changed (see `Bars`): committed again at the next sync.
     marked: bool,
     /// Where the pointer rests on it, in the view's coordinates (none while it is elsewhere):
     /// what it is over is checked again after each commit (a list scrolled under it).
     pointer: Option<(f32, f32)>,
+    /// A key pressed on it this turn: measured to the screen with its next commit
+    /// (`latency`), or let go at the end of the sync.
+    key: Option<kestrel_scene::Mark>,
 }
 
 /// The panels' surfaces drawn by the render thread (docs/design/FUNCTIONS.md, "Panels"): each
-/// card grows out of the button it was opened from, its corners, size and place on one spring,
-/// and the content grows with it, scaled to the card's width: one object, not a box
-/// uncovering a picture; closing plays it back into the button. The content is its view on
-/// kestrel's own core, whose parts can move on their own (rows arriving one after another).
-/// Nothing is animated on the UI thread.
+/// card is drawn whole at its place from its first frame and hidden at once when it closes.
+/// The content is its view on kestrel's own core.
 #[derive(Default)]
 pub struct Panels(
     HashMap<SurfaceId, PanelView>,
@@ -94,27 +96,111 @@ pub struct Panels(
     HashMap<SurfaceId, (f32, f32)>,
     /// Views committed so far (what the measurements count).
     u64,
+    /// Surfaces whose start failed (tried again within `may_restart`'s limit).
+    Starts,
+    /// An input that opened a panel (`mark_opening`): measured to the screen with the next
+    /// card's first frame, if that comes within `OPENING_WITHIN`.
+    Option<kestrel_scene::Mark>,
+    /// Where each surface goes with its next shown commit (`place`), kept until then: a surface
+    /// not started yet, or kept hidden for the next panel, takes it with its first content.
+    HashMap<SurfaceId, kestrel_scene::Place>,
 );
 
-/// A core panel's content inside the card: at the panel's own size, where it rests on screen
-/// (its place in the card is the panel's place less the card's, linear in `card`, so on the
-/// card's spring it stays still on screen). The card grows around it and its clip reveals it;
-/// nothing inside ever moves or scales (scaled with the card, the text drifted against the
-/// card's edges for a dozen frames while the spring settled: a recording, 2026-11-22).
-fn core_frame(card: Rect, to: Rect) -> Rect {
-    Rect::new(to.x - card.x, to.y - card.y, to.w, to.h)
+/// How long an opening's mark waits for its card's first frame (a configure round trip, and
+/// a turn or two of the loop).
+const OPENING_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A box's own area, in its own coordinates: the card's clip, and its content's place in it.
+fn own_box(r: Rect) -> Rect {
+    Rect::new(0.0, 0.0, r.w, r.h)
 }
 
-/// The card's clip, in its own coordinates: all of it.
-fn card_clip(card: Rect) -> Rect {
-    Rect::new(0.0, 0.0, card.w, card.h)
+/// A card as `c` places it, in `tx`, its content inside it, both hidden until its first content
+/// comes (`Panels::sync`), never a frame before it.
+fn seed(
+    tx: &mut Transaction,
+    card: LayerId,
+    content: LayerId,
+    shade: (LayerId, LayerId),
+    c: Card,
+    size: (u32, u32),
+) {
+    tx.frame(card, c.rect);
+    tx.radius(card, [c.radius; 4]);
+    tx.color(card, c.fill);
+    tx.push(Op::Blur(card, c.blur));
+    tx.set(card, kestrel_scene::Prop::Opacity, 0.0);
+    tx.clip(card, own_box(c.rect));
+    tx.frame(content, own_box(c.rect));
+    tx.set(content, kestrel_scene::Prop::Opacity, 0.0);
+    shadow(tx, shade, c.lift, size);
+    tx.set(shade.0, kestrel_scene::Prop::Opacity, 0.0);
+}
+
+/// The shadow `lift` asks for on a surface `size` big, on the shade's group and the box
+/// casting it (none: nothing).
+fn shadow(
+    tx: &mut Transaction,
+    (group, cast): (LayerId, LayerId),
+    lift: Option<Lift>,
+    size: (u32, u32),
+) {
+    use crate::theme::tok;
+    use kestrel_scene::Prop;
+    let Some(l) = lift else {
+        tx.set(cast, Prop::ShadowAlpha, 0.0);
+        return;
+    };
+    // The group is the surface (a clip past the surface, as large as a shadow anywhere asks,
+    // overflowed the CPU's path rasteriser).
+    let room = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+    tx.frame(group, room);
+    tx.clip(group, own_box(room));
+    tx.frame(cast, l.cast);
+    tx.radius(cast, l.radius);
+    tx.color(cast, [0.0; 4]);
+    let [top, right, bottom, left] = l.inset;
+    tx.set(cast, Prop::ShadowBlur, tok::LIFT_BLUR)
+        .set(cast, Prop::ShadowY, tok::LIFT_FALL)
+        .set(cast, Prop::ShadowAlpha, tok::LIFT_SHADOW)
+        .set(cast, Prop::ShadowTop, top)
+        .set(cast, Prop::ShadowRight, right)
+        .set(cast, Prop::ShadowBottom, bottom)
+        .set(cast, Prop::ShadowLeft, left);
 }
 
 impl Panels {
-    /// Whether surface `id` has its view started (its first content committed to its render
-    /// thread).
+    /// Whether surface `id` shows its view (its first content committed to its render thread;
+    /// not kept hidden for the next panel).
     pub fn shows(&self, id: SurfaceId) -> bool {
-        self.0.contains_key(&id)
+        self.0.get(&id).is_some_and(|v| !v.parked)
+    }
+
+    /// Surface `id` goes to `place` (its size and margins: `kestrel_scene::Place`) with its
+    /// next commit that shows its card, in that one commit with the picture made for it: a
+    /// panel moved to another item (the Desk from the clock to the weather) showed at its new
+    /// place a frame before its new picture, or the other way round, when the loop committed
+    /// the place and the render thread the picture. A kept surface takes it with the next
+    /// panel's first content (an empty frame of its own at the new size took the frame the
+    /// panel then waited a refresh for: rig, 2026-12-02).
+    pub fn place(&mut self, id: SurfaceId, place: kestrel_scene::Place) {
+        if place.size.0 > 0 && place.size.1 > 0 {
+            self.5.insert(id, place);
+        }
+    }
+
+    /// Surface `id`'s card goes as `c` (closed) says now, not at the next sync: a panel
+    /// surface kept for the next panel once another took its place hides in the sync that
+    /// showed that one (left to the next, the two showed together).
+    pub fn hide(&mut self, id: SurfaceId, c: Card) {
+        if let Some(v) = self.0.get_mut(&id) {
+            v.retarget(c);
+        }
+    }
+
+    /// Where surface `id`'s panel lies on it (its view's (0, 0)), once its view started.
+    pub fn origin(&self, id: SurfaceId) -> Option<(f32, f32)> {
+        self.0.get(&id).map(|v| (v.shown.rect.x, v.shown.rect.y))
     }
 
     /// Every card drawn again (see `Bars::redraw_all`).
@@ -137,7 +223,7 @@ impl Panels {
     /// `sync_changed` with every card's view committed.
     pub fn sync(
         &mut self,
-        live: &[(SurfaceId, Morph, Option<Shown>)],
+        live: &[(SurfaceId, Card, Option<Shown>)],
         view_of: impl FnMut(Shown) -> crate::ui::core::View,
     ) -> Vec<crate::app::Message> {
         self.sync_changed(live, true, view_of)
@@ -147,17 +233,19 @@ impl Panels {
     /// (none: closing, kept only if already drawn). A surface not listed lets its thread go; a
     /// new one is taken over once configured. A core panel's view is committed (differences
     /// only): every card's when `all` (the state they show changed), else only those marked by
-    /// their own input and those just taken over; never while it closes (it keeps what it
-    /// showed). Every card follows its morph whatever `all` says.
+    /// their own input and those just taken over; never while it closes or is handed over
+    /// (it keeps what it showed). Every card follows its `Card` whatever `all` says.
     pub fn sync_changed(
         &mut self,
-        live: &[(SurfaceId, Morph, Option<Shown>)],
+        live: &[(SurfaceId, Card, Option<Shown>)],
         all: bool,
         mut view_of: impl FnMut(Shown) -> crate::ui::core::View,
     ) -> Vec<crate::app::Message> {
-        let mut out = crate::ui::core::Outbox::default();
-        // Surfaces gone let their threads go, ending on their own (not waited for here). A
-        // resized one keeps its thread, drawing at the new size from its next frame
+        // What the views asked, in the order they asked it.
+        let mut shell = Vec::new();
+        // Surfaces gone let their threads go (not waited for here): one is kept, parked, for
+        // the next card (`kestrel_scene::spawn`), the others end. A resized one keeps its
+        // thread, drawing at the new size from its next frame
         // (`Client::resize`, as Settings' windows do): ending it and starting another waited
         // for the old one to let go of its GPU context, up to 160 ms on the UI thread when a
         // banner changed height (an updated notification, 2026-11-26).
@@ -176,49 +264,76 @@ impl Panels {
                 v._thread.release(trim);
             }
         }
-        for (id, v) in &mut self.0 {
+        self.3.keep(|id| live.iter().any(|(s, ..)| *s == id));
+        self.5.retain(|id, _| live.iter().any(|(s, ..)| s == id));
+        // A surface placed by its view (`place`) keeps the size it was given: the compositor's
+        // configure only echoes it, and one for an older place, still on its way, drew a
+        // frame at that size.
+        for (id, v) in self.0.iter_mut().filter(|(_, v)| !v.placed) {
             if let Some(size) = kestrel_runtime::configured_size(*id)
-                && size != v.size
+                && size != v.configured
                 && size.0 > 0
                 && size.1 > 0
             {
-                v.client.resize(size.0, size.1);
-                v.size = size;
+                v.configured = size;
+                if size != v.size {
+                    v.client.resize(size.0, size.1);
+                    v.size = size;
+                }
             }
         }
         for &(id, m, core) in live {
-            // A panel is whole on its first frame and gone on the click, in place, as macOS's
-            // menus and Control Centre and Spotlight are (the owner's call 2026-11-27: unrolling from
-            // under the bar read as slow and sloppy, as growing out of its button did on
-            // 2026-11-22). Banners and the pop-up still grow out of the island.
-            let panel = |k: Option<Shown>| match k {
-                Some(Shown::Panel(k)) => Some(k),
-                _ => None,
-            };
-            let kind = panel(core).or_else(|| self.0.get(&id).and_then(|v| panel(Some(v.core.0))));
-            let m = if kind.is_some() {
-                Morph {
-                    from: m.to,
-                    from_radius: m.radius,
-                    ..m
-                }
-            } else {
-                m
-            };
             let (v, fresh) = match self.0.entry(id) {
                 std::collections::hash_map::Entry::Occupied(e) => {
                     let v = e.into_mut();
-                    v.retarget(m);
-                    (v, false)
+                    match core {
+                        // A kept surface given to a panel: a fresh view on it, shown with its
+                        // first content in one transaction, as on a new surface.
+                        Some(shown) if v.parked && !m.closing => {
+                            v.reopen(shown, m);
+                            (v, true)
+                        }
+                        // A kept one shows nothing until a panel is given to it.
+                        _ if v.parked => {
+                            v.retarget(Card { closing: true, ..m });
+                            continue;
+                        }
+                        _ => (v, false),
+                    }
                 }
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let Some(v) = core.and_then(|k| PanelView::start(id, m, k)) else {
+                    let Some(v) =
+                        core.and_then(|k| self.3.start("panel", id, || PanelView::start(id, m, k)))
+                    else {
                         continue;
                     };
                     (e.insert(v), true)
                 }
             };
-            if m.closing || !(all || fresh || v.marked) {
+            // Its card where `m` says and its place, in the commit with its content (committed
+            // apart, the render thread could show one a frame before the other).
+            let mut tx = v.setup.take().unwrap_or_default();
+            if !m.closing
+                && let Some(p) = self.5.remove(&id)
+            {
+                tx.place(p);
+                v.size = p.size;
+                v.placed = true;
+            }
+            if !fresh {
+                v.retarget_into(m, &mut tx);
+                if m.closing && !v.parked && matches!(v.core.0, Shown::Panel(_)) {
+                    v.park(&mut tx);
+                }
+            }
+            // Closing, or handed over to the panel that took its place (`core` none: it stays
+            // as it was until that one shows, `App::hand_over_panel_surface`), it keeps what it
+            // showed: built again from the state now, a panel no longer open lost its sheet
+            // (its place, material and blur) and showed its rows over the bare screen for a
+            // frame whenever another took its place (the region key over the Desk: a
+            // recording 2026-12-15 18:53).
+            if m.closing || core.is_none() || !(all || fresh || v.marked) {
+                v.client.commit(tx);
                 continue;
             }
             v.marked = false;
@@ -232,7 +347,7 @@ impl Panels {
                     // The caller's view of it (the shell's panels, or the prompt process's).
                     let view = view_of(shown);
                     let first = ui.placed().is_empty();
-                    let mut tx = ui.commit(&view, m.to.w, m.to.h);
+                    let mut tx = ui.commit(&view, m.rect.w, m.rect.h);
                     // Its first frame: the keyboard on its first field or button, where the
                     // panel asks. The buttons are known once laid out, so the look is a second
                     // commit, added to the first's transaction: committed apart, the render
@@ -240,7 +355,7 @@ impl Panels {
                     // first frame was being drawn: every launcher opening showed its rows
                     // changing on a second frame, 3 ms after the first).
                     if first && shown.starts_focused() && (ui.focus_field() || ui.focus_first()) {
-                        for op in ui.commit(&view, m.to.w, m.to.h).into_ops() {
+                        for op in ui.commit(&view, m.rect.w, m.rect.h).into_ops() {
                             tx.push(op);
                         }
                     }
@@ -250,16 +365,17 @@ impl Panels {
                 .or_else(|| {
                     fresh.then(|| {
                         let empty = kestrel_ui::el();
-                        (ui.commit(&empty, m.to.w, m.to.h), empty)
+                        (ui.commit(&empty, m.rect.w, m.rect.h), empty)
                     })
                 });
                 let Some((content, view)) = content else {
+                    v.client.commit(tx);
                     continue;
                 };
-                // A new card's setup first: committed on its own, the render thread drew and
-                // showed it as the surface's first buffer, empty (the card hidden until its
-                // content comes), and the content one frame later (every panel, 2026-11-23).
-                let mut tx = v.setup.take().unwrap_or_default();
+                // A new card's setup goes with its content: committed on its own, the render
+                // thread drew and showed it as the surface's first buffer, empty (the card
+                // hidden until its content comes), and the content one frame later (every
+                // panel, 2026-11-23).
                 for op in content.into_ops() {
                     tx.push(op);
                 }
@@ -271,8 +387,24 @@ impl Panels {
                     let swipe = v.core.1.swipe_offset();
                     v.follow(m, swipe, &mut tx);
                 }
-                v.client.commit(tx);
-                // Started under the pointer: it hears the pointer arrive now (`Panels::1`).
+                // An opening's first frame, or a key's: measured to the screen (`latency`).
+                let mark = if fresh {
+                    self.4
+                        .take()
+                        .filter(|o| o.update.elapsed() < OPENING_WITHIN)
+                } else {
+                    None
+                };
+                // A key's mark goes with a commit that changes something (an empty one leaves
+                // it for the next).
+                let mark = match mark {
+                    Some(m) => Some(m),
+                    None if !tx.is_empty() => v.key.take(),
+                    None => None,
+                };
+                v.client.commit_marked(tx, mark);
+                // Started under the pointer: it hears the pointer arrive now (`Panels::1`):
+                // presence is told, a selection waits for the pointer to move.
                 if fresh && let Some((px, py)) = self.1.remove(&id) {
                     let (kind, ui) = &mut v.core;
                     let owns_keys = kind.owns_keys();
@@ -284,43 +416,74 @@ impl Panels {
                         ui,
                         id,
                         &arrived,
-                        px - m.to.x,
-                        py - m.to.y,
+                        px - m.rect.x,
+                        py - m.rect.y,
                         owns_keys,
                     );
-                    out.messages.extend(asked);
-                    v.pointer = Some((px - m.to.x, py - m.to.y));
+                    shell.extend(asked);
+                    v.pointer = Some((px - m.rect.x, py - m.rect.y));
                     // Its look under the pointer, on the next frame (kept for a later sync,
                     // it waited for whatever came next).
                     if changed
                         && let Some(tx) =
-                            crate::guard::surface(shown, || ui.commit(&view, m.to.w, m.to.h))
+                            crate::guard::surface(shown, || ui.commit(&view, m.rect.w, m.rect.h))
                     {
                         v.client.commit(tx);
                     }
                 }
-                // The view moved under a resting pointer: what is under it now is marked (its
-                // handler told, as iced's `on_enter` did) and its look shown at once. Left for
-                // a later sync, it waited for one: a pointer move that changes nothing makes
-                // none.
+                // The view moved under a resting pointer: what it left and what it is on now
+                // are told (presence: a card grown under it holds itself open), and what is
+                // under it is lit at once (left for a later sync, it waited for one). Nothing
+                // selects: only the pointer's own motion does (`Ui::rest`, row C2).
                 if let Some((x, y)) = v.pointer {
                     let (_, ui) = &mut v.core;
-                    if ui.pointer_move(x, y) {
-                        if let Some(h) = ui.hover_handler() {
-                            h(&mut out);
-                        }
-                        if let Some(tx) =
-                            crate::guard::surface(shown, || ui.commit(&view, m.to.w, m.to.h))
-                        {
-                            v.client.commit(tx);
-                        }
+                    let mut out = crate::ui::core::Outbox::default();
+                    for h in ui.rest() {
+                        h(&mut out);
+                    }
+                    shell.extend(super::asked(out));
+                    if ui.pointer_move(x, y)
+                        && let Some(tx) =
+                            crate::guard::surface(shown, || ui.commit(&view, m.rect.w, m.rect.h))
+                    {
+                        v.client.commit(tx);
                     }
                 }
             }
         }
         // Surfaces gone before their view started: what was known of the pointer goes too.
         self.1.retain(|id, _| live.iter().any(|(s, ..)| s == id));
-        out.messages
+        // A key's change may come a turn later (results read off the UI thread): it waits for
+        // its card's next commit, but not for long (`latency::MARK_WITHIN`).
+        for v in self.0.values_mut() {
+            if v.key
+                .is_some_and(|m| m.update.elapsed() > crate::latency::MARK_WITHIN)
+            {
+                v.key = None;
+            }
+        }
+        shell
+    }
+
+    /// An input opened a panel: its card's first frame is measured to the screen with it
+    /// (`latency`).
+    pub fn mark_opening(&mut self, mark: kestrel_scene::Mark) {
+        self.4 = Some(mark);
+    }
+
+    /// Text pasted into the field with the keyboard on panel surface `id`: what its handler
+    /// asks for. Nothing when the panel went meanwhile.
+    pub fn type_into(&mut self, id: SurfaceId, text: &str) -> Vec<crate::app::Message> {
+        let Some(v) = self
+            .0
+            .get_mut(&id)
+            .filter(|v| !v.parked && !v.shown.closing)
+        else {
+            return Vec::new();
+        };
+        let (_, ui) = &mut v.core;
+        v.marked = true;
+        super::input::typed(ui, text)
     }
 
     /// A pointer or key event on a core panel's surface: hover and press
@@ -331,7 +494,9 @@ impl Panels {
         event: &kestrel_runtime::Event,
         at: Option<kestrel_runtime::Point>,
     ) -> Vec<crate::app::Message> {
-        let Some(v) = self.0.get_mut(&id) else {
+        // Not started, or kept hidden for the next panel: it takes nothing, but where the
+        // pointer is is kept for the view shown next.
+        let Some(v) = self.0.get_mut(&id).filter(|v| !v.parked) else {
             use kestrel_runtime::mouse::Event as M;
             match (event, at) {
                 (
@@ -347,7 +512,7 @@ impl Panels {
             }
             return Vec::new();
         };
-        let to = v.shown.to;
+        let to = v.shown.rect;
         if v.shown.closing {
             return Vec::new();
         }
@@ -357,6 +522,19 @@ impl Panels {
         let (x, y) = at.map_or((-1.0, -1.0), |p| (p.x - to.x, p.y - to.y));
         let (out, changed) = ui_input(ui, id, event, x, y, owns_keys);
         v.marked |= changed;
+        if let kestrel_runtime::Event::Keyboard(kestrel_runtime::keyboard::Event::KeyPressed {
+            repeat: false,
+            ..
+        }) = event
+        {
+            let now = std::time::Instant::now();
+            v.key = Some(kestrel_scene::Mark {
+                what: crate::latency::PANEL_KEY,
+                tag: 0,
+                input: kestrel_runtime::last_press().unwrap_or(now),
+                update: now,
+            });
+        }
         {
             use kestrel_runtime::mouse::Event as M;
             match event {
@@ -372,75 +550,88 @@ impl Panels {
 }
 
 impl PanelView {
-    fn start(id: SurfaceId, m: Morph, shown: Shown) -> Option<PanelView> {
-        fonts();
+    fn start(id: SurfaceId, m: Card, shown: Shown) -> Result<PanelView, NotStarted> {
         if kestrel_scene::tracing() {
             log::info!("{:.1} panel surface configured", kestrel_scene::trace_ms());
         }
-        let h = kestrel_runtime::hand_over(id)?;
-        let (w, ht) = h.size;
-        let target = Target::new(&h.conn, h.surface, w, ht)
-            .map(|t| t.leased(h.lease))
-            .inspect_err(|e| log::warn!("panel: surface not taken over: {e}"))
-            .ok()?
-            .with_blur();
-        let (clock, sink) = target.split();
-        let (client, thread) = kestrel_scene::spawn(w, ht, clock, sink)
-            .inspect_err(|e| log::warn!("panel: render thread not started: {e}"))
-            .ok()?;
-        kestrel_runtime::set_committer(id, client.committer());
+        let (client, thread, size) = take_over("panel", id)?;
         let mut tx = Transaction::new();
         // The view and its card share one id allocator (the view's `Ui`).
         let mut ui = kestrel_ui::Ui::<crate::ui::core::Outbox>::new();
+        // Under the card: its shadow (`Card::lift`).
+        let group = ui.create(&mut tx, None, Content::Group);
+        let cast = ui.create(&mut tx, Some(group), Content::RoundedRect);
         let card = ui.create(&mut tx, None, Content::RoundedRect);
-        // Inside the card: it moves, scales and is clipped with it.
+        // Inside the card: clipped with it.
         let content = ui.create(&mut tx, Some(card), Content::Group);
         ui.mount_under(content);
         // A banner is one card: swiped, the card moves whole (`follow`), not its content in it.
         if shown == Shown::Banner {
             ui.swipe_moves_surface(true);
         }
-        // The card starts as the button, the content hidden inside it.
-        tx.frame(card, m.from, None);
-        tx.radius(card, [m.from_radius; 4], None);
-        tx.color(card, m.fill, None);
-        if m.blur {
-            tx.push(Op::Blur(card, true));
-        }
-        tx.set(card, kestrel_scene::Prop::Opacity, 0.0);
-        tx.clip(card, card_clip(m.from), None);
-        tx.frame(content, core_frame(m.from, m.to), None);
-        tx.set(content, kestrel_scene::Prop::Opacity, 0.0);
+        seed(&mut tx, card, content, (group, cast), m, size);
         let v = PanelView {
             client,
             _thread: thread,
-            size: h.size,
+            size,
+            configured: size,
+            parked: false,
+            placed: false,
             card,
             content,
+            shade: (group, cast),
+            shade_size: size,
             core: (shown, ui),
-            shown: Morph { closing: true, ..m },
+            shown: Card { closing: true, ..m },
             setup: Some(tx),
             offset: 0.0,
-            flung: false,
             marked: false,
             pointer: None,
+            key: None,
         };
         // Not shown yet: the card becomes visible in the same transaction as its first content
         // (`Panels::sync`), never a frame before it (an empty card for one frame).
-        Some(v)
+        Ok(v)
     }
 
-    /// A banner being swiped: the whole card follows the pointer (glass and all: a card fading
-    /// as it moved lost its blur at once, the compositor blurring only whole layers), springs
-    /// back when let go short, and flies off the screen's edge when let go past the threshold.
-    /// The banner's surface spans the screen, so nothing cuts it on the way.
-    fn follow(&mut self, m: Morph, swipe: Option<(f32, bool)>, tx: &mut Transaction) {
+    /// A kept surface (`parked`) given to panel `shown`: its fresh view is shown with its
+    /// first content, in one transaction (`Panels::sync`), as a new surface's is.
+    fn reopen(&mut self, shown: Shown, m: Card) {
+        let mut tx = self.setup.take().unwrap_or_default();
+        seed(&mut tx, self.card, self.content, self.shade, m, self.size);
+        self.shade_size = self.size;
+        self.core.0 = shown;
+        self.shown = Card { closing: true, ..m };
+        self.offset = 0.0;
+        self.parked = false;
+        self.setup = Some(tx);
+    }
+
+    /// A panel closed in place is kept for the next panel: hidden (`retarget_into` set the
+    /// card and content to nothing), and its view let go in `tx` (its layers, text and
+    /// pictures) for an empty one under the card, so the kept surface holds its card only.
+    fn park(&mut self, tx: &mut Transaction) {
+        let ui = &mut self.core.1;
+        ui.remove(tx, self.content);
+        ui.renew();
+        self.content = ui.create(tx, Some(self.card), Content::Group);
+        ui.mount_under(self.content);
+        tx.set(self.content, kestrel_scene::Prop::Opacity, 0.0);
+        self.pointer = None;
+        self.marked = false;
+        self.parked = true;
+    }
+
+    /// A banner being swiped: the whole card follows the pointer (glass and all: the
+    /// compositor blurs only whole layers), is back at its place when let go short, and is off
+    /// the screen's edge when let go past the threshold. The banner's surface spans the screen,
+    /// so nothing cuts it on the way.
+    fn follow(&mut self, m: Card, swipe: Option<(f32, bool)>, tx: &mut Transaction) {
         let dx = match swipe {
             // Let go past the threshold: out past the screen's edge, not just its own width.
             Some((g, false)) => {
-                self.flung = true;
-                let out = self.size.0 as f32 - m.to.x + crate::theme::tok::XL;
-                g.signum() * out.max(m.to.x + m.to.w + crate::theme::tok::XL)
+                let out = self.size.0 as f32 - m.rect.x + crate::theme::tok::XL;
+                g.signum() * out.max(m.rect.x + m.rect.w + crate::theme::tok::XL)
             }
             Some((d, true)) => d,
             None => 0.0,
@@ -448,123 +639,67 @@ impl PanelView {
         if dx == self.offset {
             return;
         }
-        let follows = matches!(swipe, Some((_, true)));
-        let motion = if follows {
-            None
-        } else {
-            spring(crate::theme::tok::SPRING_SNAP)
-        };
         tx.frame(
             self.card,
-            Rect::new(m.to.x + dx, m.to.y, m.to.w, m.to.h),
-            motion,
+            Rect::new(m.rect.x + dx, m.rect.y, m.rect.w, m.rect.h),
         );
+        // Its shadow with it.
+        if let Some(l) = m.lift {
+            tx.frame(
+                self.shade.1,
+                Rect::new(l.cast.x + dx, l.cast.y, l.cast.w, l.cast.h),
+            );
+        }
         self.offset = dx;
     }
 
-    /// Plays the card to where `m` says: open to the panel's box, closed back into the button.
-    fn retarget(&mut self, m: Morph) {
+    /// Shows the card as `c` says: whole at the panel's box, or hidden when closed.
+    fn retarget(&mut self, c: Card) {
         // Its setup, if no content has gone yet (it closed before its first).
         let mut tx = self.setup.take().unwrap_or_default();
-        self.retarget_into(m, &mut tx);
+        self.retarget_into(c, &mut tx);
+        // A panel closed shows nothing any more: kept for the next panel.
+        if c.closing && !self.parked && matches!(self.core.0, Shown::Panel(_)) {
+            self.park(&mut tx);
+        }
         self.client.commit(tx);
     }
 
     /// `retarget`, its changes added to `tx` (committed by the caller with other changes).
-    fn retarget_into(&mut self, m: Morph, tx: &mut Transaction) {
-        if m == self.shown {
+    fn retarget_into(&mut self, c: Card, tx: &mut Transaction) {
+        if c == self.shown {
             return;
         }
-        // Swiped off the screen: it goes from there, at once (not back into the island).
-        if m.closing && self.flung {
-            tx.set(self.card, kestrel_scene::Prop::Opacity, 0.0);
-            self.shown = m;
-            return;
+        // A frosted card is whole or gone: the compositor blurs a region wholly or not at all. A
+        // card is whole, blur and all, from its first frame, and gone at once when it closes.
+        if c.rect != self.shown.rect {
+            // Placed at rest: a swipe under way is placed again by its next `follow`, which
+            // compares against this (kept, the next move equal to the old offset was skipped and
+            // the card stayed at rest under the dragging pointer: review 2026-12-14).
+            tx.frame(self.card, c.rect);
+            self.offset = 0.0;
+            tx.clip(self.card, own_box(c.rect));
+            tx.frame(self.content, own_box(c.rect));
         }
-        // A frosted card never fades: the compositor blurs a region wholly or not at all, so a
-        // fading card showed the wallpaper sharp through its glass until the blur came on
-        // whole (and the reverse leaving): the background visibly changed a moment after every
-        // panel opened (a recording, 2026-11-23). So a card is whole, blur and all, from its
-        // first frame. A panel in place is complete at once and gone at once (design calls: no
-        // fades that read as lag; gone on the click); a card that grows out of the island and
-        // back (a banner, the pop-up) stays whole while it moves, content and all, and goes
-        // with its surface once landed on the island's pill.
-        let in_place = m.from == m.to;
-        let (rect, radius, motion) = if m.closing {
-            (
-                m.from,
-                m.from_radius,
-                spring(crate::theme::tok::SPRING_CLOSE),
-            )
-        } else {
-            (m.to, m.radius, spring(crate::theme::tok::SPRING_OPEN))
-        };
-        // The card's opacity: whole while shown or moving; gone at once when a panel in place
-        // closes. A moving one lands on the island's pill exactly and stays whole until its
-        // surface goes, when the island shows again (`modules::island`: hidden while a card
-        // lies over it): fading on the island, the two glasses made a darker pill.
-        let card = if m.closing && in_place { 0.0 } else { 1.0 };
-        let (content, fading) = match (m.closing, in_place) {
-            (false, true) => (1.0, None),
-            (true, true) => (0.0, None),
-            // Growing into place, its content is there from the first frame, revealed by the
-            // card as it grows: faded in, the card showed as empty glass first (recordings).
-            (false, false) => (1.0, None),
-            // Going back, its content stays whole and is clipped away as the card shrinks:
-            // faded first, the card was empty glass on its way (recordings).
-            (true, false) => (1.0, None),
-        };
-        tx.frame(self.card, rect, motion);
-        tx.radius(self.card, [radius; 4], motion);
-        tx.clip(self.card, card_clip(rect), motion);
-        tx.frame(self.content, core_frame(rect, m.to), motion);
-        if m.fill != self.shown.fill {
-            tx.color(self.card, m.fill, None);
+        if c.radius != self.shown.radius {
+            tx.radius(self.card, [c.radius; 4]);
         }
-        if m.blur != self.shown.blur {
-            tx.push(Op::Blur(self.card, m.blur));
+        if c.fill != self.shown.fill {
+            tx.color(self.card, c.fill);
         }
-        if m.closing != self.shown.closing {
-            tx.set(self.card, kestrel_scene::Prop::Opacity, card);
-            tx.push(Op::Set {
-                id: self.content,
-                prop: kestrel_scene::Prop::Opacity,
-                to: content,
-                motion: fading,
-            });
-            // What a card adds under the row it grew from (`CARD_BODY`: the screenshot, the
-            // outputs) goes quickly as the card heads back (`CARD_BODY_OUT`), and comes in once
-            // the card is over half open (`CARD_BODY_WAIT`, then `CARD_BODY_IN`): kept, the
-            // shrinking edge cut through it, and set whole at once on opening, the small
-            // growing card sliced the picture square (a recording 2026-11-24; filmed
-            // 2026-11-26). The row it grew from stays, so the card is never empty glass.
-            let secs = |t: f32| std::time::Duration::from_secs_f32(crate::motion::secs(t));
-            let (to, motion) = if m.closing {
-                (
-                    0.0,
-                    kestrel_scene::Motion::EaseOut(secs(crate::theme::tok::CARD_BODY_OUT)),
-                )
-            } else {
-                (
-                    1.0,
-                    kestrel_scene::Motion::EaseOut(secs(crate::theme::tok::CARD_BODY_IN))
-                        .after(secs(crate::theme::tok::CARD_BODY_WAIT)),
-                )
-            };
-            let motion = Some(motion);
-            let (_, ui) = &self.core;
-            for p in ui.placed().iter().filter(|p| {
-                ui.key_of(p.id)
-                    .is_some_and(|k| k.ends_with(super::CARD_BODY))
-            }) {
-                tx.push(Op::Set {
-                    id: p.layer,
-                    prop: kestrel_scene::Prop::Opacity,
-                    to,
-                    motion,
-                });
-            }
+        if c.blur != self.shown.blur {
+            tx.push(Op::Blur(self.card, c.blur));
         }
-        self.shown = m;
+        if c.lift != self.shown.lift || self.shade_size != self.size {
+            shadow(tx, self.shade, c.lift, self.size);
+            self.shade_size = self.size;
+        }
+        if c.closing != self.shown.closing {
+            let o = if c.closing { 0.0 } else { 1.0 };
+            tx.set(self.card, kestrel_scene::Prop::Opacity, o);
+            tx.set(self.content, kestrel_scene::Prop::Opacity, o);
+            tx.set(self.shade.0, kestrel_scene::Prop::Opacity, o);
+        }
+        self.shown = c;
     }
 }

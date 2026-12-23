@@ -1,0 +1,1859 @@
+{
+  "level": 4,
+  "commands": [
+    {
+      "verb": "toggle",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "a panel opened, or closed when it is open (a Desk page by its name: wifi, sound, night-light…; a Command scope: clipboard, emoji, running, shortcuts)",
+      "args": [
+        {
+          "name": "panel",
+          "type": "panel",
+          "values": [
+            "command",
+            "desk",
+            "wifi",
+            "bluetooth",
+            "sound",
+            "night-light",
+            "battery",
+            "warp",
+            "tailscale",
+            "dnd",
+            "caffeine",
+            "other-network",
+            "easyeffects",
+            "notifications",
+            "media",
+            "calendar",
+            "weather",
+            "agents",
+            "airpods",
+            "privacy",
+            "control",
+            "control-centre",
+            "control-center",
+            "mixer",
+            "network",
+            "island",
+            "dashboard",
+            "pods",
+            "power",
+            "capture",
+            "screenshot",
+            "launcher",
+            "clipboard",
+            "emoji",
+            "ports",
+            "containers",
+            "docker",
+            "podman",
+            "running",
+            "processes",
+            "system",
+            "monitor",
+            "wallpaper",
+            "keys",
+            "cheatsheet",
+            "shortcuts",
+            "overview",
+            "tray",
+            "settings"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "open",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "Settings opened, or the Command surface (command/clipboard and the like: in that scope; with --selection: the text selected in the app in front as its query, what fits it first; never kept, refused while the session is locked or the screen shared)",
+      "args": [
+        {
+          "name": "what",
+          "type": "word",
+          "values": [
+            "command",
+            "settings",
+            "desk",
+            "command/all",
+            "command/apps",
+            "command/windows",
+            "command/clipboard",
+            "command/files",
+            "command/agents",
+            "command/running",
+            "command/settings",
+            "command/emoji",
+            "command/calculator",
+            "command/snippets",
+            "command/developer",
+            "command/web",
+            "command/run",
+            "command/shortcuts",
+            "command/processes",
+            "command/ports",
+            "command/containers",
+            "desk/wifi",
+            "desk/bluetooth",
+            "desk/sound",
+            "desk/night-light",
+            "desk/battery",
+            "desk/warp",
+            "desk/tailscale",
+            "desk/dnd",
+            "desk/caffeine",
+            "desk/other-network",
+            "desk/easyeffects",
+            "desk/notifications",
+            "desk/media",
+            "desk/calendar",
+            "desk/weather",
+            "desk/agents",
+            "desk/airpods",
+            "desk/privacy",
+            "desk/control",
+            "desk/control-centre",
+            "desk/control-center",
+            "desk/mixer",
+            "desk/network",
+            "desk/island",
+            "desk/dashboard",
+            "desk/pods"
+          ],
+          "optional": false
+        },
+        {
+          "name": "selection",
+          "type": "flag",
+          "values": [
+            "--selection"
+          ],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "verb": "close",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "the open panel closed (or Settings)",
+      "args": [
+        {
+          "name": "what",
+          "type": "word",
+          "values": [
+            "settings"
+          ],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "verb": "settings",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "Settings, on a page",
+      "args": [
+        {
+          "name": "page",
+          "type": "page",
+          "values": [
+            "bar",
+            "appearance",
+            "desk",
+            "command",
+            "windows",
+            "plugins",
+            "network",
+            "sound",
+            "displays",
+            "keyboard",
+            "shortcuts",
+            "mouse-touchpad",
+            "notifications",
+            "privacy",
+            "screen-time",
+            "power",
+            "apps",
+            "accessibility",
+            "agents",
+            "system",
+            "about",
+            "updates",
+            "storage",
+            "date-time",
+            "account",
+            "developer",
+            "weather",
+            "bluetooth",
+            "startup-apps",
+            "default-apps",
+            "coding-agents"
+          ],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "verb": "focus",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "bar: the bar's buttons from the keyboard; a length (50m): a focus session, its countdown in the island, the notifications held as in Do not disturb (what kestrel lets through aside) and the bar's badges hidden until it ends with the break card; stop: the session ended; pause and resume: a break in it, nothing held meanwhile",
+      "args": [
+        {
+          "name": "what",
+          "type": "word|duration",
+          "values": [
+            "bar",
+            "stop",
+            "pause",
+            "resume"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "keyboard",
+      "since": 2,
+      "effect": "reversible",
+      "doc": "bar: the bar's buttons from the keyboard (focus bar, its old name, is still read)",
+      "args": [
+        {
+          "name": "what",
+          "type": "word",
+          "values": [
+            "bar"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "keys",
+      "since": 1,
+      "effect": "private",
+      "doc": "the shortcuts pressed shown on screen, or no longer",
+      "args": []
+    },
+    {
+      "verb": "game-mode",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "game mode on or off",
+      "args": []
+    },
+    {
+      "verb": "wifi",
+      "since": 3,
+      "effect": "reversible",
+      "doc": "Wi-Fi on, off or the other way",
+      "args": [
+        {
+          "name": "how",
+          "type": "word",
+          "values": [
+            "on",
+            "off",
+            "toggle"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "bluetooth",
+      "since": 3,
+      "effect": "reversible",
+      "doc": "Bluetooth on, off or the other way",
+      "args": [
+        {
+          "name": "how",
+          "type": "word",
+          "values": [
+            "on",
+            "off",
+            "toggle"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "airplane",
+      "since": 3,
+      "effect": "reversible",
+      "doc": "every radio off, or back as they were",
+      "args": [
+        {
+          "name": "how",
+          "type": "word",
+          "values": [
+            "on",
+            "off",
+            "toggle"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "dnd",
+      "since": 3,
+      "effect": "reversible",
+      "doc": "Do not disturb on, off, the other way, or on for a length (1h)",
+      "args": [
+        {
+          "name": "how",
+          "type": "word|duration",
+          "values": [
+            "on",
+            "off",
+            "toggle"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "night-light",
+      "since": 3,
+      "effect": "reversible",
+      "doc": "night light on, off or the other way",
+      "args": [
+        {
+          "name": "how",
+          "type": "word",
+          "values": [
+            "on",
+            "off",
+            "toggle"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "caffeine",
+      "since": 3,
+      "effect": "reversible",
+      "doc": "the screen kept awake, or no longer; or for a length (2h)",
+      "args": [
+        {
+          "name": "how",
+          "type": "word|duration",
+          "values": [
+            "on",
+            "off",
+            "toggle"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "warp",
+      "since": 3,
+      "effect": "reversible",
+      "doc": "Cloudflare WARP connected, disconnected or the other way",
+      "args": [
+        {
+          "name": "how",
+          "type": "word",
+          "values": [
+            "on",
+            "off",
+            "toggle"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "tailscale",
+      "since": 3,
+      "effect": "reversible",
+      "doc": "Tailscale up, down or the other way",
+      "args": [
+        {
+          "name": "how",
+          "type": "word",
+          "values": [
+            "on",
+            "off",
+            "toggle"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "present",
+      "since": 3,
+      "effect": "reversible",
+      "doc": "Present: every screen shows the built-in one's picture, Do not disturb on and night light off; or back",
+      "args": [
+        {
+          "name": "how",
+          "type": "word",
+          "values": [
+            "on",
+            "off",
+            "toggle"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "power-mode",
+      "since": 3,
+      "effect": "reversible",
+      "doc": "the power mode",
+      "args": [
+        {
+          "name": "mode",
+          "type": "word",
+          "values": [
+            "power-saver",
+            "balanced",
+            "performance"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "session",
+      "since": 3,
+      "effect": "consequential",
+      "doc": "the computer put to sleep, the session ended, restarted or shut down, as the power menu does (lock is its own verb)",
+      "args": [
+        {
+          "name": "what",
+          "type": "word",
+          "values": [
+            "sleep",
+            "log-out",
+            "restart",
+            "shut-down"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "screenshot",
+      "since": 1,
+      "effect": "private",
+      "doc": "a screenshot, saved (copy: only copied)",
+      "args": [
+        {
+          "name": "area",
+          "type": "word",
+          "values": [
+            "screen",
+            "region",
+            "window"
+          ],
+          "optional": false
+        },
+        {
+          "name": "copy",
+          "type": "word",
+          "values": [
+            "copy"
+          ],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "verb": "record",
+      "since": 1,
+      "effect": "private",
+      "doc": "a recording; again to stop",
+      "args": [
+        {
+          "name": "area",
+          "type": "word",
+          "values": [
+            "screen",
+            "region",
+            "window"
+          ],
+          "optional": false
+        },
+        {
+          "name": "sound",
+          "type": "word",
+          "values": [
+            "sound",
+            "mic",
+            "both"
+          ],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "verb": "pick",
+      "since": 1,
+      "effect": "private",
+      "doc": "a colour, the text or a QR code off the screen, copied",
+      "args": [
+        {
+          "name": "what",
+          "type": "word",
+          "values": [
+            "colour",
+            "color",
+            "text",
+            "qr"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "osd",
+      "since": 1,
+      "effect": "read",
+      "doc": "Caps Lock or Num Lock shown",
+      "args": [
+        {
+          "name": "key",
+          "type": "word",
+          "values": [
+            "caps",
+            "num"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "volume",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "the output's volume, or the focused window's app muted",
+      "args": [
+        {
+          "name": "change",
+          "type": "word|step",
+          "values": [
+            "up",
+            "down",
+            "mute",
+            "mute-app",
+            "unmute-app",
+            "toggle-mute-app"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "mic",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "the microphone off or on",
+      "args": [
+        {
+          "name": "what",
+          "type": "word",
+          "values": [
+            "mute"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "brightness",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "the screen's brightness",
+      "args": [
+        {
+          "name": "step",
+          "type": "step",
+          "values": [],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "media",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "the media keys, on the player the island shows",
+      "args": [
+        {
+          "name": "action",
+          "type": "word",
+          "values": [
+            "play-pause",
+            "play",
+            "pause",
+            "stop",
+            "next",
+            "previous"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "open-default",
+      "since": 1,
+      "effect": "consequential",
+      "doc": "the default app for a kind of thing, opening a path",
+      "args": [
+        {
+          "name": "kind",
+          "type": "word|mime",
+          "values": [
+            "files",
+            "browser",
+            "mail",
+            "text"
+          ],
+          "optional": false
+        },
+        {
+          "name": "path",
+          "type": "text",
+          "values": [],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "verb": "timer",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "a timer in the island",
+      "args": [
+        {
+          "name": "what",
+          "type": "text",
+          "values": [],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "stopwatch",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "a stopwatch in the island",
+      "args": [
+        {
+          "name": "what",
+          "type": "word",
+          "values": [
+            "pause",
+            "resume",
+            "lap",
+            "cancel"
+          ],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "verb": "alarm",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "an alarm",
+      "args": [
+        {
+          "name": "what",
+          "type": "text",
+          "values": [],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "paste",
+      "since": 2,
+      "effect": "private",
+      "doc": "a clipboard history entry by its number (none: the copy on the clipboard now, a password manager's refused) pasted into the window in front as plain text, its HTML as Markdown, pretty JSON, or a picture as a file path; queue puts an entry on the paste stack (again takes it off), next pastes the stack's next one (the island says 2 of 5), clear empties it",
+      "args": [
+        {
+          "name": "what",
+          "type": "word",
+          "values": [
+            "plain",
+            "markdown",
+            "json",
+            "path",
+            "queue",
+            "next",
+            "clear"
+          ],
+          "optional": false
+        },
+        {
+          "name": "entry",
+          "type": "integer",
+          "values": [],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "verb": "notification",
+      "since": 2,
+      "effect": "consequential",
+      "doc": "the newest banner (with none showing, the newest notification): act does what a press on it does, dismiss takes the banner off the screen (with none, the notification out of the list), restore shows the newest one off the screen as a banner again",
+      "args": [
+        {
+          "name": "what",
+          "type": "word",
+          "values": [
+            "act",
+            "dismiss",
+            "restore"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "switch",
+      "since": 3,
+      "effect": "reversible",
+      "doc": "the window switcher, held from a key: next starts it on the window used before this              one (again, one further), previous from the other end (again, one back), done goes              to the window chosen; bind next to Alt+Tab, previous to Alt+Shift+Tab and done to              letting go of Alt (a release bind)",
+      "args": [
+        {
+          "name": "step",
+          "type": "word",
+          "values": [
+            "next",
+            "previous",
+            "done"
+          ],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "wallpaper",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "the live wallpaper played or held, or its state (docs/LIVE-WALLPAPER.md)",
+      "args": [
+        {
+          "name": "what",
+          "type": "word",
+          "values": [
+            "play",
+            "pause",
+            "toggle",
+            "status"
+          ],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "verb": "dmenu",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "a script's lines in the launcher, answered with the one chosen (kestrel dmenu [prompt] sends the lines on standard input)",
+      "args": [
+        {
+          "name": "ask",
+          "type": "json",
+          "values": [],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "share-pick",
+      "since": 1,
+      "effect": "private",
+      "doc": "the screen-share portal's picker, answered with the choice",
+      "args": [
+        {
+          "name": "ask",
+          "type": "json",
+          "values": [],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "q",
+      "since": 1,
+      "effect": "read",
+      "doc": "desktop state for scripts and agents (kestrel q lists the reads and their fields)",
+      "args": [
+        {
+          "name": "what",
+          "type": "query",
+          "values": [
+            "windows",
+            "workspaces",
+            "monitors",
+            "media",
+            "health",
+            "theme",
+            "notifications",
+            "clipboard",
+            "devices",
+            "power",
+            "wallpaper",
+            "agents",
+            "network",
+            "audio",
+            "switches"
+          ],
+          "optional": false
+        },
+        {
+          "name": "n",
+          "type": "integer",
+          "values": [],
+          "optional": true
+        },
+        {
+          "name": "json",
+          "type": "flag",
+          "values": [
+            "--json"
+          ],
+          "optional": true
+        },
+        {
+          "name": "head",
+          "type": "flag",
+          "values": [
+            "--head"
+          ],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "verb": "mcp",
+      "since": 1,
+      "effect": "consequential",
+      "doc": "an agent's tool call, as kestrel mcp (an MCP server on stdio) sends it",
+      "args": [
+        {
+          "name": "call",
+          "type": "text",
+          "values": [],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "health",
+      "since": 1,
+      "effect": "read",
+      "doc": "what each service is doing (running, restarting, failed)",
+      "args": []
+    },
+    {
+      "verb": "agent",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "a coding agent's state, from its hooks (kestrel agent event <json | kind>)",
+      "args": [
+        {
+          "name": "what",
+          "type": "word",
+          "values": [
+            "event"
+          ],
+          "optional": false
+        },
+        {
+          "name": "event",
+          "type": "json",
+          "values": [],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "agent next",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "the coding agent that has waited longest for you, shown (its herdr pane or its terminal); again, while still there, back to the window before",
+      "args": []
+    },
+    {
+      "verb": "back",
+      "since": 2,
+      "effect": "reversible",
+      "doc": "to the window the last jump kestrel made left (a Command result, agent next, a notification acted on, the overview); again, back the other way; with none, the window focused before this one",
+      "args": []
+    },
+    {
+      "verb": "attention",
+      "since": 2,
+      "effect": "consequential",
+      "doc": "what the island shows as needing you, acted on as a press on it acts: the agent waiting longest shown, Desk › Now opened on a timer about to end, the Desk on a battery nearly empty, a mistake in Hyprland's config opened in its editor; with none, just after a jump, back to the window it left (Super+Enter on a fresh install)",
+      "args": []
+    },
+    {
+      "verb": "app",
+      "since": 2,
+      "effect": "consequential",
+      "doc": "an app's most recently used window, or the app started when it has none (its desktop file's name, as kestrel q apps lists it: firefox.desktop)",
+      "args": [
+        {
+          "name": "id",
+          "type": "text",
+          "values": [],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "agent answer",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "the approval card takes the keyboard: A allows once, D denies, Esc leaves (the keys work 300 ms after); again to give the keyboard back",
+      "args": []
+    },
+    {
+      "verb": "agent status",
+      "since": 1,
+      "effect": "reversible",
+      "doc": "a Claude Code session's context and plan limits, from its statusline (kestrel agent status as statusLine.command: Claude Code's JSON on standard input, its line printed)",
+      "args": [
+        {
+          "name": "usage",
+          "type": "json",
+          "values": [],
+          "optional": false
+        }
+      ]
+    },
+    {
+      "verb": "subscribe",
+      "since": 1,
+      "effect": "read",
+      "doc": "each topic's rows, then a line for every change, until closed (--agent: every topic paused while the session is locked or the screen shared, as kestrel mcp's are)",
+      "args": [
+        {
+          "name": "topics",
+          "type": "queries",
+          "values": [
+            "windows",
+            "workspaces",
+            "monitors",
+            "media",
+            "health",
+            "theme",
+            "notifications",
+            "clipboard",
+            "devices",
+            "power",
+            "wallpaper",
+            "agents",
+            "network",
+            "audio",
+            "switches"
+          ],
+          "optional": false
+        },
+        {
+          "name": "json",
+          "type": "flag",
+          "values": [
+            "--json"
+          ],
+          "optional": true
+        },
+        {
+          "name": "agent",
+          "type": "flag",
+          "values": [
+            "--agent"
+          ],
+          "optional": true
+        }
+      ]
+    }
+  ],
+  "queries": [
+    {
+      "name": "windows",
+      "since": 1,
+      "effect": "read",
+      "doc": "the open windows; workspace is a number, or the special workspace's name",
+      "fields": [
+        {
+          "name": "address",
+          "type": "string"
+        },
+        {
+          "name": "class",
+          "type": "string"
+        },
+        {
+          "name": "title",
+          "type": "string"
+        },
+        {
+          "name": "workspace",
+          "type": "integer|string"
+        },
+        {
+          "name": "focused",
+          "type": "boolean"
+        },
+        {
+          "name": "pid",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "name": "workspaces",
+      "since": 1,
+      "effect": "read",
+      "doc": "workspaces with windows; active: shown on its monitor; app: its last focused window's class",
+      "fields": [
+        {
+          "name": "id",
+          "type": "integer"
+        },
+        {
+          "name": "monitor",
+          "type": "string"
+        },
+        {
+          "name": "windows",
+          "type": "integer"
+        },
+        {
+          "name": "active",
+          "type": "boolean"
+        },
+        {
+          "name": "app",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "monitors",
+      "since": 1,
+      "effect": "read",
+      "doc": "the screens: logical size, scale, the workspace shown",
+      "fields": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "width",
+          "type": "integer"
+        },
+        {
+          "name": "height",
+          "type": "integer"
+        },
+        {
+          "name": "scale",
+          "type": "number"
+        },
+        {
+          "name": "workspace",
+          "type": "integer|null"
+        },
+        {
+          "name": "focused",
+          "type": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "media",
+      "since": 1,
+      "effect": "read",
+      "doc": "the media players: status playing or paused",
+      "fields": [
+        {
+          "name": "player",
+          "type": "string"
+        },
+        {
+          "name": "status",
+          "type": "string"
+        },
+        {
+          "name": "title",
+          "type": "string"
+        },
+        {
+          "name": "artist",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "health",
+      "since": 1,
+      "effect": "read",
+      "doc": "each service's state, restarts and last error (kestrel health)",
+      "fields": [
+        {
+          "name": "service",
+          "type": "string"
+        },
+        {
+          "name": "state",
+          "type": "string"
+        },
+        {
+          "name": "restarts",
+          "type": "integer"
+        },
+        {
+          "name": "error",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "theme",
+      "since": 1,
+      "effect": "read",
+      "doc": "the wallpaper and the colours taken from it, as #rrggbb",
+      "fields": [
+        {
+          "name": "wallpaper",
+          "type": "string"
+        },
+        {
+          "name": "accent",
+          "type": "string"
+        },
+        {
+          "name": "on_accent",
+          "type": "string"
+        },
+        {
+          "name": "base",
+          "type": "string"
+        },
+        {
+          "name": "raised",
+          "type": "string"
+        },
+        {
+          "name": "ink",
+          "type": "string"
+        },
+        {
+          "name": "ink_dim",
+          "type": "string"
+        },
+        {
+          "name": "good",
+          "type": "string"
+        },
+        {
+          "name": "warn",
+          "type": "string"
+        },
+        {
+          "name": "bad",
+          "type": "string"
+        },
+        {
+          "name": "info",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "notifications",
+      "since": 1,
+      "effect": "private",
+      "doc": "the newest notifications first, n of them (default 10, at most 50); needs [agents] allow_notifications",
+      "fields": [
+        {
+          "name": "time",
+          "type": "string"
+        },
+        {
+          "name": "app",
+          "type": "string"
+        },
+        {
+          "name": "summary",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "clipboard",
+      "since": 1,
+      "effect": "private",
+      "doc": "the newest copied text, at most 4 KiB; needs [agents] allow_clipboard",
+      "fields": [
+        {
+          "name": "time",
+          "type": "string"
+        },
+        {
+          "name": "text",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "devices",
+      "since": 1,
+      "effect": "read",
+      "doc": "paired Bluetooth devices: kind (BlueZ's icon name), battery in %",
+      "fields": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "kind",
+          "type": "string"
+        },
+        {
+          "name": "connected",
+          "type": "boolean"
+        },
+        {
+          "name": "battery",
+          "type": "integer|null"
+        }
+      ]
+    },
+    {
+      "name": "power",
+      "since": 1,
+      "effect": "read",
+      "doc": "the battery: whether there is one, its charge in %, charging; the power mode (power-saver, balanced or performance; empty without power-profiles-daemon)",
+      "fields": [
+        {
+          "name": "battery",
+          "type": "boolean"
+        },
+        {
+          "name": "percent",
+          "type": "integer"
+        },
+        {
+          "name": "charging",
+          "type": "boolean"
+        },
+        {
+          "name": "mode",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "wallpaper",
+      "since": 1,
+      "effect": "read",
+      "doc": "the live wallpaper: state playing, paused, failed or still (a picture), why, and its file",
+      "fields": [
+        {
+          "name": "state",
+          "type": "string"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "name": "path",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "agents",
+      "since": 2,
+      "effect": "read",
+      "doc": "the coding agents' sessions (whatever the bar shows): status working, waiting, done or failed, since when (Unix seconds), what it last said, its herdr pane; context and its account's 5-hour and 7-day plan limits used in % with their resets (Unix seconds), from its statusline (kestrel agent status); which agent it is (claude, codex…: every agent herdr runs is a session too); what its last finished turn said (the Stop hook's last message, its first 200 characters)",
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "project",
+          "type": "string"
+        },
+        {
+          "name": "cwd",
+          "type": "string"
+        },
+        {
+          "name": "title",
+          "type": "string"
+        },
+        {
+          "name": "status",
+          "type": "string"
+        },
+        {
+          "name": "since",
+          "type": "integer"
+        },
+        {
+          "name": "message",
+          "type": "string"
+        },
+        {
+          "name": "tool",
+          "type": "string"
+        },
+        {
+          "name": "pid",
+          "type": "integer"
+        },
+        {
+          "name": "pane",
+          "type": "string"
+        },
+        {
+          "name": "context",
+          "type": "integer|null"
+        },
+        {
+          "name": "account",
+          "type": "string"
+        },
+        {
+          "name": "five_hour",
+          "type": "integer|null"
+        },
+        {
+          "name": "five_hour_resets",
+          "type": "integer|null"
+        },
+        {
+          "name": "seven_day",
+          "type": "integer|null"
+        },
+        {
+          "name": "seven_day_resets",
+          "type": "integer|null"
+        },
+        {
+          "name": "agent",
+          "type": "string"
+        },
+        {
+          "name": "summary",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "network",
+      "since": 3,
+      "effect": "read",
+      "doc": "the connection: link wifi, wired or none, the network's name, Wi-Fi's strength in %, whether the Wi-Fi radio is on, whether the internet is reached",
+      "fields": [
+        {
+          "name": "link",
+          "type": "string"
+        },
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "strength",
+          "type": "integer|null"
+        },
+        {
+          "name": "wifi",
+          "type": "boolean"
+        },
+        {
+          "name": "online",
+          "type": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "audio",
+      "since": 3,
+      "effect": "read",
+      "doc": "the default output and microphone: kind output or input, name, volume in %, muted",
+      "fields": [
+        {
+          "name": "kind",
+          "type": "string"
+        },
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "volume",
+          "type": "integer"
+        },
+        {
+          "name": "muted",
+          "type": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "switches",
+      "since": 3,
+      "effect": "read",
+      "doc": "the system's switches (the verbs of the same names): wifi, bluetooth, airplane, dnd, night-light, caffeine, game-mode, present, and warp and tailscale where they run; until: when dnd or caffeine ends by itself (Unix seconds)",
+      "fields": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "on",
+          "type": "boolean"
+        },
+        {
+          "name": "until",
+          "type": "integer|null"
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "workspace",
+      "topic": "workspaces",
+      "since": 1,
+      "doc": "the focused screen shows another workspace",
+      "fields": [
+        {
+          "name": "id",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "name": "window",
+      "topic": "windows",
+      "since": 1,
+      "doc": "another window has focus, or the focused one another title",
+      "fields": [
+        {
+          "name": "class",
+          "type": "string"
+        },
+        {
+          "name": "title",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "notification",
+      "topic": "notifications",
+      "since": 1,
+      "doc": "a notification came",
+      "fields": [
+        {
+          "name": "app",
+          "type": "string"
+        },
+        {
+          "name": "summary",
+          "type": "string"
+        },
+        {
+          "name": "body",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "media",
+      "topic": "media",
+      "since": 1,
+      "doc": "the island's player plays another track, or starts or stops",
+      "fields": [
+        {
+          "name": "title",
+          "type": "string"
+        },
+        {
+          "name": "artist",
+          "type": "string"
+        },
+        {
+          "name": "playing",
+          "type": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "device",
+      "topic": "devices",
+      "since": 1,
+      "doc": "a Bluetooth device connected or left",
+      "fields": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "connected",
+          "type": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "power",
+      "topic": "power",
+      "since": 1,
+      "doc": "the charger went in or out",
+      "fields": [
+        {
+          "name": "charging",
+          "type": "boolean"
+        },
+        {
+          "name": "percent",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "name": "battery",
+      "topic": "power",
+      "since": 1,
+      "doc": "the battery's charge moved a whole percent",
+      "fields": [
+        {
+          "name": "percent",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "name": "wallpaper",
+      "topic": "wallpaper",
+      "since": 1,
+      "doc": "the live wallpaper's state changed: playing, paused, failed or still",
+      "fields": [
+        {
+          "name": "state",
+          "type": "string"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "name": "path",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "session",
+      "topic": "health",
+      "since": 4,
+      "doc": "the session: lock, unlock, sleep (the machine may be asleep before a handler runs), wake, lid-closed or lid-opened",
+      "fields": [
+        {
+          "name": "what",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "windows-rows",
+      "topic": "windows",
+      "since": 1,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "workspaces-rows",
+      "topic": "workspaces",
+      "since": 1,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "monitors-rows",
+      "topic": "monitors",
+      "since": 1,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "media-rows",
+      "topic": "media",
+      "since": 1,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "health-rows",
+      "topic": "health",
+      "since": 1,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "theme-rows",
+      "topic": "theme",
+      "since": 1,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "notifications-rows",
+      "topic": "notifications",
+      "since": 1,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "clipboard-rows",
+      "topic": "clipboard",
+      "since": 1,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "devices-rows",
+      "topic": "devices",
+      "since": 1,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "power-rows",
+      "topic": "power",
+      "since": 1,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "wallpaper-rows",
+      "topic": "wallpaper",
+      "since": 1,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "agents-rows",
+      "topic": "agents",
+      "since": 2,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "network-rows",
+      "topic": "network",
+      "since": 3,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "audio-rows",
+      "topic": "audio",
+      "since": 3,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    },
+    {
+      "name": "switches-rows",
+      "topic": "switches",
+      "since": 3,
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ]
+    }
+  ],
+  "lua": [
+    {
+      "name": "bar",
+      "since": 1,
+      "doc": "The bar's layout: the sections given replace config.toml's."
+    },
+    {
+      "name": "widget",
+      "since": 1,
+      "doc": "A widget: a name the bar layout can list. `update` runs every `interval` seconds (at least 0.5, default 10) and returns its chip; without `update` it shows what `kestrel.widget.set` gives it."
+    },
+    {
+      "name": "widget.set",
+      "since": 3,
+      "doc": "A widget of this script shows `chip` now (nil hides it)."
+    },
+    {
+      "name": "on",
+      "since": 1,
+      "doc": "`fn` runs with the event's fields each time it happens."
+    },
+    {
+      "name": "query",
+      "since": 1,
+      "doc": "A read's rows, as `kestrel q` gives them, each a table by field name."
+    },
+    {
+      "name": "call",
+      "since": 3,
+      "doc": "A kestrel command, as `kestrel <command>` takes it: the whole line, its words one by one, or its verb and a table of its arguments by name. True when the shell has it; nil and why when it is no command."
+    },
+    {
+      "name": "after",
+      "since": 3,
+      "doc": "`fn` runs once, `seconds` from now."
+    },
+    {
+      "name": "every",
+      "since": 3,
+      "doc": "`fn` runs every `seconds` (at least 0.5) until stopped."
+    },
+    {
+      "name": "watch",
+      "since": 3,
+      "doc": "`cmd` runs (with `sh -c`) for as long as the script does; `fn` gets each line it prints. When it ends it is started again, after 1 s, doubling to 30 s while it keeps ending."
+    },
+    {
+      "name": "state",
+      "since": 3,
+      "doc": "A table this script keeps across reloads and restarts: words, numbers, true/false and tables of them."
+    },
+    {
+      "name": "island",
+      "since": 1,
+      "doc": "A moment in the island."
+    },
+    {
+      "name": "exec",
+      "since": 1,
+      "doc": "Starts a program (through Hyprland)."
+    },
+    {
+      "name": "read",
+      "since": 1,
+      "doc": "Runs `cmd` with `sh -c` and returns its output, trimmed (at most 2 s and 1 MiB; empty when it fails)."
+    },
+    {
+      "name": "notify",
+      "since": 1,
+      "doc": "A notification."
+    },
+    {
+      "name": "wallpaper.pause",
+      "since": 1,
+      "doc": "Holds the live wallpaper (false: plays it again)."
+    },
+    {
+      "name": "wallpaper.play",
+      "since": 1,
+      "doc": "Plays the live wallpaper."
+    },
+    {
+      "name": "wallpaper.toggle",
+      "since": 1,
+      "doc": "Holds or plays the live wallpaper."
+    },
+    {
+      "name": "wallpaper.status",
+      "since": 1,
+      "doc": "The live wallpaper's state, why, and its file."
+    }
+  ]
+}

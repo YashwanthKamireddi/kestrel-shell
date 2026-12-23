@@ -1,7 +1,8 @@
 # kestrel's idle manager (`kestrel idle`)
 
-Status (2026-11-30): **built and unit-tested, not yet the default.** hypridle remains the
-reference idle manager; the cutover below moves a desktop to `kestrel idle`.
+Status (checked 2026-12-14): **the idle manager on the desktop.** kestrel-idle.service is active
+and hypridle.service inactive (`systemctl --user is-active`); this line said "not switched to"
+until then.
 
 ## What it is
 
@@ -32,8 +33,8 @@ own process because the lock and suspend triggers must never die with the shell:
 - **Power source.** `[idle.on_battery]` times replace the plugged-in ones on battery (UPower's
   `OnBattery`). Only a timer whose time changes is made again. KDE PowerDevil's per-source
   profiles; DMS's `acLockTimeout` / `batteryLockTimeout`.
-- **Dim before the lock** (off by default): `dim` seconds before the lock the backlight steps
-  down to 30 % of its brightness over 0.6 s (KDE's 30 %,
+- **Dim before the lock** (off by default): `dim` seconds before the lock the backlight goes
+  down to 30 % of its brightness at once (no transitions, an order 2026-12-14; KDE's 30 %,
   `daemon/actions/bundled/dimdisplay.cpp`), through the shell's brightness path (logind
   `SetBrightness`, `services::power::set_brightness`); any input puts it back at once. Screens
   without a backlight (an external monitor) are not dimmed.
@@ -54,7 +55,7 @@ own process because the lock and suspend triggers must never die with the shell:
   with no input would never sleep again: its suspend timer had already run out), and the delay
   lock taken again if unlocked.
 - **Screens off / on**: Hyprland's `hl.dsp.dpms({ action = "disable" | "enable" })` dispatcher
-  over its socket, the same lines a hypridle.conf runs.
+  over its socket, the same lines the user's hypridle.conf runs.
 - **Suspend**: logind `Suspend`.
 - **LockedHint**: set from the compositor's lock state (hyprland-lock-notify-v1), whoever the
   locker is (kestrel lock, or hyprlock from a TTY), as GNOME's and KDE's lockers do. It lives
@@ -70,7 +71,12 @@ KDE serve both): `Inhibit(app, reason) → cookie`, `UnInhibit(cookie)`,
 signal `ActiveChanged`. Each inhibitor is kept with the caller's bus name; when that name leaves
 the bus (the app quit or crashed without `UnInhibit`) all its inhibitors go
 (`NameOwnerChanged`), as hypridle, KDE and DMS do. Chromium uses this interface directly;
-Firefox and GTK apps go through the portal, which xdg-desktop-portal-gtk forwards here.
+Firefox and GTK apps go through the portal's Inhibit, which kestrel's portal backend
+(`services::inhibit`, in the shell) forwards here under the app's id and reason (or
+xdg-desktop-portal-gtk, where portals.conf does not route Inhibit to kestrel). The portal's
+suspend and logout flags become logind block locks ("sleep", "shutdown") under the app's id, and
+its idle inhibitors are taken again from a new owner of this name (a restart of kestrel idle,
+the cutover from hypridle). A restart of the shell drops them (apps do not ask again).
 
 ### dev.kestrel.Idle (its own API) and the CLI
 
@@ -85,13 +91,13 @@ Firefox and GTK apps go through the portal, which xdg-desktop-portal-gtk forward
 - `kestrel idle inhibit [on|off|toggle]`: Caffeine (toggle by default).
 
 The shell's Caffeine switch talks to it directly over D-Bus (`services::toggles::set_caffeine`)
-and shows what it holds (`services::idle::caffeine`, so a change from the CLI shows too). While
-kestrel idle is not running (hypridle is the idle manager), Caffeine stays a logind idle
-inhibitor held by the shell, as today, which hypridle honours.
+and shows what it holds (`services::idle::caffeine`, so a change from the CLI shows too). It is
+the only thing that holds Caffeine: while kestrel idle is not running the switch shows off, and
+turning it on is an error said on the island.
 
-Settings' idle times and "Lock when the laptop sleeps" write config.toml's `[idle]` when kestrel
-idle runs (it applies them at once) and hypridle.conf otherwise. Settings edits the plugged-in
-times; `[idle.on_battery]` is set in the file.
+Settings' idle times and "Lock when the laptop sleeps" write config.toml's `[idle]` (kestrel idle
+applies them at once). Settings edits the plugged-in times; `[idle.on_battery]` is set in the
+file.
 
 ## Configuration (`~/.config/kestrel/config.toml`)
 
@@ -178,5 +184,7 @@ their next video). `systemctl --user restart kestrel-idle` runs the new one.
 - If the charger is plugged in or out while dimmed, the shell's per-source brightness may save
   the dimmed value (the dim is undone a moment later, as the timers are made again).
 - No watchdog ping (`WatchdogSec`) yet: a hang would go unnoticed (a crash restarts it).
-- `impl.portal.Inhibit` in kestrel's portal (GTK 4 apps' inhibits with app ids, NATIVE-GAPS
-  A.1 #11) and a "what keeps it awake" view in the shell (B.2 #3) build on this and are not done.
+- A "what keeps it awake" view in the shell (NATIVE-GAPS B.2 #3) builds on this and is not
+  done (`kestrel idle status` lists the apps). The portal's Inhibit is built, untested against
+  real apps, and needs `org.freedesktop.impl.portal.Inhibit = kestrel;gtk` in
+  hyprland-portals.conf.

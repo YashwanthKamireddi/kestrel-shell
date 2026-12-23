@@ -152,8 +152,8 @@ what the system reports (lock, battery, output off).
   takes over when its first picture is decoded: it is the same picture, so there is no jump.
   Any failure (no VA-API, codec not supported, a decode error, a panic in the decoder) leaves
   that still on screen, logs the reason, and shows one notification.
-- **Multiple wallpapers fading:** the fade (`WallpaperFade`) keeps working: the incoming surface
-  is a live one instead of a still.
+- **A new wallpaper:** it changes in place on the same surfaces, at once (no cross-fade: no
+  motion anywhere, a call 2026-12-14).
 
 ### Memory budget (measured where it says)
 
@@ -318,8 +318,7 @@ ffmpeg testsrc2 with noise, 10 s, made with the ffmpeg CLI for the test only.
 - **The host.** `render::Lives` beside `Stills`: a `Role::Wallpaper` surface is a live one
   while the wallpaper is live; a still/live switch on the same surface lets the old owner go
   first (`App::retain_live`, then `Stills::sync`, then `App::sync_live`); a surface that is
-  going is released on a reaper thread (the UI thread never waits for a GL teardown there). The
-  cross-fade (`WallpaperFade`) works with either kind (`App::wall_shown`, `wall_alpha`).
+  going is released on a reaper thread (the UI thread never waits for a GL teardown there).
 - **The app.** `app::live`: `kind_of` (a video by its first bytes, a shader by `.frag`/
   `.glsl`), `load_wallpaper` reads the cached still and colours for a live path too; with
   none cached, one screen reads its first live picture back at 1920x1080 and the app writes the
@@ -351,24 +350,22 @@ Measured in the rig (nested Hyprland, headless 1920x1080@60, `make fast` build, 
 A clip with no still of its own (never played to its first picture) used to leave nothing on
 the surface while it started, and plain black when it failed first. Now the last picture shown
 (the newest copy in the wallpaper cache that is not the clip's own: `wallpaper_cache_last`)
-stands in for its still (`live::State::fallback`): at once when there is no cross-fade, after
-`LIVE_FADE_WAIT` (5 s) under one, and at once on failure; the old surfaces of a fade never go
-before the new ones show something. The live thread draws a still that comes after its GPU
+stays up until the clip's first picture (`live::State::shown_until_first`). Only a transition (QA 2026-12-05, zero fallbacks): when the
+clip fails before its first picture, or its decoder has none 30 s after opening
+(`FIRST_PICTURE_WITHIN`), the borrowed picture goes, the notice says why, and the wallpaper is
+black (`Show::Failed`) until another is chosen. The live thread draws a still that comes after its GPU
 context through the GPU (`still_gl`), since the surface is EGL's by then. Every path, checked
 in the rig where it says:
 
 | Failure | What stays |
 |---|---|
-| Opens, fails before its first picture (H.264 4:4:4: now refused before opening; a broken file) | the last wallpaper (rig: the previous clip's still) |
-| Shader fails to compile at start | the last wallpaper (rig) |
+| Opens, fails before its first picture (H.264 4:4:4: now refused before opening; a broken file) | black, and the notice (since 2026-12-05; the last wallpaper before) |
+| Shader fails to compile at start | black, and the notice (since 2026-12-05) |
 | Decoder error mid-play, GPU import refused | the last picture drawn; after a resize, the still |
 | File deleted while playing | plays on (MP4, GIF and now MKV read the same open file; a rewind no longer opens the path again) |
 | Drive removed while playing | the last picture; "the file could not be read any more" once |
 | File not there at start (deleted, drive not mounted) | the last wallpaper from the cache, one notice (rig, `gone.mp4`) |
 | GPU reset, no EGL | the still (as before) |
-
-A cross-fade that ended before its new surface showed anything left that surface see-through
-for good (`Lives::set_alpha` set the opacity only on shown surfaces): it is set either way now.
 
 ### Seek and resume
 
@@ -570,3 +567,37 @@ plain errors, clock), `demux.rs` (seek, colour, stream), `buffers.rs` (P010);
 RGBA textures), `gpu/egl.rs` and `gpu/mod.rs` (10-bit config), `live.rs`, `wayland.rs` (colour
 management); `src/app/live.rs`, `src/app/wallpaper.rs`, `src/lua.rs`, `src/panels/wallpaper.rs`,
 `crates/kestrel-services/src/wallpapers.rs`; vendor/cros-codecs and vendor/matroska-demuxer.
+
+## Next integration steps
+
+Steps 1-8 below are built (above, and "Second pass"); 9 (a rig recording to review) is what is
+left.
+
+1. **Decide the libva linking question** (risk above), then add `kestrel-video` to the shell's
+   dependencies, to the Makefile's clippy/test lists, and `libva` (and `intel-media-driver` as an
+   optdepend) to the PKGBUILD.
+2. **A live wallpaper surface on a render thread.** Today the wallpaper is a `Stills` surface
+   (CPU, shared memory, no thread). Add a `render::Live` kind beside `Stills`: the same layer
+   surface (`surfaces::wallpaper_settings`), handed over to a thread that makes a `GlSurface`
+   for it, waits on frame callbacks with no `FRAME_WAIT` fallback, and each callback calls
+   `Player::frame(now)`; when `seq` changed it imports (cached by the buffer's inode: `fstat` of
+   the fd), draws `dmabuf::Program` with `dmabuf::cover(picture, surface)` and swaps the whole
+   surface; when not, it sleeps until `next_due()` and asks for one callback. Keep the shown
+   `Frame` until the next swap. A render-thread failure falls back to the still.
+3. **`App` owns the players**: `HashMap<PathBuf, Arc<Player>>` shared by the outputs showing a
+   path; `config.wallpaper` pointing at a video or `.frag` makes `Role::Wallpaper` surfaces
+   live ones; `Status::Failed` → log + one notification + still.
+4. **Poster and colours**: on the first picture, the render thread draws it once into an
+   offscreen 1920x1080 FBO, reads it back and sends it to the UI thread, which runs
+   `wallpaper_cache_write` and the colour seed as for a still picture (`load_wallpaper`).
+5. **Pause policy** in a new `src/app/live.rs`: from the Hyprland clients state, logind lock,
+   UPower and game mode, per output → `Player::set_paused`; drop players paused longer than
+   `release_after`.
+6. **Config, IPC, Lua** as above; docs/CUSTOMIZE.md.
+7. **Seek** in kestrel-video (MP4: the last sync sample before the time; MKV: cues), for
+   resuming a released clip where it was. And the late-picture fixes from Measurements (a time
+   ahead, rtkit priority), checked on an unloaded machine with `examples/bench.rs`.
+8. **Shader wallpapers** on the same live surface: `Shadertoy::draw` instead of the video draw,
+   fps cap, file watch.
+9. Rig test with a fake fullscreen window and the trace log (`KESTREL_TRACE`) before anything
+   is shown; a rig recording is reviewed before installing.

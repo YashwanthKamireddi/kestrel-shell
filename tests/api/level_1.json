@@ -1,0 +1,1113 @@
+{
+  "commands": [
+    {
+      "args": [
+        {
+          "name": "panel",
+          "optional": false,
+          "type": "panel",
+          "values": [
+            "launcher",
+            "overview",
+            "control",
+            "sound",
+            "bluetooth",
+            "wifi",
+            "calendar",
+            "media",
+            "notifications",
+            "power",
+            "capture",
+            "monitor",
+            "wallpaper",
+            "keys",
+            "island",
+            "clipboard",
+            "emoji",
+            "weather",
+            "airpods",
+            "tray",
+            "privacy",
+            "ports",
+            "containers",
+            "agents",
+            "settings"
+          ]
+        }
+      ],
+      "doc": "a panel opened, or closed when it is open (also wifi, bluetooth, sound: the control centre on that page)",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "toggle"
+    },
+    {
+      "args": [
+        {
+          "name": "what",
+          "optional": false,
+          "type": "word",
+          "values": [
+            "settings"
+          ]
+        }
+      ],
+      "doc": "Settings opened",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "open"
+    },
+    {
+      "args": [
+        {
+          "name": "what",
+          "optional": true,
+          "type": "word",
+          "values": [
+            "settings"
+          ]
+        }
+      ],
+      "doc": "the open panel closed (or Settings)",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "close"
+    },
+    {
+      "args": [
+        {
+          "name": "page",
+          "optional": true,
+          "type": "page",
+          "values": [
+            "bar",
+            "appearance",
+            "weather",
+            "plugins",
+            "network",
+            "bluetooth",
+            "account",
+            "sound",
+            "displays",
+            "windows",
+            "notifications",
+            "privacy",
+            "screen-time",
+            "startup-apps",
+            "updates",
+            "storage",
+            "power",
+            "accessibility",
+            "keyboard",
+            "shortcuts",
+            "mouse-touchpad",
+            "default-apps",
+            "date-time",
+            "developer",
+            "about"
+          ]
+        }
+      ],
+      "doc": "Settings, on a page",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "settings"
+    },
+    {
+      "args": [
+        {
+          "name": "what",
+          "optional": false,
+          "type": "word",
+          "values": [
+            "bar"
+          ]
+        }
+      ],
+      "doc": "the bar's buttons from the keyboard",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "focus"
+    },
+    {
+      "args": [],
+      "doc": "the shortcuts pressed shown on screen, or no longer",
+      "effect": "private",
+      "since": 1,
+      "verb": "keys"
+    },
+    {
+      "args": [],
+      "doc": "game mode on or off",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "game-mode"
+    },
+    {
+      "args": [
+        {
+          "name": "area",
+          "optional": false,
+          "type": "word",
+          "values": [
+            "screen",
+            "region",
+            "window"
+          ]
+        },
+        {
+          "name": "copy",
+          "optional": true,
+          "type": "word",
+          "values": [
+            "copy"
+          ]
+        }
+      ],
+      "doc": "a screenshot, saved (copy: only copied)",
+      "effect": "private",
+      "since": 1,
+      "verb": "screenshot"
+    },
+    {
+      "args": [
+        {
+          "name": "area",
+          "optional": false,
+          "type": "word",
+          "values": [
+            "screen",
+            "region",
+            "window"
+          ]
+        },
+        {
+          "name": "sound",
+          "optional": true,
+          "type": "word",
+          "values": [
+            "sound",
+            "mic",
+            "both"
+          ]
+        }
+      ],
+      "doc": "a recording; again to stop",
+      "effect": "private",
+      "since": 1,
+      "verb": "record"
+    },
+    {
+      "args": [
+        {
+          "name": "what",
+          "optional": false,
+          "type": "word",
+          "values": [
+            "colour",
+            "color",
+            "text",
+            "qr"
+          ]
+        }
+      ],
+      "doc": "a colour, the text or a QR code off the screen, copied",
+      "effect": "private",
+      "since": 1,
+      "verb": "pick"
+    },
+    {
+      "args": [
+        {
+          "name": "key",
+          "optional": false,
+          "type": "word",
+          "values": [
+            "caps",
+            "num"
+          ]
+        }
+      ],
+      "doc": "Caps Lock or Num Lock shown",
+      "effect": "read",
+      "since": 1,
+      "verb": "osd"
+    },
+    {
+      "args": [
+        {
+          "name": "change",
+          "optional": false,
+          "type": "word|step",
+          "values": [
+            "up",
+            "down",
+            "mute",
+            "mute-app",
+            "unmute-app",
+            "toggle-mute-app"
+          ]
+        }
+      ],
+      "doc": "the output's volume, or the focused window's app muted",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "volume"
+    },
+    {
+      "args": [
+        {
+          "name": "what",
+          "optional": false,
+          "type": "word",
+          "values": [
+            "mute"
+          ]
+        }
+      ],
+      "doc": "the microphone off or on",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "mic"
+    },
+    {
+      "args": [
+        {
+          "name": "step",
+          "optional": false,
+          "type": "step",
+          "values": []
+        }
+      ],
+      "doc": "the screen's brightness",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "brightness"
+    },
+    {
+      "args": [
+        {
+          "name": "action",
+          "optional": false,
+          "type": "word",
+          "values": [
+            "play-pause",
+            "play",
+            "pause",
+            "stop",
+            "next",
+            "previous"
+          ]
+        }
+      ],
+      "doc": "the media keys, on the player the island shows",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "media"
+    },
+    {
+      "args": [
+        {
+          "name": "kind",
+          "optional": false,
+          "type": "word|mime",
+          "values": [
+            "files",
+            "browser",
+            "mail",
+            "text"
+          ]
+        },
+        {
+          "name": "path",
+          "optional": true,
+          "type": "text",
+          "values": []
+        }
+      ],
+      "doc": "the default app for a kind of thing, opening a path",
+      "effect": "consequential",
+      "since": 1,
+      "verb": "open-default"
+    },
+    {
+      "args": [
+        {
+          "name": "what",
+          "optional": false,
+          "type": "text",
+          "values": []
+        }
+      ],
+      "doc": "a timer in the island",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "timer"
+    },
+    {
+      "args": [
+        {
+          "name": "what",
+          "optional": true,
+          "type": "word",
+          "values": [
+            "pause",
+            "resume",
+            "lap",
+            "cancel"
+          ]
+        }
+      ],
+      "doc": "a stopwatch in the island",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "stopwatch"
+    },
+    {
+      "args": [
+        {
+          "name": "what",
+          "optional": false,
+          "type": "text",
+          "values": []
+        }
+      ],
+      "doc": "an alarm",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "alarm"
+    },
+    {
+      "args": [
+        {
+          "name": "what",
+          "optional": true,
+          "type": "word",
+          "values": [
+            "play",
+            "pause",
+            "toggle",
+            "status"
+          ]
+        }
+      ],
+      "doc": "the live wallpaper played or held, or its state (docs/LIVE-WALLPAPER.md)",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "wallpaper"
+    },
+    {
+      "args": [
+        {
+          "name": "ask",
+          "optional": false,
+          "type": "json",
+          "values": []
+        }
+      ],
+      "doc": "a script's lines in the launcher, answered with the one chosen (kestrel dmenu [prompt] sends the lines on standard input)",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "dmenu"
+    },
+    {
+      "args": [
+        {
+          "name": "ask",
+          "optional": false,
+          "type": "json",
+          "values": []
+        }
+      ],
+      "doc": "the screen-share portal's picker, answered with the choice",
+      "effect": "private",
+      "since": 1,
+      "verb": "share-pick"
+    },
+    {
+      "args": [
+        {
+          "name": "what",
+          "optional": false,
+          "type": "query",
+          "values": [
+            "windows",
+            "workspaces",
+            "monitors",
+            "media",
+            "health",
+            "theme",
+            "notifications",
+            "clipboard",
+            "devices",
+            "power",
+            "wallpaper"
+          ]
+        },
+        {
+          "name": "n",
+          "optional": true,
+          "type": "integer",
+          "values": []
+        },
+        {
+          "name": "json",
+          "optional": true,
+          "type": "flag",
+          "values": [
+            "--json"
+          ]
+        },
+        {
+          "name": "head",
+          "optional": true,
+          "type": "flag",
+          "values": [
+            "--head"
+          ]
+        }
+      ],
+      "doc": "desktop state for scripts and agents (kestrel q lists the reads and their fields)",
+      "effect": "read",
+      "since": 1,
+      "verb": "q"
+    },
+    {
+      "args": [
+        {
+          "name": "call",
+          "optional": false,
+          "type": "text",
+          "values": []
+        }
+      ],
+      "doc": "an agent's tool call, as kestrel mcp (an MCP server on stdio) sends it",
+      "effect": "consequential",
+      "since": 1,
+      "verb": "mcp"
+    },
+    {
+      "args": [],
+      "doc": "what each service is doing (running, restarting, failed)",
+      "effect": "read",
+      "since": 1,
+      "verb": "health"
+    },
+    {
+      "args": [
+        {
+          "name": "what",
+          "optional": false,
+          "type": "word",
+          "values": [
+            "event"
+          ]
+        },
+        {
+          "name": "event",
+          "optional": false,
+          "type": "json",
+          "values": []
+        }
+      ],
+      "doc": "a coding agent's state, from its hooks (kestrel agent event <json | kind>)",
+      "effect": "reversible",
+      "since": 1,
+      "verb": "agent"
+    },
+    {
+      "args": [
+        {
+          "name": "topics",
+          "optional": false,
+          "type": "queries",
+          "values": [
+            "windows",
+            "workspaces",
+            "monitors",
+            "media",
+            "health",
+            "theme",
+            "notifications",
+            "clipboard",
+            "devices",
+            "power",
+            "wallpaper"
+          ]
+        },
+        {
+          "name": "json",
+          "optional": true,
+          "type": "flag",
+          "values": [
+            "--json"
+          ]
+        }
+      ],
+      "doc": "each topic's rows, then a line for every change, until closed",
+      "effect": "read",
+      "since": 1,
+      "verb": "subscribe"
+    }
+  ],
+  "events": [
+    {
+      "doc": "the focused screen shows another workspace",
+      "fields": [
+        {
+          "name": "id",
+          "type": "integer"
+        }
+      ],
+      "name": "workspace",
+      "since": 1,
+      "topic": "workspaces"
+    },
+    {
+      "doc": "another window has focus, or the focused one another title",
+      "fields": [
+        {
+          "name": "class",
+          "type": "string"
+        },
+        {
+          "name": "title",
+          "type": "string"
+        }
+      ],
+      "name": "window",
+      "since": 1,
+      "topic": "windows"
+    },
+    {
+      "doc": "a notification came",
+      "fields": [
+        {
+          "name": "app",
+          "type": "string"
+        },
+        {
+          "name": "summary",
+          "type": "string"
+        },
+        {
+          "name": "body",
+          "type": "string"
+        }
+      ],
+      "name": "notification",
+      "since": 1,
+      "topic": "notifications"
+    },
+    {
+      "doc": "the island's player plays another track, or starts or stops",
+      "fields": [
+        {
+          "name": "title",
+          "type": "string"
+        },
+        {
+          "name": "artist",
+          "type": "string"
+        },
+        {
+          "name": "playing",
+          "type": "boolean"
+        }
+      ],
+      "name": "media",
+      "since": 1,
+      "topic": "media"
+    },
+    {
+      "doc": "a Bluetooth device connected or left",
+      "fields": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "connected",
+          "type": "boolean"
+        }
+      ],
+      "name": "device",
+      "since": 1,
+      "topic": "devices"
+    },
+    {
+      "doc": "the charger went in or out",
+      "fields": [
+        {
+          "name": "charging",
+          "type": "boolean"
+        },
+        {
+          "name": "percent",
+          "type": "integer"
+        }
+      ],
+      "name": "power",
+      "since": 1,
+      "topic": "power"
+    },
+    {
+      "doc": "the battery's charge moved a whole percent",
+      "fields": [
+        {
+          "name": "percent",
+          "type": "integer"
+        }
+      ],
+      "name": "battery",
+      "since": 1,
+      "topic": "power"
+    },
+    {
+      "doc": "the live wallpaper's state changed: playing, paused, failed or still",
+      "fields": [
+        {
+          "name": "state",
+          "type": "string"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "name": "path",
+          "type": "string"
+        }
+      ],
+      "name": "wallpaper",
+      "since": 1,
+      "topic": "wallpaper"
+    },
+    {
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ],
+      "name": "windows-rows",
+      "since": 1,
+      "topic": "windows"
+    },
+    {
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ],
+      "name": "workspaces-rows",
+      "since": 1,
+      "topic": "workspaces"
+    },
+    {
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ],
+      "name": "monitors-rows",
+      "since": 1,
+      "topic": "monitors"
+    },
+    {
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ],
+      "name": "media-rows",
+      "since": 1,
+      "topic": "media"
+    },
+    {
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ],
+      "name": "health-rows",
+      "since": 1,
+      "topic": "health"
+    },
+    {
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ],
+      "name": "theme-rows",
+      "since": 1,
+      "topic": "theme"
+    },
+    {
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ],
+      "name": "notifications-rows",
+      "since": 1,
+      "topic": "notifications"
+    },
+    {
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ],
+      "name": "clipboard-rows",
+      "since": 1,
+      "topic": "clipboard"
+    },
+    {
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ],
+      "name": "devices-rows",
+      "since": 1,
+      "topic": "devices"
+    },
+    {
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ],
+      "name": "power-rows",
+      "since": 1,
+      "topic": "power"
+    },
+    {
+      "doc": "the read's rows changed: all of them, again",
+      "fields": [
+        {
+          "name": "rows",
+          "type": "rows"
+        }
+      ],
+      "name": "wallpaper-rows",
+      "since": 1,
+      "topic": "wallpaper"
+    }
+  ],
+  "level": 1,
+  "queries": [
+    {
+      "doc": "the open windows; workspace is a number, or the special workspace's name",
+      "effect": "read",
+      "fields": [
+        {
+          "name": "address",
+          "type": "string"
+        },
+        {
+          "name": "class",
+          "type": "string"
+        },
+        {
+          "name": "title",
+          "type": "string"
+        },
+        {
+          "name": "workspace",
+          "type": "integer|string"
+        },
+        {
+          "name": "focused",
+          "type": "boolean"
+        },
+        {
+          "name": "pid",
+          "type": "integer"
+        }
+      ],
+      "name": "windows",
+      "since": 1
+    },
+    {
+      "doc": "workspaces with windows; active: shown on its monitor; app: its last focused window's class",
+      "effect": "read",
+      "fields": [
+        {
+          "name": "id",
+          "type": "integer"
+        },
+        {
+          "name": "monitor",
+          "type": "string"
+        },
+        {
+          "name": "windows",
+          "type": "integer"
+        },
+        {
+          "name": "active",
+          "type": "boolean"
+        },
+        {
+          "name": "app",
+          "type": "string"
+        }
+      ],
+      "name": "workspaces",
+      "since": 1
+    },
+    {
+      "doc": "the screens: logical size, scale, the workspace shown",
+      "effect": "read",
+      "fields": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "width",
+          "type": "integer"
+        },
+        {
+          "name": "height",
+          "type": "integer"
+        },
+        {
+          "name": "scale",
+          "type": "number"
+        },
+        {
+          "name": "workspace",
+          "type": "integer|null"
+        },
+        {
+          "name": "focused",
+          "type": "boolean"
+        }
+      ],
+      "name": "monitors",
+      "since": 1
+    },
+    {
+      "doc": "the media players: status playing or paused",
+      "effect": "read",
+      "fields": [
+        {
+          "name": "player",
+          "type": "string"
+        },
+        {
+          "name": "status",
+          "type": "string"
+        },
+        {
+          "name": "title",
+          "type": "string"
+        },
+        {
+          "name": "artist",
+          "type": "string"
+        }
+      ],
+      "name": "media",
+      "since": 1
+    },
+    {
+      "doc": "each service's state, restarts and last error (kestrel health)",
+      "effect": "read",
+      "fields": [
+        {
+          "name": "service",
+          "type": "string"
+        },
+        {
+          "name": "state",
+          "type": "string"
+        },
+        {
+          "name": "restarts",
+          "type": "integer"
+        },
+        {
+          "name": "error",
+          "type": "string"
+        }
+      ],
+      "name": "health",
+      "since": 1
+    },
+    {
+      "doc": "the wallpaper and the colours taken from it, as #rrggbb",
+      "effect": "read",
+      "fields": [
+        {
+          "name": "wallpaper",
+          "type": "string"
+        },
+        {
+          "name": "accent",
+          "type": "string"
+        },
+        {
+          "name": "on_accent",
+          "type": "string"
+        },
+        {
+          "name": "base",
+          "type": "string"
+        },
+        {
+          "name": "raised",
+          "type": "string"
+        },
+        {
+          "name": "ink",
+          "type": "string"
+        },
+        {
+          "name": "ink_dim",
+          "type": "string"
+        },
+        {
+          "name": "good",
+          "type": "string"
+        },
+        {
+          "name": "warn",
+          "type": "string"
+        },
+        {
+          "name": "bad",
+          "type": "string"
+        },
+        {
+          "name": "info",
+          "type": "string"
+        }
+      ],
+      "name": "theme",
+      "since": 1
+    },
+    {
+      "doc": "the newest notifications first, n of them (default 10, at most 50); needs [agents] allow_notifications",
+      "effect": "private",
+      "fields": [
+        {
+          "name": "time",
+          "type": "string"
+        },
+        {
+          "name": "app",
+          "type": "string"
+        },
+        {
+          "name": "summary",
+          "type": "string"
+        }
+      ],
+      "name": "notifications",
+      "since": 1
+    },
+    {
+      "doc": "the newest copied text, at most 4 KiB; needs [agents] allow_clipboard",
+      "effect": "private",
+      "fields": [
+        {
+          "name": "time",
+          "type": "string"
+        },
+        {
+          "name": "text",
+          "type": "string"
+        }
+      ],
+      "name": "clipboard",
+      "since": 1
+    },
+    {
+      "doc": "paired Bluetooth devices: kind (BlueZ's icon name), battery in %",
+      "effect": "read",
+      "fields": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "kind",
+          "type": "string"
+        },
+        {
+          "name": "connected",
+          "type": "boolean"
+        },
+        {
+          "name": "battery",
+          "type": "integer|null"
+        }
+      ],
+      "name": "devices",
+      "since": 1
+    },
+    {
+      "doc": "the battery: whether there is one, its charge in %, charging",
+      "effect": "read",
+      "fields": [
+        {
+          "name": "battery",
+          "type": "boolean"
+        },
+        {
+          "name": "percent",
+          "type": "integer"
+        },
+        {
+          "name": "charging",
+          "type": "boolean"
+        }
+      ],
+      "name": "power",
+      "since": 1
+    },
+    {
+      "doc": "the live wallpaper: state playing, paused, failed or still (a picture), why, and its file",
+      "effect": "read",
+      "fields": [
+        {
+          "name": "state",
+          "type": "string"
+        },
+        {
+          "name": "reason",
+          "type": "string"
+        },
+        {
+          "name": "path",
+          "type": "string"
+        }
+      ],
+      "name": "wallpaper",
+      "since": 1
+    }
+  ]
+}

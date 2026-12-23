@@ -1,0 +1,8 @@
+[package]
+name = "kestrel-icons"
+description = "kestrel's icon set: the embedded icon font and its glyphs under kestrel's own names (plain data, at the bottom of the crates, so the command API and the config name icons without the renderer)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]

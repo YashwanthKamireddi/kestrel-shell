@@ -11,12 +11,21 @@ use std::sync::OnceLock;
 struct Glob {
     weight: u32,
     mime: String,
-    pattern: String,
     case_sensitive: bool,
+    /// The pattern's characters, lower-cased unless it is case-sensitive (made once).
+    chars: Vec<char>,
 }
 
 struct Db {
+    /// Every pattern, in the files' order (a tie goes to the first).
     globs: Vec<Glob>,
+    /// The `*.suffix` patterns (all but a few dozen of ~1,500), by their suffix: lower-cased
+    /// ones in `suffix`, case-sensitive ones as written in `suffix_cs`. Each name looks up its
+    /// own suffixes instead of trying every pattern (xdgmime's suffix tree, as a map).
+    suffix: HashMap<String, Vec<usize>>,
+    suffix_cs: HashMap<String, Vec<usize>>,
+    /// The rest (literal names, `README*`, `*.[1-9]`…), tried one by one.
+    other: Vec<usize>,
     /// type → its parent types (`text/rust` → `text/plain`).
     parents: HashMap<String, Vec<String>>,
     /// alias → its real type.
@@ -29,6 +38,9 @@ fn db() -> &'static Db {
     DB.get_or_init(|| {
         let mut db = Db {
             globs: Vec::new(),
+            suffix: HashMap::new(),
+            suffix_cs: HashMap::new(),
+            other: Vec::new(),
             parents: HashMap::new(),
             aliases: HashMap::new(),
         };
@@ -44,11 +56,29 @@ fn db() -> &'static Db {
                     if p == "__NOGLOBS__" {
                         continue;
                     }
+                    let case_sensitive = f.next().is_some_and(|flags| flags.contains("cs"));
+                    let chars = if case_sensitive {
+                        p.chars().collect()
+                    } else {
+                        p.to_lowercase().chars().collect()
+                    };
+                    let i = db.globs.len();
+                    match p.strip_prefix("*.") {
+                        Some(s) if !s.contains(['*', '?', '[']) => {
+                            let (map, key) = if case_sensitive {
+                                (&mut db.suffix_cs, s.to_string())
+                            } else {
+                                (&mut db.suffix, s.to_lowercase())
+                            };
+                            map.entry(key).or_default().push(i);
+                        }
+                        _ => db.other.push(i),
+                    }
                     db.globs.push(Glob {
                         weight: w.parse().unwrap_or(50),
                         mime: m.into(),
-                        pattern: p.into(),
-                        case_sensitive: f.next().is_some_and(|flags| flags.contains("cs")),
+                        case_sensitive,
+                        chars,
                     });
                 }
             }
@@ -121,29 +151,47 @@ pub fn glob_matches(pattern: &str, name: &str) -> bool {
 }
 
 /// The type a file name says it is: of the patterns that match, the highest weight, then the
-/// longest pattern (shared-mime-info, "Recommended checking order").
+/// longest pattern, then the first (shared-mime-info, "Recommended checking order"). Its own
+/// suffixes are looked up (`Db::suffix`), the few other patterns tried: every file of a folder
+/// tried all ~1,500 patterns, building each one's characters again, before the file picker
+/// could show (~1 s for 5,000 files).
 pub fn type_by_name(name: &str) -> Option<String> {
-    let lower: Vec<char> = name.to_lowercase().chars().collect();
-    let exact: Vec<char> = name.chars().collect();
-    let mut best: Option<(&Glob, usize)> = None;
-    for g in &db().globs {
-        let matched = if g.case_sensitive {
-            glob_match(&g.pattern.chars().collect::<Vec<_>>(), &exact)
-        } else {
-            glob_match(
-                &g.pattern.to_lowercase().chars().collect::<Vec<_>>(),
-                &lower,
-            )
-        };
-        if !matched {
-            continue;
+    let d = db();
+    let lower = name.to_lowercase();
+    // The best so far: (weight, pattern length, its place in the files, reversed for ties).
+    let mut best: Option<(u32, usize, std::cmp::Reverse<usize>)> = None;
+    let mut consider = |i: usize| {
+        let g = &d.globs[i];
+        let key = (g.weight, g.chars.len(), std::cmp::Reverse(i));
+        if best.is_none_or(|b| key > b) {
+            best = Some(key);
         }
-        let len = g.pattern.chars().count();
-        if best.is_none_or(|(b, blen)| (g.weight, len) > (b.weight, blen)) {
-            best = Some((g, len));
+    };
+    for (at, _) in name.match_indices('.') {
+        d.suffix_cs
+            .get(&name[at + 1..])
+            .into_iter()
+            .flatten()
+            .for_each(|&i| consider(i));
+    }
+    for (at, _) in lower.match_indices('.') {
+        d.suffix
+            .get(&lower[at + 1..])
+            .into_iter()
+            .flatten()
+            .for_each(|&i| consider(i));
+    }
+    if !d.other.is_empty() {
+        let exact: Vec<char> = name.chars().collect();
+        let low: Vec<char> = lower.chars().collect();
+        for &i in &d.other {
+            let g = &d.globs[i];
+            if glob_match(&g.chars, if g.case_sensitive { &exact } else { &low }) {
+                consider(i);
+            }
         }
     }
-    best.map(|(g, _)| g.mime.clone())
+    best.map(|(_, _, std::cmp::Reverse(i))| d.globs[i].mime.clone())
 }
 
 /// The type of what is at `path`: a folder, the name's type, else plain text when it reads
@@ -323,6 +371,54 @@ pub fn command(target: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The indexed lookup names the same type as trying every pattern in order (the spec's
+    /// rule: highest weight, longest pattern, first), for names of every kind.
+    #[test]
+    fn indexed_lookup_matches_trying_every_pattern() {
+        if db().globs.is_empty() {
+            return; // no shared MIME database here
+        }
+        let every = |name: &str| {
+            let lower: Vec<char> = name.to_lowercase().chars().collect();
+            let exact: Vec<char> = name.chars().collect();
+            let mut best: Option<(u32, usize, std::cmp::Reverse<usize>)> = None;
+            for (i, g) in db().globs.iter().enumerate() {
+                if glob_match(&g.chars, if g.case_sensitive { &exact } else { &lower }) {
+                    let key = (g.weight, g.chars.len(), std::cmp::Reverse(i));
+                    if best.is_none_or(|b| key > b) {
+                        best = Some(key);
+                    }
+                }
+            }
+            best.map(|(_, _, std::cmp::Reverse(i))| db().globs[i].mime.clone())
+        };
+        for name in [
+            "a.png",
+            "Shot.PNG",
+            "a.tar.gz",
+            "b.TAR.XZ",
+            "Makefile",
+            "README",
+            "README.md",
+            "core",
+            "x.1",
+            "main.rs",
+            "doc.docx",
+            "a.C",
+            "a.c",
+            "page.mhtml",
+            "noext",
+            ".bashrc",
+            "été.txt",
+            "archive.7z",
+            "x.desktop",
+            "CMakeLists.txt",
+            "a.b.c.d",
+        ] {
+            assert_eq!(type_by_name(name), every(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_types_name_is_its_untranslated_comment() {

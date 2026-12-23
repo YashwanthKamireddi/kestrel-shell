@@ -3,7 +3,6 @@ activity monitoring
 air air
 alarm alarm
 app-window web_asset
-arrow-down-to-line download
 arrow-left arrow_back
 audio-lines graphic_eq
 ban block
@@ -54,7 +53,6 @@ coffee coffee
 container deployed_code
 cpu memory
 crop screenshot_region
-cube deployed_code
 download download
 droplet water_drop
 earbud-case earbud_case
@@ -66,6 +64,7 @@ eject eject
 ellipsis more_horiz
 file description
 flame local_fire_department
+flag flag
 folder folder
 fullscreen-exit fullscreen_exit
 fullscreen fullscreen
@@ -99,6 +98,7 @@ move move_item
 music audiotrack
 network lan
 package package_2
+package-update deployed_code_update
 pause pause
 picture-in-picture picture_in_picture
 pin keep
@@ -133,7 +133,6 @@ sun sunny
 terminal terminal
 thermometer thermostat
 timer timer
-trash-2 delete
 trophy emoji_events
 usb usb
 user account_circle
@@ -146,8 +145,6 @@ watch watch
 wifi-1 network_wifi_1_bar
 wifi-2 network_wifi_2_bar
 wifi-3 network_wifi_3_bar
-wifi-high network_wifi_3_bar
-wifi-low network_wifi_1_bar
 wifi network_wifi
 wifi-off wifi_off
 wifi-zero signal_wifi_0_bar
@@ -159,3 +156,14 @@ trash delete
 pencil edit
 copy content_copy
 list view_list
+arrow-outward arrow_outward
+square crop_square
+highlighter ink_highlighter
+type title
+blur blur_on
+undo undo
+redo redo
+crop-marks crop
+qr-code qr_code_scanner
+claude svg:claude.svg:f8fc
+windows svg:windows.svg:f8fb

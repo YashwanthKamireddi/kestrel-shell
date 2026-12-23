@@ -1,4 +1,5 @@
-//! The system agents: password prompts, Wi-Fi secrets, Bluetooth pairing, the file chooser.
+//! The system agents: password prompts, Wi-Fi secrets, Bluetooth pairing, the file chooser,
+//! apps' screenshots and colours.
 
 use super::super::*;
 
@@ -7,7 +8,7 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
     match msg {
         Message::Polkit(services::polkit::Event::Ask(r)) => {
             app.panels.auth.ask(r);
-            show_prompt(app, true)
+            show_prompt(app)
         }
         Message::WifiAsk(services::network::Ask::Done(id)) => {
             // Answered, or NetworkManager stopped waiting: the prompt goes.
@@ -18,7 +19,7 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
             if !app.panels.auth.ask_wifi(a) {
                 return Task::none();
             }
-            show_prompt(app, true)
+            show_prompt(app)
         }
         Message::BtAsk(services::bluetooth::Ask::Done(id)) => {
             // The question is over (answered, or the device gave up): its prompt goes.
@@ -26,22 +27,20 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
             prompt_ended(app, o)
         }
         Message::BtAsk(a) => {
-            let pin = matches!(a, services::bluetooth::Ask::Pin { .. });
             if !app.panels.auth.ask_bt(a) {
                 return Task::none();
             }
-            show_prompt(app, pin)
+            show_prompt(app)
         }
         Message::KeyringAsk(services::keyring::Ask::Done(id)) => {
             let o = app.panels.auth.ended_keyring(id);
             prompt_ended(app, o)
         }
         Message::KeyringAsk(services::keyring::Ask::Prompt(p)) => {
-            let typing = p.kind == Some(services::keyring::Kind::Password);
             if !app.panels.auth.ask_keyring(p) {
                 return Task::none();
             }
-            show_prompt(app, typing)
+            show_prompt(app)
         }
         Message::WindowClosed(w) => {
             if app.settings_window.is_some_and(|id| id == w) {
@@ -79,8 +78,17 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 app.file_answer = None;
             }
             // Under the bar's centre on the focused screen, once its folder is read (off the UI
-            // thread: `files::begin`); no screen, nowhere (the request waits, as before).
-            let at = app.focused_output().map(|id| {
+            // thread: `files::begin`). The focused screen not known (Hyprland has not said yet):
+            // the first one, said in the journal; it opened nowhere and the app waited on a
+            // question nobody could see.
+            let focused = app.focused_output().or_else(|| {
+                let first = app.outputs.first().map(|o| o.id);
+                if first.is_some() {
+                    log::warn!("file picker: no focused screen known; opened on the first");
+                }
+                first
+            });
+            let at = focused.map(|id| {
                 let x = app.output(id).map_or(0.0, |o| o.size.width / 2.0);
                 app.panel_keys = true;
                 (
@@ -92,8 +100,9 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
                 )
             });
             let a = panels::files::begin(&mut app.panels.files, r, at);
-            panels::action::perform(app, a, |m| Message::Panel(panels::Message::Files(m)))
+            crate::app::route::perform(app, a, |m| Message::Panel(panels::Message::Files(m)))
         }
+        Message::ScreenshotAsk(e) => app.screenshot_asked(e),
         Message::FileGone(id) => {
             // Only the request it was: a newer one may be showing.
             if !panels::files::gone(&mut app.panels.files, id) {
@@ -112,33 +121,31 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
     }
 }
 
-/// A question arrived for the prompt: shown under the bar's centre on the focused screen, and
-/// its field takes the keyboard (`focus`); already shown, only the keyboard moves.
-fn show_prompt(app: &mut App, focus: bool) -> Task<Message> {
-    // The field takes the keyboard on the panel's first frame (`panels::core_starts_focused`).
-    let _ = focus;
-    let ask = Task::none();
+/// A question arrived for the prompt: shown under the bar's centre on the focused screen (its
+/// field takes the keyboard on the panel's first frame, `registry::Keyboard::starts_focused`); already
+/// shown, it shows the new question as it is. With no focused screen to show it on, the user is told
+/// why.
+fn show_prompt(app: &mut App) -> Task<Message> {
     if app
         .panel
         .as_ref()
         .is_some_and(|p| p.open && p.kind == PanelKind::Auth)
     {
-        return ask;
+        return Task::none();
     }
-    let Some(id) = app.focused_output() else {
-        return ask;
+    let (id, x) = match app.focused() {
+        Ok(o) => (o.id, o.size.width / 2.0),
+        Err(why) => return Task::done(Message::Failed("Prompt not shown".into(), why)),
     };
-    let x = app.output(id).map_or(0.0, |o| o.size.width / 2.0);
     app.panel_keys = true;
-    let show = app.show(
+    app.show(
         PanelKind::Auth,
         id,
         Rectangle::new(
             kestrel_runtime::Point::new(x, 0.0),
             Size::new(0.0, tok::BAR),
         ),
-    );
-    Task::batch([show, ask])
+    )
 }
 
 /// A question ended elsewhere: the prompt goes when nothing is left to ask.

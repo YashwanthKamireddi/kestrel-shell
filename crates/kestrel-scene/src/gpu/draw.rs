@@ -89,11 +89,10 @@ struct Inst {
     /// Corner radii, fitted to the box.
     radii: [f32; 4],
     color: [f32; 4],
-    /// Gradient's far colour, or a ring's track.
+    /// Gradient's far colour, or a ring's track; for a glyph, its colour's coverage correction
+    /// (`text::Gamma::packed`).
     color2: [f32; 4],
     border: [f32; 4],
-    ripple: [f32; 4],
-    ripple_color: [f32; 4],
     /// Kind, then per kind (border width, ring width, shadow sigma; gradient across, ring
     /// value, fillet corner).
     params: [f32; 4],
@@ -101,7 +100,7 @@ struct Inst {
     uv: [f32; 4],
 }
 
-const ATTRIBS: u32 = 10;
+const ATTRIBS: u32 = 8;
 const STRIDE: i32 = std::mem::size_of::<Inst>() as i32;
 
 /// Instances drawn together: their range, and the picture they show (one per batch).
@@ -271,14 +270,15 @@ struct Full {
     color: bool,
 }
 
-/// A shape the CPU drew for a layer, kept while it looks the same.
-struct ShapeTex {
+/// Marks (`Content::Ink`) the CPU drew for a layer: kept, and only what changed drawn again and
+/// uploaded (a stroke's tip each frame, not the picture).
+struct InkTex {
     texture: glow::NativeTexture,
-    /// What it was drawn from: the command (box, colour, morph) and the shape, or the dial.
+    pixmap: Pixmap,
+    mask: tiny_skia::Mask,
+    /// The command it was drawn for (its marks' revision included).
     cmd: DrawCmd,
-    shape: usize,
-    ring: Option<crate::scene::Ring>,
-    origin: (i32, i32),
+    painter: crate::text::Painter,
 }
 
 pub(crate) struct Renderer {
@@ -297,16 +297,30 @@ pub(crate) struct Renderer {
     fonts: u64,
     shaper: crate::text::Shaper,
     images: HashMap<usize, (Arc<Pixmap>, glow::NativeTexture)>,
-    shapes: HashMap<LayerId, ShapeTex>,
+    /// Pictures in GPU memory (`Content::Frame`), each imported once while the shell holds it.
+    frames: HashMap<
+        usize,
+        (
+            Arc<kestrel_services::gpu_frame::GpuFrame>,
+            super::dmabuf::Image,
+        ),
+    >,
+    /// The EGL instance and display the root context is on: what a frame is imported through.
+    egl: (&'static super::dmabuf::Egl, khronos_egl::Display),
+    inks: HashMap<LayerId, InkTex>,
     insts: Vec<Inst>,
     batches: Vec<Batch>,
-    /// A pixmap and its whole-surface mask, for shapes drawn on the CPU (reused).
+    /// The path builder for shapes drawn on the CPU, kept to reuse its allocation.
     path: Option<tiny_skia::PathBuilder>,
 }
 
 impl Renderer {
     /// Made on the render thread with its context current.
-    pub(crate) fn new(gl: glow::Context, program: Program) -> Result<Renderer, String> {
+    pub(crate) fn new(
+        gl: glow::Context,
+        program: Program,
+        egl: (&'static super::dmabuf::Egl, khronos_egl::Display),
+    ) -> Result<Renderer, String> {
         // SAFETY: GL calls on this thread's current context.
         unsafe {
             let vao = gl.create_vertex_array()?;
@@ -347,7 +361,9 @@ impl Renderer {
                 fonts: crate::text::font_set(),
                 shaper: crate::text::Shaper::default(),
                 images: HashMap::new(),
-                shapes: HashMap::new(),
+                frames: HashMap::new(),
+                egl,
+                inks: HashMap::new(),
                 insts: Vec::new(),
                 batches: Vec::new(),
                 path: Some(tiny_skia::PathBuilder::new()),
@@ -356,8 +372,14 @@ impl Renderer {
     }
 
     /// Draws `frame` into the current surface, `w` × `h`, inside `repaint` (whole pixels,
-    /// top-left origin): everything there is cleared and drawn again.
-    pub(crate) fn draw(&mut self, frame: &Frame<'_>, (w, h): (u32, u32), repaint: &[Px]) {
+    /// top-left origin): everything there is cleared and drawn again. Err: its glyphs do not
+    /// fit even the largest atlas, or an atlas could not be made (nothing is drawn).
+    pub(crate) fn draw(
+        &mut self,
+        frame: &Frame<'_>,
+        (w, h): (u32, u32),
+        repaint: &[Px],
+    ) -> Result<(), String> {
         let set = crate::text::font_set();
         if self.fonts != set {
             self.fonts = set;
@@ -365,24 +387,32 @@ impl Renderer {
             let _ = self.masks.reset(&self.gl, false);
             let _ = self.colors.reset(&self.gl, false);
         }
-        // An atlas that fills mid-frame starts over and the frame is built again; four times at
-        // most (then it draws what it has). It grows only when this frame alone filled it
-        // (`grows`).
+        // An atlas that fills mid-frame starts over and the frame is built again, growing
+        // when this frame alone filled it (`grows`), until it fits; one that fills from empty
+        // at the largest size is an error. A half-built frame is never drawn (after four tries
+        // it drew the partial list, glyphs pointing into a texture just deleted: QA 2026-12-05).
         let mut started_over = false;
-        for _ in 0..4 {
+        loop {
             match self.build(frame) {
                 Ok(()) => break,
                 Err(Full { color }) => {
                     self.glyphs.clear();
                     let grow = grows(started_over);
-                    started_over = true;
                     let atlas = if color {
                         &mut self.colors
                     } else {
                         &mut self.masks
                     };
-                    if atlas.reset(&self.gl, grow).is_err() {
-                        break;
+                    if started_over && atlas.shelf.size >= MAX_ATLAS {
+                        self.end_frame(frame);
+                        return Err(format!(
+                            "this frame's glyphs do not fit a {MAX_ATLAS}px atlas"
+                        ));
+                    }
+                    started_over = true;
+                    if let Err(e) = atlas.reset(&self.gl, grow) {
+                        self.end_frame(frame);
+                        return Err(format!("glyph atlas: {e}"));
                     }
                     // The other atlas's slots were forgotten too.
                     let other = if color {
@@ -390,12 +420,13 @@ impl Renderer {
                     } else {
                         &mut self.colors
                     };
-                    let _ = other.reset(&self.gl, false);
+                    other.reset(&self.gl, false)?;
                 }
             }
         }
         self.submit((w, h), repaint);
         self.end_frame(frame);
+        Ok(())
     }
 
     /// The frame's instances and batches, in draw order.
@@ -433,17 +464,28 @@ impl Renderer {
             return Ok(());
         }
         let bounds = px4(cmd.bounds);
-        if let Some((blur, y, alpha)) = cmd.shadow {
+        if let Some((blur, y, alpha, [top, right, bottom, left])) = cmd.shadow {
             // The CPU's three box blurs of radius blur/2 are a Gaussian of this sigma.
             let b = (blur.max(0.0) / 2.0).round();
-            let r = cmd.radius.iter().copied().fold(0.0, f32::max);
+            // Its own corners, each (the shader blurs with the largest and leaves out the box
+            // in its true shape: square corners square).
+            let radii =
+                crate::compositor::fit_radii(cmd.radius, cmd.rect.w, cmd.rect.h).map(f32::round);
             self.push(
                 Inst {
                     bounds,
-                    rect: [cmd.rect.x, cmd.rect.y + y, cmd.rect.w, cmd.rect.h],
-                    radii: [r.round(); 4],
+                    rect: [
+                        cmd.rect.x + left,
+                        cmd.rect.y + y + top,
+                        (cmd.rect.w - left - right).max(0.0),
+                        (cmd.rect.h - top - bottom).max(0.0),
+                    ],
+                    radii,
                     color: [0.0, 0.0, 0.0, alpha.min(1.0)],
-                    params: [kind::SHADOW, (b * (b + 1.0)).sqrt(), 0.0, 0.0],
+                    // The box it leaves out is the whole one: its insets (`shader.rs`).
+                    color2: [top, right, bottom, left],
+                    // Its fall: the shader leaves out the box itself (`shader.rs`, kind 7).
+                    params: [kind::SHADOW, (b * (b + 1.0)).sqrt(), y, 0.0],
                     ..Inst::default()
                 },
                 None,
@@ -453,10 +495,6 @@ impl Renderer {
         // The box and a pixel of anti-aliasing, inside what it may touch.
         let near = px4(Px::around(cmd.rect, 1).intersect(&cmd.bounds));
         let rect = [cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h];
-        let ripple = |cmd: &DrawCmd| match cmd.ripple {
-            Some((x, y, r, c)) => ([x, y, r, 0.0], c),
-            None => ([0.0; 4], [0.0; 4]),
-        };
         match cmd.kind {
             Kind::Rect | Kind::RoundedRect => {
                 let radii = if cmd.kind == Kind::Rect {
@@ -464,7 +502,6 @@ impl Renderer {
                 } else {
                     fit_radii(cmd.radius, cmd.rect.w, cmd.rect.h)
                 };
-                let (rip, rip_color) = ripple(cmd);
                 let (to, across, graded) = match cmd.gradient {
                     Some(g) => (g.to, g.across, true),
                     None => ([0.0; 4], false, false),
@@ -477,8 +514,6 @@ impl Renderer {
                         color: cmd.color,
                         color2: to,
                         border: cmd.border_color,
-                        ripple: rip,
-                        ripple_color: rip_color,
                         params: [
                             kind::FILL,
                             cmd.border,
@@ -491,12 +526,19 @@ impl Renderer {
                 );
             }
             Kind::Image => {
-                let Some(Content::Image(p)) = content else {
-                    return Ok(());
+                // A picture, or one in GPU memory (a window the compositor copied: imported
+                // once, scaled and rounded here as any picture).
+                let (texture, size) = match content {
+                    Some(Content::Image(p)) => (self.image(p), (p.width(), p.height())),
+                    Some(Content::Frame(live)) => match live.latest() {
+                        Some(f) => (self.frame(&f), (f.width, f.height)),
+                        None => return Ok(()),
+                    },
+                    _ => return Ok(()),
                 };
                 // A picture at its own size lands on whole pixels, as on the CPU.
-                let r = if (cmd.rect.w - p.width() as f32).abs() < 0.01
-                    && (cmd.rect.h - p.height() as f32).abs() < 0.01
+                let r = if (cmd.rect.w - size.0 as f32).abs() < 0.01
+                    && (cmd.rect.h - size.1 as f32).abs() < 0.01
                 {
                     Rect::new(
                         cmd.rect.x.round(),
@@ -507,18 +549,15 @@ impl Renderer {
                 } else {
                     cmd.rect
                 };
-                let Some(texture) = self.image(p) else {
+                let Some(texture) = texture else {
                     return Ok(());
                 };
-                let (rip, rip_color) = ripple(cmd);
                 self.push(
                     Inst {
                         bounds: px4(Px::around(r, 1).intersect(&cmd.bounds)),
                         rect: [r.x, r.y, r.w, r.h],
                         radii: fit_radii(cmd.radius, r.w, r.h),
                         color: [1.0, 1.0, 1.0, cmd.opacity],
-                        ripple: rip,
-                        ripple_color: rip_color,
                         params: [kind::IMAGE, 0.0, 0.0, 0.0],
                         ..Inst::default()
                     },
@@ -535,21 +574,6 @@ impl Renderer {
                 let Some(Content::Ring(ring)) = content else {
                     return Ok(());
                 };
-                if ring.dial.is_some() {
-                    if let Some((texture, origin)) = self.dial(cmd, ring) {
-                        self.push(
-                            Inst {
-                                bounds,
-                                rect,
-                                params: [kind::TEXTURE, 0.0, 0.0, 0.0],
-                                uv: [origin.0 as f32, origin.1 as f32, 0.0, 0.0],
-                                ..Inst::default()
-                            },
-                            Some(texture),
-                        );
-                    }
-                    return Ok(());
-                }
                 let width = ring.width * cmd.scale;
                 let pie = 2.0 * width >= cmd.rect.w.min(cmd.rect.h);
                 let [tr, tg, tb, ta] = ring.track;
@@ -586,17 +610,17 @@ impl Renderer {
                     None,
                 );
             }
-            Kind::Shape => {
-                let Some(Content::Shape(m)) = content else {
+            Kind::Ink => {
+                let Some(Content::Ink(ink)) = content else {
                     return Ok(());
                 };
-                if let Some((texture, origin)) = self.shape(cmd, m) {
+                if let Some(texture) = self.ink(cmd, ink) {
                     self.push(
                         Inst {
                             bounds,
                             rect,
                             params: [kind::TEXTURE, 0.0, 0.0, 0.0],
-                            uv: [origin.0 as f32, origin.1 as f32, 0.0, 0.0],
+                            uv: [cmd.bounds.x0 as f32, cmd.bounds.y0 as f32, 0.0, 0.0],
                             ..Inst::default()
                         },
                         Some(texture),
@@ -688,46 +712,12 @@ impl Renderer {
         if let Some(f) = full {
             return Err(f);
         }
-        // Turned text: each glyph's pixels about the box's centre (`turned` in the shader).
-        let turn = (cmd.turn != 0.0).then(|| {
-            (
-                cmd.turn.to_radians(),
-                cmd.rect.x + cmd.rect.w / 2.0,
-                cmd.rect.y + cmd.rect.h / 2.0,
-            )
-        });
+        // The coverage correction for this colour (`text::Gamma`), applied per pixel by the
+        // shader (`text_cover`) as the CPU applies it to its glyph images.
+        let gamma = crate::text::Gamma::of(cmd.color).packed();
         for (s, x, y) in placed {
             let (gx, gy) = (x + s.left, y - s.top);
-            let glyph = match turn {
-                // The box round the glyph's turned corners, a pixel wider for the smoothing.
-                Some((a, px, py)) => {
-                    let (c, sn) = (a.cos(), a.sin());
-                    let corners = [
-                        (gx as f32, gy as f32),
-                        ((gx + s.w as i32) as f32, gy as f32),
-                        (gx as f32, (gy + s.h as i32) as f32),
-                        ((gx + s.w as i32) as f32, (gy + s.h as i32) as f32),
-                    ]
-                    .map(|(x, y)| {
-                        let (dx, dy) = (x - px, y - py);
-                        (px + c * dx - sn * dy, py + sn * dx + c * dy)
-                    });
-                    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                    for (x, y) in corners {
-                        x0 = x0.min(x);
-                        y0 = y0.min(y);
-                        x1 = x1.max(x);
-                        y1 = y1.max(y);
-                    }
-                    Px::new(
-                        x0.floor() as i32 - 1,
-                        y0.floor() as i32 - 1,
-                        x1.ceil() as i32 + 1,
-                        y1.ceil() as i32 + 1,
-                    )
-                }
-                None => Px::new(gx, gy, gx + s.w as i32, gy + s.h as i32),
-            };
+            let glyph = Px::new(gx, gy, gx + s.w as i32, gy + s.h as i32);
             let clip = glyph.intersect(&cmd.bounds);
             if clip.is_empty() {
                 continue;
@@ -737,10 +727,13 @@ impl Renderer {
                     bounds: px4(clip),
                     rect: [gx as f32, gy as f32, s.w as f32, s.h as f32],
                     color: cmd.color,
-                    params: {
-                        let (a, px, py) = turn.unwrap_or_default();
-                        [if s.color { kind::COLOR } else { kind::MASK }, a, px, py]
-                    },
+                    color2: gamma,
+                    params: [
+                        if s.color { kind::COLOR } else { kind::MASK },
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
                     uv: [s.at.0 as f32, s.at.1 as f32, 0.0, 0.0],
                     ..Inst::default()
                 },
@@ -788,99 +781,154 @@ impl Renderer {
         Some(t)
     }
 
-    /// A Material shape, drawn by the CPU (`compositor::draw_shape`) into a texture the size
-    /// of what it may touch, again only when it changed; and where that texture starts.
-    fn shape(
+    /// The texture of frame `f` (imported once, kept while a layer holds the frame): the
+    /// buffer itself, so the compositor's next copy into it is what the next draw samples.
+    fn frame(
         &mut self,
-        cmd: &DrawCmd,
-        m: &Arc<crate::shape::ShapeMorph>,
-    ) -> Option<(glow::NativeTexture, (i32, i32))> {
-        let id = Arc::as_ptr(m) as usize;
-        let m = m.clone();
-        self.cpu_texture(cmd, id, None, move |pixmap, mask, path, local| {
-            crate::compositor::draw_shape(pixmap, mask, path, local, &m);
-        })
-    }
-
-    /// A dial (`scene::Dial`), drawn by the CPU (`compositor::draw_dial`) the same way: its
-    /// ticks and needle are paths the shader does not draw.
-    fn dial(
-        &mut self,
-        cmd: &DrawCmd,
-        ring: &crate::scene::Ring,
-    ) -> Option<(glow::NativeTexture, (i32, i32))> {
-        let (r, d) = (*ring, ring.dial?);
-        self.cpu_texture(cmd, 0, Some(r), move |pixmap, mask, path, local| {
-            crate::compositor::draw_dial(pixmap, mask, path, local, &r, &d);
-        })
-    }
-
-    /// What `draw` paints for `cmd`, in a texture the size of what it may touch, made again
-    /// only when the command or what it shows (`shape`, `ring`) changed.
-    fn cpu_texture(
-        &mut self,
-        cmd: &DrawCmd,
-        shape: usize,
-        ring: Option<crate::scene::Ring>,
-        draw: impl FnOnce(&mut Pixmap, &tiny_skia::Mask, &mut Option<tiny_skia::PathBuilder>, &DrawCmd),
-    ) -> Option<(glow::NativeTexture, (i32, i32))> {
-        if let Some(s) = self.shapes.get(&cmd.layer)
-            && s.shape == shape
-            && s.ring == ring
-            && s.cmd == *cmd
-        {
-            return Some((s.texture, s.origin));
+        f: &Arc<kestrel_services::gpu_frame::GpuFrame>,
+    ) -> Option<glow::NativeTexture> {
+        let key = Arc::as_ptr(f) as usize;
+        if let Some((_, img)) = self.frames.get(&key) {
+            return Some(img.texture);
         }
+        let (egl, display) = self.egl;
+        match super::dmabuf::import_rgb(egl, display, &self.gl, f) {
+            Ok(img) => {
+                let t = img.texture;
+                self.frames.insert(key, (f.clone(), img));
+                Some(t)
+            }
+            Err(e) => {
+                log::warn!("gpu: a window's picture can't be imported ({e})");
+                None
+            }
+        }
+    }
+
+    /// Marks drawn by the CPU (`compositor::draw_ink`) into a texture the size of what they may
+    /// touch: again whole only when the layer moved or its texture is new; when only the marks
+    /// changed, just what they changed (`Ink::changed_since`) is drawn and uploaded.
+    fn ink(&mut self, cmd: &DrawCmd, ink: &Arc<crate::ink::Ink>) -> Option<glow::NativeTexture> {
         let b = cmd.bounds;
         let (w, h) = (b.width() as u32, b.height() as u32);
-        let mut pixmap = Pixmap::new(w, h)?;
-        let mut mask = tiny_skia::Mask::new(w, h)?;
-        mask.set_rect_hint(tiny_skia::IntRect::from_xywh(0, 0, w, h));
-        let local = DrawCmd {
+        let local = |c: &DrawCmd| DrawCmd {
             rect: Rect::new(
-                cmd.rect.x - b.x0 as f32,
-                cmd.rect.y - b.y0 as f32,
-                cmd.rect.w,
-                cmd.rect.h,
+                c.rect.x - b.x0 as f32,
+                c.rect.y - b.y0 as f32,
+                c.rect.w,
+                c.rect.h,
             ),
-            ..*cmd
+            ..*c
         };
-        draw(&mut pixmap, &mask, &mut self.path, &local);
+        let whole = Px::new(0, 0, w as i32, h as i32);
+        // What to draw again, in the texture's pixels: none, part or all of it.
+        let (fresh, area) = match self.inks.get(&cmd.layer) {
+            Some(t) if t.cmd == *cmd => return Some(t.texture),
+            Some(t)
+                if DrawCmd {
+                    ink: t.cmd.ink,
+                    ..*cmd
+                } == t.cmd =>
+            {
+                let part = ink.changed_since(t.cmd.ink).map(|a| {
+                    let l = local(cmd);
+                    crate::compositor::ink_area(l.rect, ink.size(), a).intersect(&whole)
+                });
+                (false, part.unwrap_or(whole))
+            }
+            _ => (true, whole),
+        };
         let gl = &self.gl;
-        // SAFETY: a texture of this context, filled from the pixmap's own bytes.
-        let texture = unsafe {
-            let t = match self.shapes.remove(&cmd.layer) {
-                Some(old) => old.texture,
-                None => gl.create_texture().ok()?,
+        if fresh {
+            if let Some(old) = self.inks.remove(&cmd.layer) {
+                // SAFETY: this context's texture, used by no batch any more.
+                unsafe { gl.delete_texture(old.texture) };
+            }
+            let mut mask = tiny_skia::Mask::new(w, h)?;
+            mask.set_rect_hint(tiny_skia::IntRect::from_xywh(0, 0, w, h));
+            // SAFETY: a new texture of this context, the size of the pixmap uploaded below.
+            let texture = unsafe {
+                let t = gl.create_texture().ok()?;
+                gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                nearest(gl);
+                t
             };
-            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            self.inks.insert(
+                cmd.layer,
+                InkTex {
+                    texture,
+                    pixmap: Pixmap::new(w, h)?,
+                    mask,
+                    cmd: *cmd,
+                    painter: crate::text::Painter::default(),
+                },
+            );
+        }
+        let t = self.inks.get_mut(&cmd.layer)?;
+        t.cmd = *cmd;
+        let Some(hint) = area.to_int_rect() else {
+            return Some(t.texture);
+        };
+        t.mask.set_rect_hint(Some(hint));
+        if let Some(r) = tiny_skia::Rect::from_xywh(
+            area.x0 as f32,
+            area.y0 as f32,
+            area.width() as f32,
+            area.height() as f32,
+        ) {
+            let clear = tiny_skia::Paint {
+                shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::TRANSPARENT),
+                blend_mode: tiny_skia::BlendMode::Source,
+                anti_alias: false,
+                force_hq_pipeline: false,
+            };
+            t.pixmap
+                .fill_rect(r, &clear, tiny_skia::Transform::identity(), Some(&t.mask));
+        }
+        crate::compositor::draw_ink(
+            &mut t.pixmap,
+            Some(&t.mask),
+            &mut self.path,
+            &mut t.painter,
+            &local(cmd),
+            ink,
+            area,
+        );
+        // SAFETY: the bound texture is `w` × `h`; the rows read are the pixmap's own (its row
+        // length given, so only the part changed is sent).
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.texture));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-            gl.tex_image_2d(
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, w as i32);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, area.x0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, area.y0);
+            gl.tex_sub_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
-                w as i32,
-                h as i32,
-                0,
+                area.x0,
+                area.y0,
+                area.width(),
+                area.height(),
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(pixmap.data())),
+                glow::PixelUnpackData::Slice(Some(t.pixmap.data())),
             );
-            nearest(gl);
-            t
-        };
-        let origin = (b.x0, b.y0);
-        self.shapes.insert(
-            cmd.layer,
-            ShapeTex {
-                texture,
-                cmd: *cmd,
-                shape,
-                ring,
-                origin,
-            },
-        );
-        Some((texture, origin))
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
+        }
+        Some(t.texture)
     }
 
     /// Uploads the instances and draws every batch inside each repainted rectangle.
@@ -1022,19 +1070,19 @@ impl Renderer {
         }
     }
 
-    /// After a frame: pictures, shapes and shaped runs no layer holds any more are let go.
+    /// After a frame: pictures, marks and shaped runs no layer holds any more are let go.
     fn end_frame(&mut self, frame: &Frame<'_>) {
         self.shaper.end_frame();
         self.let_go_of_pictures();
         let gl = &self.gl;
-        self.shapes.retain(|id, s| {
+        self.inks.retain(|id, t| {
             let keep = frame
                 .draw_list
                 .iter()
-                .any(|c| c.layer == *id && matches!(c.kind, Kind::Shape | Kind::Ring));
+                .any(|c| c.layer == *id && c.kind == Kind::Ink);
             if !keep {
                 // SAFETY: as above.
-                unsafe { gl.delete_texture(s.texture) };
+                unsafe { gl.delete_texture(t.texture) };
             }
             keep
         });
@@ -1058,9 +1106,23 @@ impl Renderer {
             }
             keep
         });
+        // A frame the shell let go of (the overview closed): its texture and image go, and
+        // with the last holder its buffer.
+        let (egl, display) = self.egl;
+        let gone: Vec<usize> = self
+            .frames
+            .iter()
+            .filter(|(_, (f, _))| Arc::strong_count(f) == 1)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in gone {
+            if let Some((_, img)) = self.frames.remove(&k) {
+                img.destroy(egl, display, gl);
+            }
+        }
     }
 
-    /// Lets go of what the last surface showed (its shapes and shaped runs: their keys are its
+    /// Lets go of what the last surface showed (its marks and shaped runs: their keys are its
     /// layers'), keeping the glyph atlases and pictures for the next surface (context current).
     pub(crate) fn forget_scene(&mut self) {
         // Pictures the shell still holds stay: the next surface (the same panel opened again)
@@ -1072,8 +1134,8 @@ impl Renderer {
         let gl = &self.gl;
         // SAFETY: this context's textures, used by nothing after this.
         unsafe {
-            for (_, s) in self.shapes.drain() {
-                gl.delete_texture(s.texture);
+            for (_, t) in self.inks.drain() {
+                gl.delete_texture(t.texture);
             }
         }
         self.shaper = crate::text::Shaper::default();
@@ -1089,8 +1151,8 @@ impl Renderer {
             for (_, t) in self.images.drain() {
                 gl.delete_texture(t.1);
             }
-            for (_, s) in self.shapes.drain() {
-                gl.delete_texture(s.texture);
+            for (_, t) in self.inks.drain() {
+                gl.delete_texture(t.texture);
             }
             gl.delete_texture(self.masks.texture);
             gl.delete_texture(self.colors.texture);

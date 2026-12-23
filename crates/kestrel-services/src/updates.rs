@@ -1,5 +1,5 @@
-//! Pending package updates (crate::pacman: pacman's own library on a temporary sync database,
-//! as checkupdates does, and the AUR's web API, as yay -Qua does). Checked a minute after
+//! Pending package updates (crate::pacman: pacman's databases, the sync ones in a temporary
+//! folder as checkupdates does, and the AUR's web API, as yay -Qua does). Checked a minute after
 //! start, every two hours, and again right after any package is installed or upgraded
 //! (pacman's database changes).
 
@@ -33,9 +33,7 @@ async fn pending() -> Option<(Vec<Package>, Option<Vec<Package>>)> {
     let crate::pacman::RepoCheck {
         updates: repo,
         foreign,
-    } = tokio::task::spawn_blocking(crate::pacman::repo_updates)
-        .await
-        .ok()??;
+    } = crate::pacman::repo_updates().await?;
     let to = |u: crate::pacman::Update| Package {
         name: u.name,
         from: u.from,
@@ -48,30 +46,37 @@ async fn pending() -> Option<(Vec<Package>, Option<Vec<Package>>)> {
     Some((repo.into_iter().map(to).collect(), aur))
 }
 
-/// Every pending update, by name (repo and AUR).
-pub async fn list() -> Vec<Package> {
+/// Every pending update, by name (repo and AUR), and whether the AUR was reached; Err when the
+/// repos could not be checked. A failed check read as "no updates" said "Up to date" offline
+/// (Settings › Updates, QA 2026-12-14).
+pub async fn list() -> Result<(Vec<Package>, bool), String> {
     let Some((mut v, aur)) = pending().await else {
-        return Vec::new();
+        return Err("The repositories can't be checked (offline, or checkupdates failed)".into());
     };
+    let reached = aur.is_some();
     v.extend(aur.unwrap_or_default());
     v.sort_by(|a, b| a.name.cmp(&b.name));
-    v
+    Ok((v, reached))
 }
 
-/// Resolves when pacman's local database changes (packages installed, upgraded or removed).
-async fn pacman_changed() {
-    let Ok(ino) = inotify::Inotify::init() else {
-        return std::future::pending().await;
-    };
+/// Resolves when pacman's local database changes (packages installed, upgraded or removed),
+/// in pacman.conf's DBPath (as upgrade.rs reads it; the path was written in here). An error
+/// when it can't be watched: then only the two-hour look sees an upgrade, and that is said.
+async fn pacman_changed() -> Result<(), String> {
+    let local = tokio::task::spawn_blocking(|| crate::pacman::conf().dbpath.join("local"))
+        .await
+        .map_err(|e| format!("pacman.conf could not be read ({e})"))?;
+    let ino = inotify::Inotify::init().map_err(|e| format!("inotify: {e}"))?;
     let mask =
         inotify::WatchMask::CREATE | inotify::WatchMask::DELETE | inotify::WatchMask::MOVED_TO;
-    if ino.watches().add("/var/lib/pacman/local", mask).is_err() {
-        return std::future::pending().await;
-    }
-    let Ok(mut events) = ino.into_event_stream([0u8; 1024]) else {
-        return std::future::pending().await;
-    };
+    ino.watches()
+        .add(&local, mask)
+        .map_err(|e| format!("{}: {e}", local.display()))?;
+    let mut events = ino
+        .into_event_stream([0u8; 1024])
+        .map_err(|e| format!("inotify: {e}"))?;
     let _ = events.next().await;
+    Ok(())
 }
 
 /// When this process started (the first look-up waits out its first minute).
@@ -105,11 +110,20 @@ pub fn stream() -> impl Stream<Item = State> {
         let mut last: Option<State> = kept;
         loop {
             // Offline (or the mirrors unreachable) the count is unknown, not zero: the last one
-            // stays and it is tried again in ten minutes.
+            // stays, it is tried again in ten minutes, and the health row says the count is
+            // from before (it showed as current with nothing saying so).
             let Some((repo, aur)) = pending().await else {
+                crate::health::answering(Err(
+                    "not answering: the package databases could not be checked (offline?)".into(),
+                ));
                 tokio::time::sleep(Duration::from_secs(600)).await;
                 continue;
             };
+            // The AUR not reached: its last count stays, said the same way.
+            crate::health::answering(match &aur {
+                Some(_) => Ok(()),
+                None => Err("not answering: the AUR could not be reached".into()),
+            });
             let s = State {
                 repo: repo.len(),
                 aur: aur.map_or_else(|| last.map_or(0, |l| l.aur), |a| a.len()),
@@ -126,9 +140,18 @@ pub fn stream() -> impl Stream<Item = State> {
             // Wait for the two-hour mark or a pacman transaction, whichever comes first.
             let timer = tokio::time::sleep(Duration::from_secs(2 * 3600));
             tokio::pin!(timer);
+            let changed = async {
+                match pacman_changed().await {
+                    Ok(()) => {}
+                    Err(e) => {
+                        log::error!("updates: upgrades are not seen as they happen: {e}");
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
             tokio::select! {
                 () = &mut timer => {}
-                () = pacman_changed() => {
+                () = changed => {
                     // Let the transaction finish before counting again.
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }

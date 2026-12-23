@@ -1,5 +1,5 @@
 //! `kestrel idle`: the idle manager, a process of its own (kestrel-idle.service, docs/IDLE.md),
-//! replacing hypridle. What it does after a while without input (config.toml `[idle]`): dim,
+//! and the only one. What it does after a while without input (config.toml `[idle]`): dim,
 //! lock, screens off, suspend; it locks before the computer sleeps and holds the sleep until the
 //! lock shows; apps keep the screen on through org.freedesktop.ScreenSaver, Wayland idle
 //! inhibitors (the compositor honours them) or logind idle inhibitors; Caffeine is its own.
@@ -8,7 +8,7 @@
 //! process of its own, KDE keeps idle in PowerDevil outside plasmashell. The decisions are pure
 //! (`machine`); this file feeds them and carries them out:
 //! - the compositor: idle timers and lock state (`services::idle_notify`), screens off and on
-//!   (Hyprland's `dpms` dispatcher, as hypridle.conf does);
+//!   (Hyprland's `dpms` dispatcher);
 //! - logind (system bus): the session's `Lock` / `Unlock`, `PrepareForSleep`, idle block
 //!   inhibitors, the sleep delay lock, `LockedHint`, suspend;
 //! - UPower: on battery or not (`services::power`);
@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use zbus::object_server::SignalEmitter;
 
-/// Exit status when another idle manager holds org.freedesktop.ScreenSaver (hypridle):
+/// Exit status when another idle manager runs or holds org.freedesktop.ScreenSaver:
 /// kestrel-idle.service does not restart on it (`RestartPreventExitStatus=`), so two idle
 /// managers never lock and suspend side by side.
 const OTHER_MANAGER: i32 = 3;
@@ -37,11 +37,13 @@ const OTHER_MANAGER: i32 = 3;
 /// The lock screen's transient unit.
 const LOCK_UNIT: &str = "kestrel-lock.service";
 
-/// The dim: this share of the brightness (KDE's 30 %, `dimdisplay.cpp`), reached in `DIM_STEPS`
-/// steps `DIM_STEP` apart, so it reads as a warning rather than a cut. Undimming is at once.
+/// The dim: this share of the brightness (KDE's 30 %, `dimdisplay.cpp`), set at once, as
+/// undimming is: no transitions of any kind (an order 2026-12-14; it was ramped down in 12
+/// steps over 0.6 s).
 const DIM: f32 = 0.3;
-const DIM_STEPS: u32 = 12;
-const DIM_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How long a brightness call to logind may take before it is given up (it is logged).
+const BRIGHTNESS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// config.toml's `[idle]` as the machine's policy.
 pub fn policy(c: &crate::config::IdleConfig) -> Policy {
@@ -90,16 +92,8 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
 
 // --- The CLI ---------------------------------------------------------------------------------------
 
-async fn client() -> anyhow::Result<zbus::Connection> {
-    if !services::idle::kestrel_in_charge().await {
-        eprintln!("kestrel idle is not running (the idle manager is hypridle, or none)");
-        std::process::exit(1);
-    }
-    Ok(dbus::session().await?)
-}
-
 async fn status() -> anyhow::Result<()> {
-    let c = client().await?;
+    let c = dbus::session().await?;
     let text: String = dbus::proxy(
         &c,
         services::idle::BUS,
@@ -108,24 +102,38 @@ async fn status() -> anyhow::Result<()> {
     )
     .await?
     .call("Status", &())
-    .await?;
+    .await
+    .map_err(not_running)?;
     print!("{text}");
     Ok(())
 }
 
 async fn inhibit(how: &str) -> anyhow::Result<()> {
     use services::idle::{BUS, IFACE, OBJECT};
-    let c = client().await?;
-    let now: bool = dbus::get(&c, BUS, OBJECT, IFACE, "Caffeine").await?;
+    let c = dbus::session().await?;
+    let now: bool = dbus::get(&c, BUS, OBJECT, IFACE, "Caffeine")
+        .await
+        .map_err(not_running)?;
     let on = match how {
         "on" => true,
         "off" => false,
         "toggle" => !now,
         other => anyhow::bail!("inhibit {other}: on, off or toggle"),
     };
-    services::idle::set_caffeine(on).await?;
+    services::idle::set_caffeine(on)
+        .await
+        .map_err(not_running)?;
     println!("caffeine {}", if on { "on" } else { "off" });
     Ok(())
+}
+
+/// A failed call to kestrel idle, said plainly when it is because it is not running.
+fn not_running(e: zbus::Error) -> anyhow::Error {
+    if dbus::absent(&e) {
+        anyhow::anyhow!("kestrel idle is not running (systemctl --user start kestrel-idle)")
+    } else {
+        anyhow::anyhow!("kestrel idle did not answer: {e}")
+    }
 }
 
 // --- dev.kestrel.Idle ------------------------------------------------------------------------------
@@ -139,6 +147,8 @@ struct Api {
     caffeine: Arc<AtomicBool>,
     tx: tokio::sync::mpsc::UnboundedSender<Input>,
     status: Arc<Mutex<String>>,
+    shared: screensaver::Shared,
+    sys: zbus::Connection,
 }
 
 #[zbus::interface(name = "dev.kestrel.Idle")]
@@ -174,6 +184,24 @@ impl Api {
         self.caffeine.load(Ordering::Relaxed)
     }
 
+    /// Who keeps the screen on now, (app, why): apps through org.freedesktop.ScreenSaver, then
+    /// programs holding a logind idle block inhibitor (asked of logind now: it signals only
+    /// when the kinds blocked change, not each inhibitor). Caffeine is not listed (its switch
+    /// says it). For Caffeine's page, as KDE's battery applet lists what blocks sleep.
+    async fn holders(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .shared
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list()
+            .iter()
+            .map(|i| (i.app.clone(), i.reason.clone()))
+            .collect();
+        out.extend(logind::idle_blockers(&self.sys).await);
+        out
+    }
+
     /// What `kestrel idle status` prints.
     fn status(&self) -> String {
         self.status
@@ -186,7 +214,7 @@ impl Api {
 // --- The process -----------------------------------------------------------------------------------
 
 async fn daemon() -> anyhow::Result<()> {
-    // Never two idle managers: hypridle in this session (it would lock and suspend too).
+    // Never two idle managers: a hypridle running in this session would lock and suspend too.
     if !services::session::processes("hypridle").is_empty() {
         log::error!("hypridle is running in this session: stop it first (docs/IDLE.md)");
         std::process::exit(OTHER_MANAGER);
@@ -229,6 +257,8 @@ async fn daemon() -> anyhow::Result<()> {
                 caffeine: Arc::new(AtomicBool::new(caffeine)),
                 tx: tx.clone(),
                 status: status.clone(),
+                shared: shared.clone(),
+                sys: sys.clone(),
             },
         )
         .await?;
@@ -237,9 +267,7 @@ async fn daemon() -> anyhow::Result<()> {
             .request_name_with_flags(name, zbus::fdo::RequestNameFlags::DoNotQueue.into())
             .await;
         if !matches!(r, Ok(zbus::fdo::RequestNameReply::PrimaryOwner)) {
-            log::error!(
-                "{name} is held by another program (hypridle?): stop it first (docs/IDLE.md)"
-            );
+            log::error!("{name} is held by another program: stop it first (docs/IDLE.md)");
             std::process::exit(OTHER_MANAGER);
         }
     }
@@ -273,8 +301,15 @@ async fn daemon() -> anyhow::Result<()> {
     let mut power = std::pin::pin!(services::stream::forever("power", services::power::stream));
     let mut configs = std::pin::pin!(config_changes(config));
     let mut config = config;
+    // systemd's watchdog (kestrel-idle.service), pinged from this loop: a loop stuck in an
+    // action stops it, and systemd starts the idle manager again.
+    let mut beat = crate::watchdog::ticks();
     loop {
         let input = tokio::select! {
+            () = crate::watchdog::beat(&mut beat) => {
+                crate::watchdog::notify("WATCHDOG=1");
+                continue;
+            }
             e = wl.recv() => match e {
                 Some(idle_notify::Event::Idled(id)) => Input::Idled(id),
                 Some(idle_notify::Event::Resumed(id)) => Input::Resumed(id),
@@ -308,9 +343,16 @@ async fn daemon() -> anyhow::Result<()> {
             },
             Some(i) = rx.recv() => i,
             Some(p) = power.next() => Input::OnBattery(p.on_battery),
-            Some(c) = configs.next() => {
-                config = c;
-                Input::Policy(policy(&c))
+            // The watch failing or ending ends the daemon (systemd starts it again, watching
+            // afresh): before, it stopped following quietly, and Settings' idle times were
+            // written but never applied until a restart (QA 2026-12-05).
+            c = configs.next() => match c {
+                Some(Ok(c)) => {
+                    config = c;
+                    Input::Policy(policy(&c))
+                }
+                Some(Err(e)) => anyhow::bail!("config.toml is no longer followed: {e}"),
+                None => anyhow::bail!("config.toml is no longer followed: its watch ended"),
             },
             r = &mut owners => anyhow::bail!("the session bus closed ({r:?})"),
         };
@@ -345,11 +387,13 @@ impl Run {
                 Action::Undim => self.dim.undim().await,
                 Action::ScreenOff => {
                     log::info!("screens off");
-                    services::hyprland::dispatch("hl.dsp.dpms({ action = \"disable\" })".into())
+                    // A refusal is logged by `dispatch`: the idle manager has no screen of its
+                    // own to say it on, and the next idle or wake asks again.
+                    let _ = services::compositor::run(services::compositor::Action::Screens(false))
                         .await;
                 }
                 Action::ScreenOn => {
-                    services::hyprland::dispatch("hl.dsp.dpms({ action = \"enable\" })".into())
+                    let _ = services::compositor::run(services::compositor::Action::Screens(true))
                         .await;
                 }
                 Action::AskLock => self.ask_lock().await,
@@ -358,7 +402,12 @@ impl Run {
                     log::info!("suspending");
                     // Not awaited here: logind answers while it waits on the delay locks,
                     // and this loop must be free to see PrepareForSleep and let ours go.
-                    tokio::spawn(logind::run(logind::Action::Suspend));
+                    // A refusal is said, as the lock's failures are (never only logged).
+                    tokio::spawn(async {
+                        if let Err(why) = logind::run(logind::Action::Suspend).await {
+                            services::notifications::tell("kestrel", "Didn’t sleep", &why).await;
+                        }
+                    });
                 }
                 Action::HoldSleep => match logind::hold_sleep(
                     &self.sys,
@@ -382,10 +431,13 @@ impl Run {
     }
 
     /// Locks through logind (every lock takes that one path: its `Lock` signal starts the lock
-    /// screen); started directly if logind cannot be asked.
+    /// screen). The screen is never left unlocked (a call, 2026-12-05): logind not answering
+    /// is an error said in a notification, and the lock screen is started all the same.
     async fn ask_lock(&self) {
         if let Err(e) = logind::lock_session(&self.sys, &self.session).await {
-            log::warn!("logind lock: {e}; starting the lock screen directly");
+            let why = format!("logind did not take the lock ({e}); locked directly");
+            log::error!("{why}");
+            services::notifications::tell("kestrel", "Locking went wrong", &why).await;
             start_lock().await;
         }
     }
@@ -394,14 +446,33 @@ impl Run {
 /// Starts `kestrel lock` as a transient unit of its own, with this session's display (it
 /// refuses a second copy by itself, and systemd refuses the unit while one runs).
 async fn start_lock() {
-    let exe = std::env::current_exe()
-        .ok()
-        .map(|p| {
-            // After an update the running binary reads "… (deleted)": the new one is there.
+    // The standby lock screen, prepared, locks at once (`lock::wake_standby`); a lock screen
+    // of its own only when none answers in time.
+    let woke = tokio::task::spawn_blocking(|| crate::lock::wake_standby(crate::lock::WAKE_WITHIN))
+        .await
+        .unwrap_or(false);
+    if woke {
+        log::info!("locked by the standby lock screen");
+        return;
+    }
+    // The standby did not answer: an error, said, and the lock screen started fresh as a unit
+    // of its own, so the screen is never left unlocked (a call, 2026-12-05).
+    let why = "the prepared lock screen did not answer; a new one was started".to_string();
+    log::error!("{why}");
+    services::notifications::tell("kestrel", "Locking went wrong", &why).await;
+    let exe = match std::env::current_exe() {
+        // After an update the running binary reads "… (deleted)": the new one is there.
+        Ok(p) => {
             let s = p.to_string_lossy();
             s.strip_suffix(" (deleted)").unwrap_or(&s).to_string()
-        })
-        .unwrap_or_else(|| "/usr/bin/kestrel".into());
+        }
+        Err(e) => {
+            let why = format!("kestrel's own path is unknown ({e}): the lock screen can't start");
+            log::error!("{why}");
+            services::notifications::tell("kestrel", "The screen did not lock", &why).await;
+            return;
+        }
+    };
     let env: Vec<String> = [
         "WAYLAND_DISPLAY",
         "HYPRLAND_INSTANCE_SIGNATURE",
@@ -411,11 +482,10 @@ async fn start_lock() {
     .filter_map(|k| std::env::var(k).ok().map(|v| format!("{k}={v}")))
     .collect();
     log::info!("starting the lock screen");
-    match services::systemd::run_unit(
+    match services::systemd::run_watched_unit(
         LOCK_UNIT,
         "kestrel lock screen",
         &[&exe, "lock"],
-        "no",
         &env,
     )
     .await
@@ -425,16 +495,9 @@ async fn start_lock() {
             log::info!("the lock screen is already running");
         }
         Err(e) => {
-            // The screen must lock: without systemd's help, as this process's child.
-            log::error!("{LOCK_UNIT}: {e}; starting the lock screen as a child");
-            match tokio::process::Command::new(&exe).arg("lock").spawn() {
-                Ok(mut child) => {
-                    tokio::spawn(async move {
-                        let _ = child.wait().await;
-                    });
-                }
-                Err(e) => log::error!("kestrel lock: {e}"),
-            }
+            let why = format!("systemd refused the lock screen ({LOCK_UNIT}: {e})");
+            log::error!("{why}");
+            services::notifications::tell("kestrel", "The screen did not lock", &why).await;
         }
     }
 }
@@ -444,7 +507,9 @@ async fn start_lock() {
 struct Dimmer {
     /// The brightness before the dim, while dimmed.
     saved: Option<f32>,
-    ramp: Option<tokio::task::JoinHandle<()>>,
+    /// The dim's call to logind, on its own task: the loop never waits on it (a slow or stuck
+    /// bus would hold the lock timer behind it, as the awaited call did after the ramp went).
+    call: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Dimmer {
@@ -457,69 +522,94 @@ impl Dimmer {
             return;
         };
         self.saved = Some(from);
-        let to = from * DIM;
-        self.ramp = Some(tokio::spawn(async move {
-            for i in 1..=DIM_STEPS {
-                let v = from + (to - from) * i as f32 / DIM_STEPS as f32;
-                services::power::set_brightness(v).await;
-                tokio::time::sleep(DIM_STEP).await;
-            }
-        }));
+        self.call = Some(tokio::spawn(set_within(from * DIM)));
     }
 
     async fn undim(&mut self) {
-        if let Some(r) = self.ramp.take() {
-            r.abort();
+        // A dim still under way never lands after the brightness is put back.
+        if let Some(c) = self.call.take() {
+            c.abort();
         }
         if let Some(b) = self.saved.take() {
-            services::power::set_brightness(b).await;
+            set_within(b).await;
         }
     }
 }
 
-/// config.toml's `[idle]` each time it changes (the folder watched: editors replace files).
+/// The backlight set through logind, given up after `BRIGHTNESS_WAIT`. A failure is logged by
+/// `set_brightness`: the idle manager has no screen of its own to say it on.
+async fn set_within(v: f32) {
+    if tokio::time::timeout(BRIGHTNESS_WAIT, services::power::set_brightness(v))
+        .await
+        .is_err()
+    {
+        log::warn!("brightness: logind did not answer within {BRIGHTNESS_WAIT:?}");
+    }
+}
+
+/// config.toml's `[idle]` each time it changes (the folder watched: editors replace files), or
+/// why it can no longer be followed (the last item then).
 fn config_changes(
     first: crate::config::IdleConfig,
-) -> impl futures::Stream<Item = crate::config::IdleConfig> {
+) -> impl futures::Stream<Item = Result<crate::config::IdleConfig, String>> {
     use futures::SinkExt;
     services::stream::channel(4, async move |mut out| {
-        let Some(dir) = crate::config::path()
-            .parent()
-            .map(std::path::Path::to_path_buf)
-        else {
-            return;
+        let watched = async {
+            let path = crate::config::path();
+            let dir = path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .ok_or_else(|| format!("{} has no folder", path.display()))?;
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let ino = inotify::Inotify::init().map_err(|e| format!("inotify: {e}"))?;
+            let mask = inotify::WatchMask::CLOSE_WRITE
+                | inotify::WatchMask::MOVED_TO
+                | inotify::WatchMask::CREATE
+                | inotify::WatchMask::DELETE;
+            ino.watches()
+                .add(&dir, mask)
+                .map_err(|e| format!("watching {}: {e}", dir.display()))?;
+            ino.into_event_stream([0u8; 4096])
+                .map_err(|e| format!("inotify: {e}"))
         };
-        let _ = std::fs::create_dir_all(&dir);
-        let Ok(ino) = inotify::Inotify::init() else {
-            return;
-        };
-        let mask = inotify::WatchMask::CLOSE_WRITE
-            | inotify::WatchMask::MOVED_TO
-            | inotify::WatchMask::CREATE
-            | inotify::WatchMask::DELETE;
-        if let Err(e) = ino.watches().add(&dir, mask) {
-            log::warn!("config: watching {}: {e}", dir.display());
-            std::future::pending::<()>().await;
-        }
-        let Ok(mut events) = ino.into_event_stream([0u8; 4096]) else {
-            return;
+        let mut events = match watched.await {
+            Ok(events) => events,
+            Err(e) => {
+                let _ = out.send(Err(e)).await;
+                return;
+            }
         };
         let mut last = first;
-        while let Some(Ok(e)) = events.next().await {
+        loop {
+            let e = match events.next().await {
+                Some(Ok(e)) => e,
+                Some(Err(e)) => {
+                    let _ = out.send(Err(format!("inotify: {e}"))).await;
+                    return;
+                }
+                None => {
+                    let _ = out.send(Err("inotify's events ended".into())).await;
+                    return;
+                }
+            };
             if e.name.as_deref().and_then(|n| n.to_str()) != Some("config.toml") {
                 continue;
             }
             // An editor's save is several events; let it finish.
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             match crate::config::read() {
-                Ok(c) if c.idle != last => {
-                    last = c.idle;
-                    log::info!("[idle] changed");
-                    if out.send(last).await.is_err() {
-                        return;
+                Ok(r) => {
+                    for m in &r.mistakes {
+                        log::warn!("{m}; that key keeps its last good value");
+                    }
+                    if r.config.idle != last {
+                        last = r.config.idle;
+                        log::info!("[idle] changed");
+                        if out.send(Ok(last)).await.is_err() {
+                            return;
+                        }
                     }
                 }
-                Ok(_) => {}
                 // The running settings stay (the shell reports the mistake).
                 Err(e) => log::warn!("{e}"),
             }
@@ -527,79 +617,8 @@ fn config_changes(
     })
 }
 
-// --- For Settings (in the shell) ---------------------------------------------------------------
-//
-// Settings' idle rows and "Lock when the laptop sleeps" change whichever idle manager runs:
-// config.toml's `[idle]` for kestrel idle (it applies a change at once), hypridle.conf for
-// hypridle (`services::idle`, then hypridle started again). Restarting hypridle while kestrel
-// idle runs would put two idle managers side by side.
-
-/// Settings' idle times (plugged in; `[idle.on_battery]` is set in the file): each step's
-/// seconds, None when off. `ours`: kestrel idle is in charge.
-pub fn settings_times(ours: bool) -> Vec<(services::idle::Step, Option<u64>)> {
-    use services::idle::Step;
-    if !ours {
-        return services::idle::read();
-    }
-    let c = crate::config::load().idle;
-    let on = |s: u32| (s > 0).then_some(u64::from(s));
-    vec![
-        (Step::Lock, on(c.lock)),
-        (Step::ScreenOff, on(c.screen_off)),
-        (Step::Suspend, on(c.suspend)),
-    ]
-}
-
-/// Whether the session locks before sleep, as the idle manager in charge has it.
-pub fn settings_lock_on_sleep(ours: bool) -> Option<bool> {
-    if ours {
-        Some(crate::config::load().idle.lock_before_sleep)
-    } else {
-        services::idle::lock_on_sleep()
-    }
-}
-
-/// Sets one idle time (seconds) in the idle manager in charge.
-pub async fn settings_set_time(step: services::idle::Step, secs: u64) -> Result<(), String> {
-    use services::idle::Step;
-    if services::idle::kestrel_in_charge().await {
-        let key = match step {
-            Step::Lock => "lock",
-            Step::ScreenOff => "screen_off",
-            Step::Suspend => "suspend",
-        };
-        let v = i64::try_from(secs).unwrap_or(i64::MAX);
-        return crate::disk::change(move || {
-            crate::config::set(&["idle"], key, toml_edit::value(v));
-            Ok(())
-        })
-        .await;
-    }
-    hypridle_change(move || services::idle::set(step, secs)).await
-}
-
-/// Locks before sleep, or not, in the idle manager in charge.
-pub async fn settings_set_lock_on_sleep(on: bool) -> Result<(), String> {
-    if services::idle::kestrel_in_charge().await {
-        return crate::disk::change(move || {
-            crate::config::set(&["idle"], "lock_before_sleep", toml_edit::value(on));
-            Ok(())
-        })
-        .await;
-    }
-    hypridle_change(move || services::idle::set_lock_on_sleep(on)).await
-}
-
-/// A change to hypridle.conf, by the disk writer (two made quickly are read and written in
-/// turn), then hypridle started again to read it when the file changed.
-async fn hypridle_change(
-    job: impl FnOnce() -> Result<bool, String> + Send + 'static,
-) -> Result<(), String> {
-    if crate::disk::change(job).await? {
-        services::idle::restart().await;
-    }
-    Ok(())
-}
+// Settings' idle rows and "Lock when the laptop sleeps" are generated from config.toml's
+// `[idle]` (panels/settings/schema.rs); kestrel idle watches the file and applies a change at once.
 
 /// "30 min", "1 h 30 min".
 fn minutes(secs: u32) -> String {
@@ -683,7 +702,7 @@ mod tests {
     use crate::config::{IdleConfig, IdleOnBattery};
 
     #[test]
-    fn the_defaults_are_his_hypridle_times() {
+    fn the_defaults_lock_at_30_screens_off_at_45_suspend_at_90() {
         let p = policy(&IdleConfig::default());
         assert_eq!(p.plugged_in.lock, Some(1800));
         assert_eq!(p.plugged_in.screen_off, Some(2700));

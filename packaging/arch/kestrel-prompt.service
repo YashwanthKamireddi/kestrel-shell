@@ -12,7 +12,12 @@ StartLimitIntervalSec=0
 Type=simple
 ExecStart=/usr/bin/kestrel prompt
 Restart=always
-RestartSec=1
+# Back at once after a crash (100 ms: the bar is up ~50 ms after a start, so the wait was
+# most of a black screen, 2026-12-14), slowing to 5 s if it keeps ending (systemd's own
+# back-off: a crash loop is paced without a start limit).
+RestartSec=100ms
+RestartSteps=5
+RestartMaxDelaySec=5s
 WatchdogSec=20
 NotifyAccess=main
 Slice=session.slice

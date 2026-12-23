@@ -112,6 +112,9 @@ pub struct State {
     /// The connection is being brought up.
     pub connecting: bool,
     pub networks: Vec<Network>,
+    /// When the Wi-Fi last finished a scan (NetworkManager's `LastScan`: milliseconds of
+    /// CLOCK_BOOTTIME, -1 never): a change says a scan asked for is done, found or not.
+    pub last_scan: i64,
     /// Every saved Wi-Fi network, by name.
     pub saved: Vec<Saved>,
     /// The active Wi-Fi connection's details.
@@ -178,6 +181,10 @@ pub enum Command {
         ssid: String,
         password: Option<String>,
     },
+    /// Join the network a QR code gives (`qr::parse_wifi`): a saved one by its saved
+    /// connection, otherwise a new connection with the code's security and password, found by
+    /// its name (announced or not).
+    JoinCode(crate::qr::Wifi),
     /// Share the wired connection over Wi-Fi with this name and password (WPA2), or stop.
     Hotspot(Option<(String, String)>),
     /// A connection's (settings path) IPv4 settings, then applied to it at once.
@@ -357,7 +364,7 @@ async fn read(
         }
     };
     if let Some(dev) = wired {
-        s.wired = Some(read_wired(c, &dev).await);
+        s.wired = Some(read_wired(c, &dev).await?);
     }
     let Some(dev) = wifi else {
         return Ok(s);
@@ -366,15 +373,15 @@ async fn read(
     let w = dbus::get_all(c, NM, dev.as_str(), WIFI).await?;
     // NM_802_11_MODE_AP
     s.hotspot = prop::<u32>(&w, "Mode") == Some(3);
+    s.last_scan = prop(&w, "LastScan").unwrap_or(-1);
     let active: OwnedObjectPath = prop(&w, "ActiveAccessPoint").unwrap_or_default();
     let aps: Vec<OwnedObjectPath> = prop(&w, "AccessPoints").unwrap_or_default();
     let saved = match kept.saved.as_ref() {
         Some(saved) => saved.clone(),
-        None => match saved_all(c).await {
-            Ok(saved) => kept.saved.insert(saved).clone(),
-            // Not kept: asked again by the next read.
-            Err(_) => Vec::new(),
-        },
+        // A failed read fails the whole read (`dbus::follow` keeps what is shown and asks
+        // again): read as none saved, the home network showed as new and a tap asked for its
+        // password again.
+        None => kept.saved.insert(saved_all(c).await?).clone(),
     };
     let mut best: HashMap<String, Network> = HashMap::new();
     // What the access point in use says (its band and security, for the details).
@@ -478,18 +485,16 @@ async fn read(
     Ok(s)
 }
 
-async fn read_wired(c: &Connection, dev: &OwnedObjectPath) -> Wired {
-    let w = dbus::get_all(c, NM, dev.as_str(), WIRED)
-        .await
-        .unwrap_or_default();
-    let device = dbus::get_all(c, NM, dev.as_str(), DEV)
-        .await
-        .unwrap_or_default();
+/// The wired device as it is; an error when it did not answer (read as empty, a connected
+/// cable showed as unplugged).
+async fn read_wired(c: &Connection, dev: &OwnedObjectPath) -> zbus::Result<Wired> {
+    let w = dbus::get_all(c, NM, dev.as_str(), WIRED).await?;
+    let device = dbus::get_all(c, NM, dev.as_str(), DEV).await?;
     let state: u32 = prop(&device, "State").unwrap_or(0);
     let plugged = prop(&w, "Carrier").unwrap_or(false);
     // NM_DEVICE_STATE_ACTIVATED
     let connected = state == 100;
-    Wired {
+    Ok(Wired {
         plugged,
         connected,
         speed: if plugged {
@@ -505,7 +510,7 @@ async fn read_wired(c: &Connection, dev: &OwnedObjectPath) -> Wired {
         } else {
             None
         },
-    }
+    })
 }
 
 /// The active connection's details: from the Wi-Fi device (`wifi`: its Wireless properties),

@@ -84,10 +84,11 @@ pub fn current() -> (String, String) {
     (lang, formats)
 }
 
-/// The shell script that makes `r` and, once it exists, uses it for the formats (LANG kept).
-/// None for names that could reach the shell as anything but a name.
-pub fn script(r: &Region, lang: &str) -> Option<String> {
-    if !safe(&r.locale) || !safe(lang) {
+/// The shell script (run as root) that makes `r` with locale-gen when glibc does not have it
+/// yet, and checks it is there after. None for names that could reach the shell as anything
+/// but a name.
+pub fn script(r: &Region) -> Option<String> {
+    if !safe(&r.locale) {
         return None;
     }
     let (loc, charset) = r.line.split_once(' ')?;
@@ -95,9 +96,6 @@ pub fn script(r: &Region, lang: &str) -> Option<String> {
         return None;
     }
     let pattern = loc.replace('.', "\\.");
-    // `locale -a` writes "en_GB.utf8" for en_GB.UTF-8.
-    let listed = loc.replace(".UTF-8", ".utf8");
-    let lc: Vec<String> = KEYS.iter().map(|k| format!("{k}={loc}")).collect();
     Some(format!(
         "set -e; \
          if ! grep -qE '^{pattern} UTF-8' /etc/locale.gen; then \
@@ -105,45 +103,82 @@ pub fn script(r: &Region, lang: &str) -> Option<String> {
              sed -i -E 's/^#[[:space:]]*({pattern} UTF-8)/\\1/' /etc/locale.gen; \
            else echo '{loc} UTF-8' >> /etc/locale.gen; fi; \
            locale-gen; fi; \
-         locale -a | grep -qix '{listed}'; \
-         localectl set-locale LANG={lang} {}",
-        lc.join(" ")
+         locale -a | grep -qix '{}'",
+        listed(loc)
     ))
 }
 
-/// Uses `r` for the formats (asks for the administrator password once). Apps read it at the
-/// next login.
+/// How `locale -a` writes a locale ("en_GB.utf8" for en_GB.UTF-8).
+fn listed(loc: &str) -> String {
+    loc.replace(".UTF-8", ".utf8")
+}
+
+/// What locale.conf gets: LANG kept, every format key `loc`.
+fn settings(loc: &str, lang: &str) -> Vec<String> {
+    std::iter::once(format!("LANG={lang}"))
+        .chain(KEYS.iter().map(|k| format!("{k}={loc}")))
+        .collect()
+}
+
+/// Sets locale.conf through systemd-localed's `SetLocale` (polkit asks when it must): the
+/// D-Bus call localectl itself makes, without starting it under pkexec.
+async fn set_locale(settings: Vec<String>) -> Result<(), String> {
+    let c = crate::dbus::system_asking()
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::dbus::proxy(
+        &c,
+        "org.freedesktop.locale1",
+        "/org/freedesktop/locale1",
+        "org.freedesktop.locale1",
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .call::<_, _, ()>("SetLocale", &(settings, true))
+    .await
+    .map_err(|e| {
+        log::error!("region: SetLocale: {e}");
+        "The region was not changed".to_string()
+    })
+}
+
+/// Uses `r` for the formats: made first with locale-gen when glibc does not have it (asking for
+/// the administrator password), then set in locale.conf. Apps read it at the next login.
 pub async fn set(r: Region) -> Result<(), String> {
     let (lang, _) = current();
-    let script = script(&r, &lang).ok_or("That region cannot be set")?;
-    let ok = tokio::process::Command::new("pkexec")
-        .args(["/bin/sh", "-c", &script])
-        .status()
+    let script = script(&r).ok_or("That region cannot be set")?;
+    let have = tokio::process::Command::new("locale")
+        .arg("-a")
+        .output()
         .await
-        .is_ok_and(|s| s.success());
-    if ok {
-        Ok(())
-    } else {
-        Err("The region was not changed".into())
+        .map_err(|e| format!("locale -a: {e}"))?;
+    let want = listed(&r.locale);
+    let made = String::from_utf8_lossy(&have.stdout)
+        .lines()
+        .any(|l| l.eq_ignore_ascii_case(&want));
+    if !made {
+        let out = tokio::process::Command::new("pkexec")
+            .args(["/bin/sh", "-c", &script])
+            .output()
+            .await
+            .map_err(|e| format!("pkexec: {e}"))?;
+        if !out.status.success() {
+            log::error!(
+                "region: making {} failed ({}): {}",
+                r.locale,
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            return Err("The region could not be made".into());
+        }
     }
+    set_locale(settings(&r.locale, &lang)).await
 }
 
 /// Formats back to the language's own (only LANG in locale.conf).
 pub async fn reset() -> Result<(), String> {
     let (lang, _) = current();
-    if !safe(&lang) {
-        return Err("The language in locale.conf is not a locale name".into());
-    }
-    let ok = tokio::process::Command::new("pkexec")
-        .args(["localectl", "set-locale", &format!("LANG={lang}")])
-        .status()
-        .await
-        .is_ok_and(|s| s.success());
-    if ok {
-        Ok(())
-    } else {
-        Err("The region was not changed".into())
-    }
+    set_locale(vec![format!("LANG={lang}")]).await
 }
 
 #[cfg(test)]
@@ -157,16 +192,17 @@ mod tests {
             line: "en_GB.UTF-8 UTF-8".into(),
             name: "English (United Kingdom)".into(),
         };
-        let s = script(&r, "en_US.UTF-8").unwrap();
-        assert!(s.contains("LC_TIME=en_GB.UTF-8"));
+        let s = script(&r).unwrap();
         assert!(s.contains("grep -qix 'en_GB.utf8'"));
-        assert!(s.contains("LANG=en_US.UTF-8"));
+        let set = settings("en_GB.UTF-8", "en_US.UTF-8");
+        assert!(set.contains(&"LC_TIME=en_GB.UTF-8".to_string()));
+        assert_eq!(set[0], "LANG=en_US.UTF-8");
         let bad = Region {
             locale: "en_GB; rm -rf /".into(),
             line: "en_GB; rm -rf / UTF-8".into(),
             name: String::new(),
         };
-        assert!(script(&bad, "en_US.UTF-8").is_none());
+        assert!(script(&bad).is_none());
     }
 
     #[test]
@@ -180,7 +216,7 @@ mod tests {
                 line: line.into(),
                 name: String::new(),
             };
-            let s = script(&r, "en_US.UTF-8").unwrap();
+            let s = script(&r).unwrap();
             // -n: read and check only, nothing runs.
             let ok = std::process::Command::new("sh")
                 .args(["-n", "-c", &s])

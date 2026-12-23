@@ -158,8 +158,10 @@ impl Scanner {
     }
 }
 
-/// The ports, read now and every 3 s, sent when they changed (a listening socket opening or
-/// closing has no event to hear).
+/// The ports a program started from a terminal listens on (`system::from_terminal`: a dev
+/// server, a test's server), read now and every 3 s, sent when they changed (a listening socket
+/// opening or closing has no event to hear). A daemon's (sccache's) and an app's own are not the user's
+/// doing now; Command's Ports scope lists every one (`Scanner`).
 pub fn stream() -> impl futures::Stream<Item = Vec<Port>> {
     use futures::SinkExt;
     crate::stream::channel(2, async |mut out| {
@@ -167,7 +169,8 @@ pub fn stream() -> impl futures::Stream<Item = Vec<Port>> {
         let mut last: Option<Vec<Port>> = None;
         loop {
             let (s, now) = tokio::task::spawn_blocking(move || {
-                let now = scanner.scan();
+                let mut now = scanner.scan();
+                now.retain(|p| p.pid.is_some_and(crate::system::from_terminal));
                 (scanner, now)
             })
             .await
@@ -182,6 +185,25 @@ pub fn stream() -> impl futures::Stream<Item = Vec<Port>> {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }
     })
+}
+
+/// Done when nothing of this user's listens on `port` any more: the tables read every 2 s (a
+/// socket closing has no event to hear).
+pub async fn freed(port: u16) {
+    let mut scanner = Scanner::default();
+    loop {
+        let (s, held) = tokio::task::spawn_blocking(move || {
+            let held = scanner.scan().iter().any(|p| p.port == port);
+            (scanner, held)
+        })
+        .await
+        .unwrap_or_else(|_| (Scanner::default(), true));
+        scanner = s;
+        if !held {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
 }
 
 /// Asks program `pid` to stop (SIGTERM), or makes it (`force`: SIGKILL). Only this user's.

@@ -21,10 +21,13 @@ pub struct Input<S> {
     pub(crate) submit: Option<Handler<S>>,
     /// What Space does instead of typing a space (`on_space`).
     pub(crate) space: Option<Handler<S>>,
-    /// What Esc does instead of closing what the field is in (`on_escape`).
-    pub(crate) escape: Option<Handler<S>>,
+    /// What Delete does instead of deleting in the field (`on_field_delete`).
+    pub(crate) delete: Option<Handler<S>>,
     /// Shown as dots (a password).
     pub(crate) secret: bool,
+    /// Enter with Shift or Ctrl held goes to what the field is in, not to `submit`
+    /// (`held_enter_to_panel`).
+    pub(crate) held: bool,
 }
 
 impl<S> Clone for Input<S> {
@@ -35,8 +38,9 @@ impl<S> Clone for Input<S> {
             change: self.change.clone(),
             submit: self.submit.clone(),
             space: self.space.clone(),
-            escape: self.escape.clone(),
+            delete: self.delete.clone(),
             secret: self.secret,
+            held: self.held,
         }
     }
 }
@@ -64,7 +68,8 @@ pub struct FieldLook {
 
 /// A one-line text field showing `value` set as `run` (its text ignored), `placeholder` while
 /// empty; typing, deleting and pasting call `change` with the new text. Size it as any box
-/// (it clips what does not fit); `on_submit` for Enter.
+/// (its text never widens it: give it a width, or grow it); text longer than the box is
+/// clipped to it and scrolled sideways to keep the caret in view. `on_submit` for Enter.
 pub fn field<S>(
     value: &str,
     run: TextRun,
@@ -113,15 +118,31 @@ fn make<S>(
     // 0), a field was laid out 0 px tall, its parent 0 px tall at the centre line and the text
     // hanging below it, ~9 px low in every search field (2026-11-25).
     e.style.min_size.height = taffy::prelude::length(line);
+    // The words are out of the flow, at the field's left edge, as long as they are: a field is
+    // as wide as its box gives it, never as its text (an HTML input's width does not follow
+    // its value). In the flow, a long query made the field, and the box around it, as wide as
+    // the text, and it ran over the capsule's padding to the panel's edge (2026-12-02); out of
+    // it, the field clips them and the commit scrolls them sideways to keep the caret in view
+    // (`Ui::scroll_field`).
+    let mut words = text(
+        words,
+        if value.is_empty() {
+            look.placeholder
+        } else {
+            look.text
+        },
+    );
+    words.style.position = taffy::prelude::Position::Absolute;
+    words.style.inset = taffy::prelude::Rect {
+        left: taffy::prelude::length(0.0),
+        right: taffy::prelude::auto(),
+        // At the top of a field one line tall (`h(line)` above). Left to `center_cross`
+        // (`auto`), taffy 0.15 put it as far below the field as the field is down its surface.
+        top: taffy::prelude::length(0.0),
+        bottom: taffy::prelude::auto(),
+    };
     let mut e = e
-        .child(text(
-            words,
-            if value.is_empty() {
-                look.placeholder
-            } else {
-                look.text
-            },
-        ))
+        .child(words)
         // Placed by the commit (`Ui`): the selection under the words (it hid them, drawn
         // over), the caret over.
         .child(mark(look.selection, Mark::Selection).beneath())
@@ -133,8 +154,9 @@ fn make<S>(
         change: Rc::new(change),
         submit: None,
         space: None,
-        escape: None,
+        delete: None,
         secret,
+        held: false,
     });
     e
 }
@@ -144,6 +166,8 @@ fn make<S>(
 pub(crate) enum Mark {
     Caret,
     Selection,
+    /// What a completion would add (`El::ghost`), after the words.
+    Ghost,
 }
 
 fn mark<S>(fill: [f32; 4], m: Mark) -> El<S> {
@@ -153,6 +177,28 @@ fn mark<S>(fill: [f32; 4], m: Mark) -> El<S> {
 }
 
 impl<S> El<S> {
+    /// What Tab would add to the text, shown faint after it while the caret is at its end (a
+    /// shell's autosuggestion, fish's and zsh's): `run` its words in their colour, set as the
+    /// field's own. Placed by the commit after the words as they are scrolled; with the caret
+    /// anywhere else it is placed past the field's edge, which clips it.
+    #[must_use]
+    pub fn ghost(mut self, run: TextRun, color: [f32; 4]) -> Self {
+        if run.text.is_empty() {
+            return self;
+        }
+        let mut g = text(run, color);
+        g.style.position = taffy::prelude::Position::Absolute;
+        g.style.inset = taffy::prelude::Rect {
+            left: taffy::prelude::length(0.0),
+            right: taffy::prelude::auto(),
+            top: taffy::prelude::length(0.0),
+            bottom: taffy::prelude::auto(),
+        };
+        g.mark = Some(Mark::Ghost);
+        self.children.push(g);
+        self
+    }
+
     /// The keyboard types here as soon as this field appears (a new folder's name, a save
     /// dialog's file name), its caret at the end.
     #[must_use]
@@ -180,6 +226,18 @@ impl<S> El<S> {
         self
     }
 
+    /// Enter with Shift or Ctrl held in this field (itself, or the first field inside it) is
+    /// not its `submit`: it goes to what the field is in, as a key of its own (Raycast's
+    /// secondary actions: Shift+Enter copies a clip without pasting, Ctrl+Enter opens a new
+    /// window of an app that has one). Without it both are the plain Enter, as before.
+    #[must_use]
+    pub fn held_enter_to_panel(mut self) -> Self {
+        if let Some(i) = self.first_input() {
+            i.held = true;
+        }
+        self
+    }
+
     /// What Space does in this field (itself, or the first field inside it) instead of
     /// typing a space: a list under a search field that has the keyboard's attention (Finder's
     /// Quick Look on the selected file). Set only while that applies; otherwise Space types.
@@ -191,13 +249,15 @@ impl<S> El<S> {
         self
     }
 
-    /// What Esc does in this field (itself, or the first field inside it) instead of closing
-    /// what it is in: something shown over its panel goes first (a preview), as a sheet's
-    /// Cancel does in GTK and macOS.
+    /// What Delete does in this field (itself, or the first field inside it) instead of
+    /// deleting: the list under it, while the list has the keyboard (a file manager's Delete on
+    /// the selected file once the arrows chose it). Set only while that applies; otherwise
+    /// Delete edits the text, and at its end deletes nothing: a field never hands a text key
+    /// to the list by itself.
     #[must_use]
-    pub fn on_escape(mut self, f: impl Fn(&mut S) + 'static) -> Self {
+    pub fn on_field_delete(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         if let Some(i) = self.first_input() {
-            i.escape = Some(Rc::new(f));
+            i.delete = Some(Rc::new(f));
         }
         self
     }
@@ -517,6 +577,9 @@ mod tests {
             "{:?}",
             field.rect
         );
+        // Its words (out of the flow) on its line, at its left edge.
+        let words = laid.iter().find(|l| l.el.text.is_some()).unwrap();
+        assert_eq!((words.rect.x, words.rect.y), (field.rect.x, field.rect.y));
     }
 
     #[test]

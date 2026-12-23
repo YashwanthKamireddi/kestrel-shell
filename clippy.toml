@@ -1,0 +1,27 @@
+# The design kit's lint (docs/DESIGN.md, "The kit"; DESIGN-SYSTEM §16): what the kit's types
+# cannot stop. Outside the kit (crates/kestrel-kit), text is made by `ui::text`, `ui::figures` and
+# `ui::machine` (a role, never a size) and room, heights, widths and corners by `ui::Kit`
+# (`Space`, `Height`, `Width`, `Shape`), never by the core's numbers.
+#
+# Switched on per file as each surface moves onto the kit: `#![deny(clippy::disallowed_methods)]`
+# at the top of the file (Cargo.toml allows the lint crate-wide until every file is moved; then
+# it flips: denied everywhere, allowed in the kit). A measure that only makes sense
+# in one place (a table's column) is a named constant there, its use marked
+# `#[expect(clippy::disallowed_methods, reason = "…")]`.
+#
+# And one that is not the kit's: a sound kestrel plays by itself is its row's in `App::say`'s
+# table (src/app/say.rs, docs/research/POPUPS-2026-12-16.md Part 3.4), the one place it is
+# played; denied in all of src/app (its mod.rs).
+disallowed-methods = [
+    { path = "kestrel_services::sounds::play", reason = "a sound is decided by App::say (src/app/say.rs)" },
+    { path = "kestrel_scene::text::TextRun::new", reason = "text takes a role: ui::text, ui::figures or ui::machine" },
+    { path = "kestrel_ui::text", reason = "text takes a role: ui::text, ui::figures or ui::machine" },
+    { path = "kestrel_ui::El::padding", reason = "room from the space scale: ui::Kit::inset(Space, Space)" },
+    { path = "kestrel_ui::El::pad", reason = "room from the space scale: ui::Kit::inset(Space, Space)" },
+    { path = "kestrel_ui::El::gap", reason = "room from the space scale: ui::row(Space) or ui::stack(Space)" },
+    { path = "kestrel_ui::El::h", reason = "one of the five heights: ui::Kit::tall(Height)" },
+    { path = "kestrel_ui::El::w", reason = "a width step: ui::Kit::wide(Width)" },
+    { path = "kestrel_ui::El::min_w", reason = "a width step: ui::Kit::wide(Width)" },
+    { path = "kestrel_ui::El::size", reason = "a mark's well (ui::mark) or a height (ui::Kit::tall)" },
+    { path = "kestrel_ui::El::radius", reason = "corners from nesting or height: ui::Kit::shaped(Shape)" },
+]

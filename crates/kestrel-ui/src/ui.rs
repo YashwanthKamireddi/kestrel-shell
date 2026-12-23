@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap as HashMap;
 use kestrel_scene::{Ids, LayerId, Rect, Transaction};
 
 use crate::commit::Mounted;
-use crate::el::{Handler, ScrollHandler};
+use crate::el::{CarryHandler, Handler, ScrollHandler};
 use crate::id::Id;
 use crate::input::{Focus, Pointer, Scroll, Typing};
 
@@ -31,14 +31,17 @@ pub(crate) struct Target<S> {
     pub(crate) rect: Rect,
     pub(crate) press: Option<Handler<S>>,
     pub(crate) hover: Option<Handler<S>>,
+    pub(crate) pointed: Option<Handler<S>>,
     pub(crate) swipe: Option<Handler<S>>,
     pub(crate) leave: Option<Handler<S>>,
     pub(crate) input: Option<crate::field::Input<S>>,
     pub(crate) right: Option<Handler<S>>,
     pub(crate) middle: Option<Handler<S>>,
+    pub(crate) delete: Option<Handler<S>>,
     pub(crate) scroll: Option<crate::el::WheelHandler<S>>,
     pub(crate) drag: Option<ScrollHandler<S>>,
     pub(crate) drag_end: Option<Handler<S>>,
+    pub(crate) carry: Option<CarryHandler<S>>,
     pub(crate) drag_down: bool,
     pub(crate) adjust: Option<ScrollHandler<S>>,
 }
@@ -90,8 +93,8 @@ impl<S> Ui<S> {
         }
     }
 
-    /// Mounts the view inside `layer` (a card that moves, scales and clips it, made with
-    /// `create`) instead of at the scene's root. Set before the first commit.
+    /// Mounts the view inside `layer` (a card that places and clips it, made with `create`)
+    /// instead of at the scene's root. Set before the first commit.
     pub fn mount_under(&mut self, layer: LayerId) {
         self.mount = Some(layer);
     }
@@ -106,6 +109,24 @@ impl<S> Ui<S> {
         content: kestrel_scene::Content,
     ) -> LayerId {
         self.ids.create(tx, parent, content)
+    }
+
+    /// Removes a layer of the caller's own (`create`) and everything in it: the view too, when
+    /// it is mounted there.
+    pub fn remove(&mut self, tx: &mut Transaction, layer: LayerId) {
+        self.ids.remove(tx, layer);
+    }
+
+    /// Starts over as a fresh view on the same scene, for other content on the same surface (a
+    /// kept panel surface shown with another panel): nothing mounted, no hover, focus, scroll
+    /// or typing, not mounted anywhere. The id allocator stays, so no id still on the scene is
+    /// handed out again. What this view mounted must be removed first (`remove` the layer it
+    /// was mounted under).
+    pub fn renew(&mut self) {
+        *self = Ui {
+            ids: std::mem::take(&mut self.ids),
+            ..Ui::new()
+        };
     }
 
     /// The element (of the last commit) whose path ends in `suffix` (after a `/`, as `path`
@@ -178,66 +199,20 @@ impl<S> Ui<S> {
         self.mounted.get(&id).map(|m| m.look.rect)
     }
 
-    /// Gives a mounted element a new box (in the box it sits in) without committing the whole
-    /// view, for a value that changes many times a second while the layout around it stays (a
-    /// meter's bars: Core Animation sets one layer's property, not the tree). The next commit
-    /// starts from it, so it is never left stale.
-    pub fn set_rect(&mut self, id: Id, rect: Rect, tx: &mut Transaction) {
-        let Some(m) = self.mounted.get_mut(&id) else {
-            return;
-        };
-        let old = m.look.rect;
-        if old == rect {
-            return;
-        }
-        m.look.rect = rect;
-        tx.frame(m.layer, rect, None);
-        let layer = m.layer;
-        if let Some(p) = self.placed.iter_mut().find(|p| p.layer == layer) {
-            p.rect = Rect::new(
-                p.rect.x + rect.x - old.x,
-                p.rect.y + rect.y - old.y,
-                rect.w,
-                rect.h,
-            );
-        }
-    }
-
     /// What the last commit placed, in paint order.
     pub fn placed(&self) -> &[Placed] {
         &self.placed
     }
-}
 
-#[cfg(test)]
-mod set_rect_tests {
-    use super::Ui;
-    use crate::{el, row};
-    use kestrel_scene::Rect;
-
-    /// A meter inside a bar, as the bar's visualiser: one bar `h` tall, centred in an 18 px row.
-    fn meter(h: f32) -> crate::El<u32> {
-        row().child(
-            row()
-                .key("vis")
-                .h(18.0)
-                .center_cross()
-                .child(el().size(4.0, h).fill([1.0; 4])),
-        )
+    /// The text a mounted element draws itself (a run, a glyph), if it draws one: for element
+    /// lists and layout checks (where its words start).
+    pub fn text_of(&self, id: Id) -> Option<&kestrel_scene::text::TextRun> {
+        self.mounted.get(&id)?.look.text()
     }
 
-    #[test]
-    fn a_box_set_directly_is_where_the_next_commit_starts() {
-        let mut ui: Ui<u32> = Ui::new();
-        let _ = ui.commit(&meter(4.0), 100.0, 18.0);
-        let p = ui.find("vis/#0").expect("the bar is mounted");
-        let r = ui.rect_of(p).expect("it has a box");
-        assert_eq!((r.y, r.h), (7.0, 4.0));
-        let mut tx = kestrel_scene::Transaction::new();
-        ui.set_rect(p, Rect::new(r.x, 4.0, r.w, 10.0), &mut tx);
-        assert!(!tx.is_empty(), "the new box is sent");
-        // A view that agrees with it changes nothing; the old one puts the bar back.
-        assert!(ui.commit(&meter(10.0), 100.0, 18.0).is_empty());
-        assert!(!ui.commit(&meter(4.0), 100.0, 18.0).is_empty());
+    /// Whether a mounted element paints a box of its own at rest (a fill, an edge or a
+    /// picture that can be seen), not counting what it holds: for layout checks.
+    pub fn paints(&self, id: Id) -> bool {
+        self.mounted.get(&id).is_some_and(|m| m.look.paints())
     }
 }

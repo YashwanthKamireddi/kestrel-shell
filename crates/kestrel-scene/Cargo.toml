@@ -5,6 +5,16 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+# The core defines what the shell's design-kit lint (clippy.toml) keeps to the kit
+# (crates/kestrel-kit); its own code uses them freely.
+[lints.clippy]
+disallowed_methods = "allow"
+
+[features]
+# A fault for the rig (`kestrel preview stall-render`): a render thread blocked in its present,
+# for the watchdog to find (thread.rs `stall_next_present`). Never in the installed package.
+devtools = []
+
 [dependencies]
 # The vendored, patched tiny-skia (workspace [patch]): rectangle-hint masks make a damage clip
 # a plain scan clip, with no per-pixel mask stage.
@@ -13,8 +23,10 @@ tiny-skia = "0.11"
 wayland-client = "0.31"
 # The system libwayland (C) under wayland-client, for the whole process: EGL draws into a
 # surface through its `wl_display` and `wl_surface` pointers, which only this backend has (as
-# winit and glutin do). The protocol, queues and prepare_read work as before.
-wayland-backend = { version = "0.3", features = ["client_system"] }
+# winit and glutin do). The protocol, queues and prepare_read work as before. `log`: its own
+# errors (a connection the compositor closed) go through kestrel's log, named, instead of bare
+# "Io error: Broken pipe" lines on stderr.
+wayland-backend = { version = "0.3", features = ["client_system", "log"] }
 # Frosted glass: the compositor blurs behind the shapes the render thread presents.
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 memmap2 = "0.9"
@@ -22,7 +34,7 @@ memmap2 = "0.9"
 log = "0.4"
 rustix = { version = "1", features = ["fs", "event", "time"] }
 # Text: the shaping and glyph rasterising iced uses (the version already in the shell).
-cosmic-text = "0.15"
+cosmic-text = "0.19"
 # GPU drawing (src/gpu): GL ES 3 through EGL on the surface, as Noctalia draws. libEGL is
 # loaded at run time (a machine without it draws on the CPU, as before).
 glow = "0.16"
@@ -30,3 +42,9 @@ khronos-egl = { version = "6", features = ["dynamic"] }
 wayland-egl = "0.32"
 # Live wallpapers (src/live.rs): the clips' pictures, decoded by the GPU (VA-API).
 kestrel-video = { path = "../kestrel-video" }
+# A picture in GPU memory (`Content::Frame`, services::gpu_frame).
+kestrel-services = { path = "../kestrel-services" }
+
+[dev-dependencies]
+# The GPU frame test maps its buffer to write a picture into it.
+libc = "0.2"

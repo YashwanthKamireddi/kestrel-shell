@@ -32,6 +32,32 @@ pub(super) static WAITING: std::sync::LazyLock<Waiting> =
 
 pub(super) static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Networks the person is joining now (from kestrel): only for these, or for a saved
+/// password that stopped working, is a password asked for. An automatic join of a network
+/// saved without its password (NetworkManager allows interaction there too) popped a
+/// password box for a network nobody chose (2026-12-03); macOS asks only when you pick one.
+static JOINING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The person started joining `ssid` (until the returned guard goes).
+pub(super) fn joining(ssid: &str) -> Joining {
+    if let Ok(mut j) = JOINING.lock() {
+        j.insert(ssid.to_string());
+    }
+    Joining(ssid.to_string())
+}
+
+/// While it lives, a password may be asked for its network.
+pub(super) struct Joining(String);
+
+impl Drop for Joining {
+    fn drop(&mut self) {
+        if let Ok(mut j) = JOINING.lock() {
+            j.remove(&self.0);
+        }
+    }
+}
+
 /// The person typed `password` for question `id` (None: cancelled).
 pub fn answer(id: u64, password: Option<String>) {
     if let Some((_, tx)) = WAITING.lock().ok().and_then(|mut w| w.remove(&id)) {
@@ -74,16 +100,18 @@ impl SecretAgent {
             .unwrap_or_default();
         // A personal Wi-Fi password (WPA/WPA2/WPA3); enterprise logins and VPNs are not asked
         // for here.
-        if setting_name != "802-11-wireless-security"
-            || !matches!(mgmt.as_str(), "wpa-psk" | "sae")
-            || flags & ALLOW == 0
-        {
-            return Err(AgentError::NoSecrets("not asked by kestrel".into()));
-        }
         let ssid = wifi
             .and_then(|w| prop::<Vec<u8>>(w, "ssid"))
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
+        let chosen = JOINING.lock().is_ok_and(|j| j.contains(&ssid));
+        if setting_name != "802-11-wireless-security"
+            || !matches!(mgmt.as_str(), "wpa-psk" | "sae")
+            || flags & ALLOW == 0
+            || !(chosen || flags & NEW != 0)
+        {
+            return Err(AgentError::NoSecrets("not asked by kestrel".into()));
+        }
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
         if let Ok(mut w) = WAITING.lock() {
@@ -139,13 +167,34 @@ impl SecretAgent {
 pub fn agent() -> impl Stream<Item = Ask> {
     crate::stream::channel(8, async |mut out| {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let Ok(c) = dbus::connect(dbus::Bus::System).await else {
-            return;
+        let c = match dbus::connect(dbus::Bus::System).await {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("network: no secret agent, no system bus ({e})");
+                return;
+            }
         };
         if let Err(e) = c.object_server().at(AGENT_PATH, SecretAgent { tx }).await {
-            log::warn!("network: no secret agent ({e})");
+            log::error!("network: no secret agent ({e})");
             return;
         }
+        // NetworkManager restarting drops every agent: it is registered again when its name
+        // comes back. Listened for before registering, so a restart in between is not missed;
+        // a watch that can't be set up ends the stream (the supervisor tries again) instead of
+        // waiting forever, blind to restarts.
+        let watch = async {
+            zbus::fdo::DBusProxy::new(&c)
+                .await?
+                .receive_name_owner_changed_with_args(&[(0, NM)])
+                .await
+        };
+        let mut changes = match watch.await {
+            Ok(changes) => changes,
+            Err(e) => {
+                log::error!("network: NetworkManager's restarts can't be followed ({e})");
+                return;
+            }
+        };
         // The test rig's shell shares the system bus: it serves the agent (to be called
         // directly) but does not take the desktop's prompts.
         let register = std::env::var_os("KESTREL_NO_BT_AGENT").is_none();
@@ -161,23 +210,21 @@ pub fn agent() -> impl Stream<Item = Ask> {
             .await;
             r
         };
+        // A refused registration ends the stream, so the supervisor tries again and health
+        // shows it (as Bluetooth's and polkit's agents do): before, it ran on with no agent,
+        // health said running, and every join that needed a password said "Password needed".
         if register {
             match reg(c.clone()).await {
                 Ok(()) => log::info!("network: kestrel is the secret agent"),
-                Err(e) => log::warn!("network: secret agent not registered ({e})"),
+                Err(e) => {
+                    log::error!("network: secret agent not registered ({e})");
+                    return;
+                }
             }
         }
-        // NetworkManager restarting drops every agent: registered again when its name comes
-        // back. The questions the old one asked die with it (it will never cancel them): each
-        // is closed, so no prompt is left open answering nobody.
+        // The questions the old NetworkManager asked die with it (it will never cancel them):
+        // each is closed, so no prompt is left open answering nobody.
         let owner = async {
-            let Ok(dbus) = zbus::fdo::DBusProxy::new(&c).await else {
-                return std::future::pending::<()>().await;
-            };
-            let Ok(mut changes) = dbus.receive_name_owner_changed_with_args(&[(0, NM)]).await
-            else {
-                return std::future::pending::<()>().await;
-            };
             while let Some(ch) = changes.next().await {
                 let ids: Vec<u64> = WAITING
                     .lock()
@@ -190,7 +237,13 @@ pub fn agent() -> impl Stream<Item = Ask> {
                     && let Ok(a) = ch.args()
                     && a.new_owner().is_some()
                 {
-                    let _ = reg(c.clone()).await;
+                    match reg(c.clone()).await {
+                        Ok(()) => log::info!("network: secret agent registered again"),
+                        Err(e) => {
+                            log::error!("network: secret agent not registered again ({e})");
+                            return;
+                        }
+                    }
                 }
             }
         };

@@ -90,6 +90,9 @@ impl Root {
             .map_err(|e| format!("eglBindAPI: {e}"))?;
         let config = choose_config(&egl, dpy)?;
         let deep = choose_deep_config(&egl, dpy);
+        // Raised before the context, so its driver thread is (asked at this thread's start:
+        // answered while the driver loaded).
+        crate::thread::making_context();
         // Robust where the driver offers it, as KWin asks (eglcontext.cpp): a GPU reset is
         // then seen and recovered from (`Root::reset`, `lost`); else a plain context.
         let robust = has("EGL_EXT_create_context_robustness")
@@ -119,9 +122,6 @@ impl Root {
             .flatten()
             // SAFETY: the extension's documented signature.
             .map(|f| unsafe { std::mem::transmute::<extern "system" fn(), ResetStatus>(f) });
-        if reset_status.is_none() {
-            log::info!("gpu: the driver does not report GPU resets (no context robustness)");
-        }
         let swap_with_damage = [
             (
                 "EGL_KHR_swap_buffers_with_damage",
@@ -137,8 +137,34 @@ impl Root {
         .find_map(|(_, f)| egl.get_proc_address(f))
         // SAFETY: the extension's documented signature.
         .map(|f| unsafe { std::mem::transmute::<extern "system" fn(), SwapWithDamage>(f) });
+        let buffer_age = has("EGL_EXT_buffer_age");
+        // What the driver lacks is said at error level, once (each root made after a reset
+        // would say it again): a GPU reset then draws garbage unnoticed, every swap commits
+        // the whole surface, or every frame repaints it all, throwing away the damage design.
+        // Said at info, or not at all, before (QA 2026-12-05).
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let missing: Vec<&str> = [
+            (
+                reset_status.is_none(),
+                "context robustness (GPU resets are not seen)",
+            ),
+            (
+                swap_with_damage.is_none(),
+                "swap_buffers_with_damage (every swap commits the whole surface)",
+            ),
+            (
+                !buffer_age,
+                "EGL_EXT_buffer_age (every frame repaints the whole surface)",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(gone, what)| gone.then_some(what))
+        .collect();
+        if !missing.is_empty() && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::error!("gpu: the driver lacks {}", missing.join("; "));
+        }
         Ok(Root {
-            buffer_age: has("EGL_EXT_buffer_age"),
+            buffer_age,
             egl,
             display: dpy,
             deep,
@@ -309,9 +335,12 @@ fn build(display: usize, ready: fn(&'static Root), generation: u64) {
     let spawned = std::thread::Builder::new()
         .name("kestrel-gpu".into())
         .spawn(move || {
+            // Its raise asked now, answered while `eglInitialize` loads the driver: the root's
+            // and the first kept context are made here (`making_context`).
+            crate::thread::thread_started();
             let t = std::time::Instant::now();
             let root = Root::new(display as *mut c_void, generation)
-                .inspect_err(|e| log::warn!("gpu: not used, drawing on the CPU: {e}"))
+                .inspect_err(|e| log::error!("gpu: it could not start: {e}"))
                 .ok()
                 .map(|r| &*Box::leak(Box::new(r)));
             if let Some(r) = root {
@@ -332,10 +361,9 @@ fn build(display: usize, ready: fn(&'static Root), generation: u64) {
 }
 
 /// The GPU was reset under root `generation` (a surface saw it: `Root::reset`, or a swap
-/// said the context was lost). The first to say so for that root drops it: every surface
-/// goes back to the CPU at its next frame, the contexts kept for new surfaces go
-/// (`gpu::forget_kept`), and a new root is made at once, which surfaces move to as they did
-/// at start (`GlSurface::make`). KWin and Chromium rebuild their whole GL state the same way.
+/// said the context was lost). The first to say so for that root drops it: the contexts kept
+/// for new surfaces go (`gpu::forget_kept`) and a new root is made. A surface that saw the
+/// reset ends the process (`gpu::fatal`); the live wallpaper's own threads take the new root.
 pub(crate) fn lost(generation: u64) {
     let (display, ready, old) = {
         let mut s = slot();
@@ -346,9 +374,7 @@ pub(crate) fn lost(generation: u64) {
         s.settled = false;
         (s.display, s.ready, s.root.take())
     };
-    log::error!(
-        "gpu: the GPU was reset (its contexts are lost); drawing on the CPU until a new context is made"
-    );
+    log::error!("gpu: the GPU was reset (its contexts are lost)");
     super::forget_kept();
     if let Some(old) = old {
         let _ = old.egl.destroy_context(old.display, old.context);

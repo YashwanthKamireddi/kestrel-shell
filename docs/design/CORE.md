@@ -1,9 +1,15 @@
 # kestrel's own UI core (ROADMAP-v3 Phases 4, 5 and 8)
 
+**2026-12-14: no motion.** Decided: every change is drawn at once. The motion engine
+(springs, curves, `Motion`, the channels, retired layers, ripples, shape morphs, the
+presentation hit test) is removed from kestrel-scene and kestrel-ui; what this document says
+about animating is history. The scene, the render thread, damage and drivers (the visualiser)
+stay as described.
+
 Status (2026-11-19, evening): the engine is done and kept: scene (per-corner radii, concave
 corners, press scale, ripple, shadows, Material shapes and their morph, pies), kestrel-ui
 (keyed elements, input, dragging, breathing `Motion::Pulse`), the render thread and vendor patches 29-35. No surface uses
-it right now: the p3drovfx-style bar and control centre built on it were removed on request
+it right now: the p3drovfx-style bar and control centre built on it were removed at a request
 (our own design comes next), and the shell-side wiring (CoreSurfaces, core input, input region,
 keyboard on the bar) went with them; it is in git (931b2f0 and before) to bring back when the new
 design lands on the core. Before that: the bar ran on the core with clicks, right clicks and
@@ -99,7 +105,7 @@ today's look (headless pictures + rig) before it is switched on.
   scroll boxes, offsets kept per box), open-with (`core_starts_focused`), monitor
   (`El::w_frac`), capture (keys the view does not use go to the panel's `key`), wallpaper
   (`El::reveal`, `El::on_hover`, `core_owns_keys`; border-only boxes drawn). Not moved: the
-  app switcher (left as it was). Next: notifications (needs swipe), then text fields
+  app switcher (a call: leave it). Next: notifications (needs swipe), then text fields
   (launcher, clipboard, files, emoji, prompts), then the control centre. The iced views stay for
   the full bar style (panels in the overlay) until that moves too.
 
@@ -141,11 +147,11 @@ today's look (headless pictures + rig) before it is switched on.
   window resizes often). Its pages are built from `settings::kit` (the iced helpers' shapes);
   its keys go through the panels' input path (`render::ui_input`), with Settings' own ahead of
   the view (recording a shortcut, Esc ending a drag); the bar editor's drag is the grip's
-  `on_drag` / `on_drag_end`. The iced Settings is gone. On iced now: the app switcher (by
-  choice), the wallpaper and the frame (still pictures: cheaper there, measured), the overlay's
+  `on_drag` / `on_drag_end`. The iced Settings is gone. On iced now: the app switcher (a
+  call), the wallpaper and the frame (still pictures: cheaper there, measured), the overlay's
   click catcher, and the processes' 1 px roots.
 
-  No iced at all (2026-11-22): the overview replaced the app switcher, the still
+  No iced at all (2026-11-22): the overview replaced the app switcher (a call), the still
   surfaces went to `render::Stills`, and kestrel's own runtime (`crates/kestrel-runtime`)
   replaced the vendored iced_layershell: it makes, configures and closes surfaces and hands each
   to the app once configured (`kestrel_runtime::hand_over`), sends input, outputs and the

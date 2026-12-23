@@ -366,7 +366,7 @@ impl Machine {
 mod tests {
     use super::*;
 
-    /// A typical hypridle.conf: lock at 30 min, screen off at 45, suspend at 90; lock before sleep.
+    /// The defaults: lock at 30 min, screen off at 45, suspend at 90; lock before sleep.
     fn policy() -> Policy {
         let t = Times {
             lock: Some(1800),

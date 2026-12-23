@@ -5,9 +5,9 @@
 //! sets its bar's height and place, growing about its middle. Nothing on the UI thread ticks
 //! for it: the bar's view lays the bars out at rest once, and the readings wake the render
 //! threads (`services::level::on_reading`). Before, a 33 ms timer on the UI thread stepped the
-//! smoothing and sent new boxes 30 times a second (120 ms while silent), against
-//! docs/ARCHITECTURE.md's rule that motion runs on the render thread (Core Animation's render
-//! server, Qt Quick's `Animator` types, Chromium's compositor thread).
+//! smoothing and sent new boxes 30 times a second (120 ms while silent); a value that follows
+//! a live source is set by the render thread itself (Qt Quick's `Animator` types, Chromium's
+//! compositor thread).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -162,7 +162,7 @@ fn rest(target: f32, playing: bool) -> f32 {
 
 /// One step of `dt` seconds toward the reading `b`: the band's target rises fast and falls
 /// slower (the old per-reading 0.6 / 0.25 at 30 a second, as rates over the frame's time), and
-/// the bar glides to it. Returns the new target and bar level.
+/// the bar follows it. Returns the new target and bar level.
 fn smooth(target: f32, level: f32, b: f32, playing: bool, dt: f32) -> (f32, f32) {
     let rate = if b > target {
         tok::METER_RISE

@@ -3,8 +3,8 @@
 //! A shadow is a blurred rounded box. Its blurred corners only depend on the corner radius and
 //! the blur, so they are rendered once (a rounded box rasterised, then three box-blur passes
 //! each way: the usual close stand-in for a Gaussian) and kept; any box is then drawn as nine
-//! pieces: four corners, four edges (one-pixel strips stretched) and a solid middle. While a
-//! box animates only those copies are made, never a blur.
+//! pieces: four corners, four edges (one-pixel strips stretched) and a solid middle. A box that
+//! changes size only makes those copies, never a blur.
 
 use std::collections::HashMap;
 

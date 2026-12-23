@@ -1,10 +1,10 @@
 //! The pointer on a committed view: what it is over (hover), what is held (left, right and
 //! middle presses), swipes, drags and the wheel's handlers. Hit tests use the boxes of the last
-//! commit (`Ui::hit`) or what the render thread presents (`Ui::pointer_over`).
+//! commit (`Ui::hit`).
 
-use kestrel_scene::{LayerId, Rect};
+use kestrel_scene::Rect;
 
-use crate::el::{Handler, ScrollHandler};
+use crate::el::{CarryHandler, Handler, ScrollHandler};
 use crate::id::Id;
 use crate::layout::Laid;
 use crate::ui::{Target, Ui};
@@ -18,19 +18,31 @@ pub(crate) struct Pointer {
     /// when it comes under the pointer.
     hover_line: Vec<Id>,
     pub(crate) pressed: Option<Id>,
-    /// Where the last press landed (surface coordinates) and which press it was: a ripple
-    /// starts from there, again for every new press.
-    pub(crate) pressed_at: (f32, f32),
-    pub(crate) press_serial: u64,
     /// Held with the right button (a right click is down and up on the same element too).
     right_pressed: Option<Id>,
     /// Held with the middle button.
     middle_pressed: Option<Id>,
     /// Where the pointer last was (to tell what it has left).
     at: Option<(f32, f32)>,
-    /// Where the pointer was before its last move (`left`), for `arrived`.
-    came_from: Option<(f32, f32)>,
-    /// A swipe (`El::on_swipe`) under way or played out.
+    /// The pointer itself moved on its last event (`left`): not a view drawn again under it,
+    /// and not its arrival on a surface (a panel opened under a resting pointer). Only its own
+    /// motion tells what selects under it (`El::on_pointed`), as Raycast's and Spotlight's
+    /// lists keep the keys' row until the pointer moves: a list drawn again under a still
+    /// pointer told the row now under it, which took the selection, and Ctrl+X deleted that
+    /// clip, not the one the keys were on (QA C §2, row C2).
+    moved: bool,
+    /// The elements the pointer is in (every target whose box holds it), by identity, as of
+    /// its last event or the view's last settling under it (`left`, `rest`); and those it was
+    /// in before, for `arrived`. By identity, not by box: an element that changed size or place
+    /// under a still pointer (the island narrowing as its attention item went) was left by box,
+    /// never told the pointer went, and stayed "under the pointer" for good (its flash never
+    /// expired, rig 2026-12-14).
+    inside: Vec<Id>,
+    was_inside: Vec<Id>,
+    /// Those of `inside` told the pointer moved onto them (`El::on_pointed`): one it came into
+    /// without moving is told at its next move, if it is still in it.
+    told: Vec<Id>,
+    /// A swipe (`El::on_swipe`) under way or let go past its threshold.
     swipe: Option<Swipe>,
     /// A swipe moves the whole surface's card (`swipe_offset`), not the element: a banner is
     /// one card, and moving only its content inside it showed two cards, the inner one cut
@@ -39,7 +51,7 @@ pub(crate) struct Pointer {
 }
 
 /// An element being swiped: where the press began, how far it has moved, and, once let go
-/// past its threshold, where it flies to.
+/// past its threshold, where it is put (off its side).
 #[derive(Clone, Debug)]
 struct Swipe {
     id: Id,
@@ -54,30 +66,51 @@ const SWIPE_SLOP: f32 = 8.0;
 /// How much of its width a swipe must cover to send it away.
 const SWIPE_AWAY: f32 = 1.0 / 3.0;
 
-/// How an element is being swiped, for the commit (`Ui::swiped`).
-pub(crate) struct Swiped {
-    /// How far sideways it is moved now, when it moves itself (not the surface's card).
-    pub(crate) dx: Option<f32>,
-    /// It follows the pointer (not let go).
-    pub(crate) follows: bool,
-    /// Moved by a swipe: following the pointer, or let go flying out.
-    pub(crate) moved: bool,
-}
-
 impl<S> Ui<S> {
     /// The pointer moved to (`x`, `y`), or left the surface (`None`): what the elements it has
     /// just left do (`El::on_leave`), to run with the state.
     pub fn left(&mut self, to: Option<(f32, f32)>) -> Vec<Handler<S>> {
-        let from = std::mem::replace(&mut self.pointer.at, to);
-        self.pointer.came_from = from;
-        let Some((fx, fy)) = from else {
-            return Vec::new();
+        let p = &mut self.pointer;
+        p.moved = matches!((p.at, to), (Some(a), Some(b)) if a != b);
+        p.at = to;
+        self.inside_now()
+    }
+
+    /// The elements the pointer's place is in now, by the last commit's boxes: `inside` and
+    /// `was_inside` brought up to date, `told` kept to what it is still in, and what it has
+    /// left told (`El::on_leave`).
+    fn inside_now(&mut self) -> Vec<Handler<S>> {
+        let now: Vec<Id> = match self.pointer.at {
+            Some((x, y)) => self
+                .targets
+                .iter()
+                .filter(|t| t.rect.contains(x, y))
+                .map(|t| t.id)
+                .collect(),
+            None => Vec::new(),
         };
-        self.targets
+        let was = std::mem::replace(&mut self.pointer.inside, now);
+        let gone: Vec<Handler<S>> = self
+            .targets
             .iter()
-            .filter(|t| t.rect.contains(fx, fy) && !to.is_some_and(|(x, y)| t.rect.contains(x, y)))
+            .filter(|t| was.contains(&t.id) && !self.pointer.inside.contains(&t.id))
             .filter_map(|t| t.leave.clone())
-            .collect()
+            .collect();
+        let p = &mut self.pointer;
+        p.told.retain(|id| p.inside.contains(id));
+        p.was_inside = was;
+        gone
+    }
+
+    /// The view was drawn again under a resting pointer: what it has left is told (its
+    /// `on_leave`), what it is in now hears it is there (its `on_hover`: a card grown under the
+    /// pointer holds itself open), and nothing selects (`on_pointed` waits for a move). The
+    /// handlers, to run with the state.
+    pub fn rest(&mut self) -> Vec<Handler<S>> {
+        self.pointer.moved = false;
+        let mut out = self.inside_now();
+        out.extend(self.arrived());
+        out
     }
 
     /// The pointer moved to `x` with the button held: a swipe under way follows it. True when
@@ -103,7 +136,7 @@ impl<S> Ui<S> {
     }
 
     /// How far the swiped element is moved sideways, and whether it follows the pointer (false:
-    /// let go, flying out); none while nothing is swiped.
+    /// let go past its threshold, off its side); none while nothing is swiped.
     pub fn swipe_offset(&self) -> Option<(f32, bool)> {
         let s = self.pointer.swipe.as_ref()?;
         match s.gone {
@@ -121,35 +154,14 @@ impl<S> Ui<S> {
             .is_some_and(|s| s.moving && s.gone.is_none())
     }
 
-    /// The topmost element the pointer can land on at (`x`, `y`). Boxes are those of the last
-    /// commit; a surface on the render thread passes what is presented instead
-    /// (`pointer_over`), so a click during motion lands on what is seen.
+    /// The topmost element the pointer can land on at (`x`, `y`), by the boxes of the last
+    /// commit.
     pub fn hit(&self, x: f32, y: f32) -> Option<Id> {
         self.targets
             .iter()
             .rev()
             .find(|t| t.rect.contains(x, y))
             .map(|t| t.id)
-    }
-
-    /// The interactive element a presented layer belongs to: the layer's own element, or the
-    /// nearest interactive one around it (a label inside a button is the button).
-    pub fn target_of(&self, layer: LayerId) -> Option<Id> {
-        let mut at = Some(self.placed.iter().find(|p| p.layer == layer)?.id);
-        while let Some(a) = at {
-            if self.targets.iter().any(|t| t.id == a) {
-                return Some(a);
-            }
-            at = self.mounted.get(&a).and_then(|m| m.up);
-        }
-        None
-    }
-
-    /// The pointer is over the presented `layer` (the render thread's hit test: what is on
-    /// screen now, mid-animation included). True when what it is over changed.
-    pub fn pointer_over(&mut self, layer: Option<LayerId>) -> bool {
-        let now = layer.and_then(|l| self.target_of(l));
-        self.hover(now)
     }
 
     /// The pointer moved to (`x`, `y`). True when what it is over changed (commit again).
@@ -182,44 +194,50 @@ impl<S> Ui<S> {
         })
     }
 
-    /// What the elements the pointer has just come into do (`El::on_hover`), after `left`: every
-    /// one whose box it entered, its parents too (as the web's `mouseenter`, the twin of
-    /// `left`). Asking only the element the pointer is over, a card whose own child was under
-    /// the pointer (a slider) never heard the pointer arrive.
-    pub fn arrived(&self) -> Vec<Handler<S>> {
-        let Some((x, y)) = self.pointer.at else {
-            return Vec::new();
+    /// What the elements the pointer has come into do, after `left` (or `rest`), as two kinds,
+    /// never one inferred from the other:
+    /// - presence (`El::on_hover`, a card held open while the pointer is on it): every element
+    ///   its place came into, its parents too (as the web's `mouseenter`, the twin of `left`),
+    ///   whether the pointer moved or the element came under it (a panel opened under it);
+    /// - selection (`El::on_pointed`, a row the keys move in): only when the pointer itself
+    ///   moved, every element its place is in that was not told yet; one it came into without
+    ///   moving is told at its next move.
+    ///
+    /// Asking only the element the pointer is over, a card whose own child was under the
+    /// pointer (a slider) never heard the pointer arrive.
+    pub fn arrived(&mut self) -> Vec<Handler<S>> {
+        let p = &mut self.pointer;
+        let came: Vec<Id> = p
+            .inside
+            .iter()
+            .filter(|id| !p.was_inside.contains(id))
+            .copied()
+            .collect();
+        // Told once per coming in (a second call for the same event tells nothing again).
+        p.was_inside.clone_from(&p.inside);
+        let pointed: Vec<Id> = if std::mem::take(&mut p.moved) {
+            let new: Vec<Id> = p
+                .inside
+                .iter()
+                .filter(|id| !p.told.contains(id))
+                .copied()
+                .collect();
+            p.told.extend(&new);
+            new
+        } else {
+            Vec::new()
         };
-        let from = self.pointer.came_from;
-        self.targets
+        let presence = self
+            .targets
             .iter()
-            .filter(|t| {
-                t.rect.contains(x, y) && !from.is_some_and(|(fx, fy)| t.rect.contains(fx, fy))
-            })
-            .filter_map(|t| t.hover.clone())
-            .collect()
-    }
-
-    /// What the element the pointer is over does when the pointer arrives (`El::on_hover`):
-    /// asked after `pointer_move` says what it is over changed.
-    pub fn hover_handler(&self) -> Option<Handler<S>> {
-        let over = self.pointer.hovered?;
-        self.targets
+            .filter(|t| came.contains(&t.id))
+            .filter_map(|t| t.hover.clone());
+        let selection = self
+            .targets
             .iter()
-            .find(|t| t.id == over)
-            .and_then(|t| t.hover.clone())
-    }
-
-    /// After a commit: what the pointer rests on now, if the view moved under it (a list
-    /// scrolled under a still pointer marks the row now there, as iced's `on_enter` did). The
-    /// handler of the element newly under it, if it has one.
-    pub fn rehover(&mut self) -> Option<Handler<S>> {
-        let (x, y) = self.pointer.at?;
-        let now = self.hit(x, y);
-        if !self.hover(now) {
-            return None;
-        }
-        self.hover_handler()
+            .filter(|t| pointed.contains(&t.id))
+            .filter_map(|t| t.pointed.clone());
+        presence.chain(selection).collect()
     }
 
     /// The pointer left the surface. True when something was hovered or held.
@@ -252,8 +270,6 @@ impl<S> Ui<S> {
                 gone: None,
             })
             .next();
-        self.pointer.pressed_at = (x, y);
-        self.pointer.press_serial += 1;
         self.pointer.pressed.is_some()
     }
 
@@ -263,8 +279,8 @@ impl<S> Ui<S> {
     /// commit again.
     pub fn button_up(&mut self, x: f32, y: f32) -> Option<(Handler<S>, Rect)> {
         self.typing.selecting = false;
-        // A swipe let go: past its threshold it flies out and its handler runs; short of it, it
-        // springs back. Either way no tap.
+        // A swipe let go: past its threshold it is put off its side and its handler runs; short
+        // of it, it is back at its place. Either way no tap.
         if let Some(s) = self
             .pointer
             .swipe
@@ -298,8 +314,7 @@ impl<S> Ui<S> {
     }
 
     /// While the button is held on an element that follows drags (`El::on_drag`): its handler
-    /// and how far along its width (`x`) is, 0 to 1. Call on the press and on every move. A
-    /// drag is the hand moving things directly: what glides follows it at once (`set_direct`).
+    /// and how far along its width (`x`) is, 0 to 1. Call on the press and on every move.
     pub fn drag(&mut self, x: f32, y: f32) -> Option<(ScrollHandler<S>, f32, Rect)> {
         let held = self.pointer.pressed?;
         let t = self.targets.iter().find(|t| t.id == held)?;
@@ -310,13 +325,22 @@ impl<S> Ui<S> {
             (x, t.rect.x, t.rect.w)
         };
         let rect = t.rect;
-        self.scroll.direct = true;
         let f = if len > 0.0 {
             ((at - from) / len).clamp(0.0, 1.0)
         } else {
             0.0
         };
         Some((h, f, rect))
+    }
+
+    /// While the button is held on an element that is carried (`El::on_carry`): its handler and
+    /// where (`x`, `y`) is from the element's top-left corner. Call on the press and on every
+    /// move.
+    pub fn carry(&self, x: f32, y: f32) -> Option<(CarryHandler<S>, f32, f32)> {
+        let held = self.pointer.pressed?;
+        let t = self.targets.iter().find(|t| t.id == held)?;
+        let h = t.carry.clone()?;
+        Some((h, x - t.rect.x, y - t.rect.y))
     }
 
     /// The drag's end handler, if the held element follows drags and has one: call before
@@ -416,14 +440,11 @@ impl<S> Ui<S> {
         self.pointer.hover_line.contains(&id)
     }
 
-    /// How element `id` is being swiped, if it is.
-    pub(crate) fn swiped(&self, id: Id) -> Option<Swiped> {
+    /// How far element `id` is moved sideways by a swipe, when it moves itself (not the
+    /// surface's card: `swipe_moves_surface`).
+    pub(crate) fn swipe_dx(&self, id: Id) -> Option<f32> {
         let s = self.pointer.swipe.as_ref().filter(|s| s.id == id)?;
-        Some(Swiped {
-            dx: (!self.pointer.swipe_moves_surface).then(|| s.gone.unwrap_or(s.dx)),
-            follows: s.moving && s.gone.is_none(),
-            moved: s.moving || s.gone.is_some(),
-        })
+        (!self.pointer.swipe_moves_surface).then(|| s.gone.unwrap_or(s.dx))
     }
 }
 
@@ -459,7 +480,7 @@ mod swipe_tests {
         ui.button_down(100.0, 30.0);
         assert!(!ui.swipe_move(104.0), "within the slop");
         assert_eq!(up(&mut ui, 104.0), 1);
-        // Moved a little sideways and let go: no tap, it springs back.
+        // Moved a little sideways and let go: no tap, it is back at its place.
         ui.button_down(100.0, 30.0);
         assert!(ui.swipe_move(150.0));
         assert!(ui.swiping());
@@ -469,6 +490,68 @@ mod swipe_tests {
         ui.button_down(100.0, 30.0);
         assert!(ui.swipe_move(220.0));
         assert_eq!(up(&mut ui, 220.0), 2);
+    }
+}
+
+#[cfg(test)]
+mod still_tests {
+    use crate::Ui;
+    use crate::{col, el};
+
+    /// Two rows, each telling its number when the pointer moves onto it (`on_pointed`), in a
+    /// card counting the pointer coming onto it (`on_hover`, presence). Neither the pointer's
+    /// arrival nor a view drawn again under it (the rows trading places) tells a row; the
+    /// pointer's own next move tells the row now under it (row C2: Ctrl+X acted on the row
+    /// under a resting pointer, not on the keys' row). The card hears the pointer on arrival.
+    #[test]
+    fn only_the_pointers_own_motion_tells_a_row() {
+        #[derive(Default)]
+        struct Told {
+            row: u32,
+            card: u32,
+        }
+        let rows = |top: &'static str, under: &'static str| {
+            let row = |key: &'static str| {
+                let n = if key == "a" { 1 } else { 2 };
+                el().key(key)
+                    .size(100.0, 20.0)
+                    .on_pointed(move |s: &mut Told| s.row = n)
+            };
+            col()
+                .key("card")
+                .on_hover(|s: &mut Told| s.card += 1)
+                .child(row(top))
+                .child(row(under))
+        };
+        let mut ui: Ui<Told> = Ui::new();
+        let mut told = Told::default();
+        let at = |ui: &mut Ui<Told>, x: f32, told: &mut Told| {
+            let _ = ui.left(Some((x, 5.0)));
+            let _ = ui.pointer_move(x, 5.0);
+            for h in ui.arrived() {
+                h(told);
+            }
+        };
+        let _ = ui.commit(&rows("a", "b"), 100.0, 40.0);
+        at(&mut ui, 10.0, &mut told);
+        assert_eq!(
+            (told.row, told.card),
+            (0, 1),
+            "arrived still: the card only"
+        );
+        at(&mut ui, 11.0, &mut told);
+        assert_eq!((told.row, told.card), (1, 1), "moved onto a");
+        // Drawn again with b where a was, the pointer still.
+        let _ = ui.commit(&rows("b", "a"), 100.0, 40.0);
+        let _ = ui.pointer_move(11.0, 5.0);
+        for h in ui.rest() {
+            h(&mut told);
+        }
+        at(&mut ui, 11.0, &mut told);
+        assert_eq!(told.row, 1, "a still pointer tells b nothing");
+        at(&mut ui, 12.0, &mut told);
+        assert_eq!(told.row, 2, "its next move tells b");
+        assert_eq!(told.card, 1, "the card was told once");
     }
 }
 

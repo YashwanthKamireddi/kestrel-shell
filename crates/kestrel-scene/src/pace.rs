@@ -1,16 +1,17 @@
 //! When a frame drawn now will be on screen, from the compositor's frame callbacks alone.
 //!
-//! Animations are stepped to the time their frame is shown, not to the moment the render thread
-//! woke: Android's Choreographer hands every frame its vsync time
+//! Drivers (values following a live source, the visualiser's bars) are stepped to the time their
+//! frame is shown, not to the moment the render thread woke: Android's Choreographer hands every frame its vsync time
 //! (`FrameCallback.doFrame(frameTimeNanos)`), Mutter's frame clock updates for
 //! `next_presentation_time_us` (`clutter-frame-clock.c`), KWin predicts
 //! `nextPresentationTimestamp` (`renderloop.cpp`). Those read the real presentation times
-//! (`wp_presentation` feedback, DRM page flips); kestrel's runtime does not bind
-//! `wp_presentation` yet, so this predicts from what it has: a frame callback says the
-//! compositor is starting a frame, and what is committed in answer to it is shown one refresh
-//! later. The refresh is learned from the callbacks' own spacing while frames run back to back.
-//! Predicted times are kept on that refresh's grid, so the steps the animations take are whole
-//! refreshes (1, or 2 after a missed frame), not the wake-up's jitter.
+//! (`wp_presentation` feedback, DRM page flips). The render threads' surfaces predict from
+//! their frame callbacks alone (the live wallpaper paces by `wp_presentation` feedback,
+//! `scene::wayland` binds it): a frame callback says the compositor is starting a frame, and
+//! what is committed in answer to it is shown one refresh later. The refresh is learned from the
+//! callbacks' own spacing while frames run back to back. Predicted times are kept on that
+//! refresh's grid, so the steps the drivers take are whole refreshes (1, or 2 after a missed
+//! frame), not the wake-up's jitter.
 
 use std::time::{Duration, Instant};
 
@@ -114,7 +115,7 @@ impl Pacer {
             }
             _ => ahead,
         };
-        // Never back in time (an animation stepped backwards would jump).
+        // Never back in time (a driver stepped backwards would jump).
         let at = self.last.map_or(at, |l| at.max(l));
         self.last = Some(at);
         at

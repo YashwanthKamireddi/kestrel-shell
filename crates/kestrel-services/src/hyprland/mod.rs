@@ -1,7 +1,7 @@
 //! Hyprland, through its two IPC sockets: events arrive on `.socket2.sock`; state is read and
 //! commands are sent on `.socket.sock`. No `hyprctl` processes.
 
-use futures::{SinkExt, Stream};
+use futures::{FutureExt, SinkExt, Stream};
 use serde::Deserialize;
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -9,6 +9,7 @@ use tokio::net::UnixStream;
 
 mod binds;
 mod requests;
+pub mod version;
 pub use binds::*;
 pub use requests::*;
 
@@ -39,13 +40,16 @@ pub struct Window {
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    /// Its monitor's logical size.
-    pub screen: (f32, f32),
     pub floating: bool,
     /// Pinned: shown on every workspace, over the others.
     pub pinned: bool,
     /// 0 normal, 1 maximized, 2 fullscreen (it covers the others on its workspace).
     pub fullscreen: u8,
+    /// Its process (0: not known): which window a process runs in (an agent's terminal).
+    pub pid: u32,
+    /// It keeps the screen on (a Wayland idle inhibitor, or Hyprland's `idle_inhibit` rule):
+    /// Caffeine's page says so.
+    pub inhibiting_idle: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -59,6 +63,9 @@ pub struct State {
     pub window_class: String,
     /// The focused window's address ("0x…"), to send it something directly.
     pub window_address: String,
+    /// Windows by recent use, the most recent first, counted only after a dwell (the app keeps
+    /// it: `App::note_focus`); empty until known, then Hyprland's own focus order stands in.
+    pub recent: Vec<String>,
     /// The focused monitor shows a fullscreen window.
     pub fullscreen: Vec<String>,
     /// The screen is being recorded or shared (a capture that has lasted over a second, so a
@@ -66,6 +73,9 @@ pub struct State {
     pub screencast: bool,
     /// A monitor shows a copy of another (a mirror: a projector, a shared screen).
     pub mirrored: bool,
+    /// How many monitors are plugged in, on or off (a laptop's panel turned off while a
+    /// monitor is in counts): two or more and the Desk offers Present.
+    pub connected: usize,
     /// The file a running wf-recorder is writing (shown when it stops).
     pub recording: Option<String>,
     /// When that recorder started (its process's start), for the bar's timer.
@@ -88,9 +98,35 @@ pub struct State {
     /// The special workspace (the scratchpad: "special:special") shown over each monitor's
     /// own, by monitor name; only monitors showing one.
     pub special: Vec<(String, String)>,
+    /// Windows asking for attention ("0x…" addresses: Hyprland's `urgent` event, a chat that
+    /// got a message, a build that finished) until they are focused or closed. Hyprland's
+    /// window list does not say it; only the event does.
+    pub urgent: Vec<String>,
+    /// The monitors whose screen is turned off (DPMS), by name: nothing on them is shown, so
+    /// nothing drawn there reaches the screen (its presentation feedback waits for the next
+    /// page flip) until they are turned on.
+    pub screens_off: Vec<String>,
+    /// The key-binding mode (Hyprland's submap) in force, empty in the normal one: while one
+    /// is, the keys do what that mode says (a virtual machine's pass-through takes every
+    /// key), so the shell says so (ROADMAP-v4 U7). From the `submap` event.
+    pub submap: String,
+    /// The keys that leave that mode, as readable names ("Super", "Alt", "F1"): its bind that
+    /// resets it, else its only bind; empty when that cannot be told.
+    pub submap_exit: Vec<String>,
+    /// What Hyprland found wrong in its configuration at its last load (`j/configerrors`, one
+    /// line each, as it says them); empty when nothing. Read when Hyprland starts being
+    /// followed and after every `configreloaded` (a file kestrel wrote, an edit by hand).
+    pub config_errors: Vec<String>,
 }
 
 impl State {
+    /// Whether a window on workspace `id` asks for attention.
+    pub fn urgent_on(&self, id: i32) -> bool {
+        self.windows
+            .iter()
+            .any(|w| w.workspace == id && self.urgent.contains(&w.address))
+    }
+
     pub fn active_on(&self, monitor: &str) -> Option<i32> {
         self.active
             .iter()
@@ -112,12 +148,34 @@ struct JWorkspace {
     windows: u32,
 }
 
+/// A workspace as Hyprland 0.57 writes one (`CCommandFormatter`, src/ipc/s1/Commands.cpp):
+/// `address` is how it is reached ("3", a named one's own name, "special:special"); `type`
+/// says "normal" or "special"; `id` is there only for a numbered workspace (named and special
+/// ones have none since 0.57, where they had negative ids before), so it reads 0 for them.
+/// Everything has a default: a monitor switching on or off says `{}`.
 #[derive(Deserialize, Default)]
 struct JRef {
     #[serde(default)]
     id: i32,
     #[serde(default)]
-    name: String,
+    address: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+}
+
+impl JRef {
+    /// A special workspace (the scratchpad), by the type Hyprland gives it, not by its name
+    /// (a workspace may be named "specials").
+    fn special(&self) -> bool {
+        self.kind == "special"
+    }
+
+    /// A window there is listed: on a numbered workspace (the only kind the bar, the overview
+    /// and the window lists know; a named one, `workspace name:music`, has no number and is
+    /// left out with its windows), or on a special one (`Window::special`).
+    fn lists_windows(&self) -> bool {
+        self.id > 0 || self.special()
+    }
 }
 
 #[derive(Deserialize)]
@@ -131,6 +189,13 @@ struct JMonitor {
     /// The special workspace shown over it (the scratchpad), no name when none.
     #[serde(rename = "specialWorkspace", default)]
     special: JRef,
+    /// Its screen is on (false: turned off, DPMS).
+    #[serde(rename = "dpmsStatus", default = "on")]
+    dpms: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 #[derive(Deserialize, Default)]
@@ -157,14 +222,8 @@ struct JMonitorId {
     x: f32,
     #[serde(default)]
     y: f32,
-    #[serde(default)]
-    width: f32,
-    #[serde(default)]
-    height: f32,
     #[serde(default = "one")]
     scale: f32,
-    #[serde(default)]
-    transform: i32,
     #[serde(default)]
     disabled: bool,
     /// The monitor it shows a copy of (Hyprland's id, or "none").
@@ -176,11 +235,6 @@ impl JMonitorId {
     fn mirrors(&self) -> bool {
         !self.mirror_of.is_empty() && self.mirror_of != "none"
     }
-}
-
-/// A special workspace's name ("special:special", the scratchpad).
-fn is_special(name: &str) -> bool {
-    name.starts_with("special")
 }
 
 fn one() -> f32 {
@@ -206,10 +260,14 @@ struct JClient {
     floating: bool,
     #[serde(default)]
     pinned: bool,
+    #[serde(rename = "inhibitingIdle", default)]
+    inhibiting_idle: bool,
     #[serde(default)]
     fullscreen: u8,
     #[serde(default)]
     monitor: i32,
+    #[serde(default)]
+    pid: i64,
 }
 
 /// A fresh snapshot (window positions change without an event, e.g. on resize).
@@ -233,6 +291,21 @@ fn layer_names(raw: &str) -> Vec<String> {
     names
 }
 
+/// What Hyprland found wrong in its configuration (`j/configerrors`: a list of lines, `[""]`
+/// when nothing); nothing when it cannot be asked.
+async fn config_errors() -> Vec<String> {
+    let Ok(raw) = request("j/configerrors").await else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(raw.trim()).unwrap_or_default()
+}
+
+/// The key-binding mode in force (`j/submap`: "default" in the normal one), if Hyprland says.
+async fn current_submap() -> Option<String> {
+    let raw = request("j/submap").await.ok()?;
+    serde_json::from_str::<String>(raw.trim()).ok()
+}
+
 /// Hyprland's state read now through its request socket. What only the event socket knows
 /// (a recorder, the screen being shared, the last capture, the keyboard layout) is not in it:
 /// a holder of a fuller state keeps those (`State::with_events_of`).
@@ -253,6 +326,9 @@ impl State {
         self.recording_since = known.recording_since;
         self.captured_at = known.captured_at;
         self.layout.clone_from(&known.layout);
+        self.submap.clone_from(&known.submap);
+        self.submap_exit.clone_from(&known.submap_exit);
+        self.config_errors.clone_from(&known.config_errors);
         self
     }
 }
@@ -268,9 +344,12 @@ async fn read_state() -> anyhow::Result<State> {
         request("j/activewindow"),
         request("j/layers"),
     );
-    let layers = layers_raw.ok().map(|r| layer_names(&r)).unwrap_or_default();
+    // Every part read or the read fails, saying which: a part that failed to parse made every
+    // window (or the layers, or the focused window) vanish for that read (QA 2026-12-05).
+    let layers = layer_names(&layers_raw?);
     let ws: Vec<JWorkspace> = serde_json::from_str(&ws_raw?)?;
-    let clients: Vec<JClient> = serde_json::from_str(&clients_raw?).unwrap_or_default();
+    let clients: Vec<JClient> =
+        serde_json::from_str(&clients_raw?).map_err(|e| anyhow::anyhow!("j/clients: {e}"))?;
     // Per workspace: the class of the window focused most recently (lowest history id).
     let app_on = |id: i32| {
         clients
@@ -283,6 +362,7 @@ async fn read_state() -> anyhow::Result<State> {
     let mons_raw = mons_raw?;
     let all: Vec<JMonitorId> = serde_json::from_str(&mons_raw)?;
     let mirrored = all.iter().any(|m| !m.disabled && m.mirrors());
+    let connected = all.len();
     // The monitors with a picture of their own (the same entries, in the same order).
     let own = |m: &JMonitorId| !m.disabled && !m.mirrors();
     let mons: Vec<JMonitor> = serde_json::from_str::<Vec<JMonitor>>(&mons_raw)?
@@ -292,7 +372,8 @@ async fn read_state() -> anyhow::Result<State> {
         .map(|(j, _)| j)
         .collect();
     let mon_ids: Vec<JMonitorId> = all.into_iter().filter(own).collect();
-    let win: JWindow = serde_json::from_str(&win_raw?).unwrap_or_default();
+    let win: JWindow =
+        serde_json::from_str(&win_raw?).map_err(|e| anyhow::anyhow!("j/activewindow: {e}"))?;
     let mut workspaces: Vec<Workspace> = ws
         .into_iter()
         .filter(|w| w.id > 0)
@@ -318,27 +399,21 @@ async fn read_state() -> anyhow::Result<State> {
     };
     let mut windows: Vec<Window> = clients
         .iter()
-        // Special workspaces' windows too (the scratchpad: a name, no id).
-        .filter(|c| c.workspace.id > 0 || is_special(&c.workspace.name))
+        // Special workspaces' windows too (the scratchpad: an address, no number).
+        .filter(|c| c.workspace.lists_windows())
         .map(|c| {
-            // Logical monitor box (rotated monitors swap width and height).
-            let m = mon_ids.iter().find(|m| m.id == c.monitor);
-            let (mx, my, mw, mh) = m.map_or((0.0, 0.0, 1920.0, 1080.0), |m| {
-                let s = if m.scale > 0.0 { m.scale } else { 1.0 };
-                let (w, h) = if m.transform % 2 == 1 {
-                    (m.height, m.width)
-                } else {
-                    (m.width, m.height)
-                };
-                (m.x, m.y, w / s, h / s)
-            });
+            // Its monitor's corner in the layout.
+            let (mx, my) = mon_ids
+                .iter()
+                .find(|m| m.id == c.monitor)
+                .map_or((0.0, 0.0), |m| (m.x, m.y));
             Window {
                 address: c.address.clone(),
                 class: c.class.clone(),
                 title: c.title.clone(),
                 workspace: c.workspace.id.max(0),
-                special: if is_special(&c.workspace.name) {
-                    c.workspace.name.clone()
+                special: if c.workspace.special() {
+                    c.workspace.address.clone()
                 } else {
                     String::new()
                 },
@@ -347,15 +422,18 @@ async fn read_state() -> anyhow::Result<State> {
                 y: c.at.1 - my,
                 w: c.size.0,
                 h: c.size.1,
-                screen: (mw, mh),
                 floating: c.floating,
                 pinned: c.pinned,
                 fullscreen: c.fullscreen,
+                pid: u32::try_from(c.pid).unwrap_or(0),
+                inhibiting_idle: c.inhibiting_idle,
             }
         })
         .collect();
     windows.sort_by_key(|w| (w.workspace, w.focus));
     Ok(State {
+        // From the events (`Extra::decorate`).
+        urgent: Vec::new(),
         workspaces,
         windows,
         active: mons.iter().map(|m| (m.name.clone(), m.active.id)).collect(),
@@ -367,14 +445,19 @@ async fn read_state() -> anyhow::Result<State> {
         window_title: win.title,
         window_class: win.class,
         window_address: win.address,
+        recent: Vec::new(),
         fullscreen,
         screencast: false,
         mirrored,
+        connected,
         recording: None,
         recording_since: None,
         recording_pid: None,
         captured_at: None,
         layout: String::new(),
+        submap: String::new(),
+        submap_exit: Vec::new(),
+        config_errors: Vec::new(),
         layers,
         origins: mon_ids
             .iter()
@@ -386,8 +469,13 @@ async fn read_state() -> anyhow::Result<State> {
             .collect(),
         special: mons
             .iter()
-            .filter(|m| is_special(&m.special.name))
-            .map(|m| (m.name.clone(), m.special.name.clone()))
+            .filter(|m| m.special.special())
+            .map(|m| (m.name.clone(), m.special.address.clone()))
+            .collect(),
+        screens_off: mons
+            .iter()
+            .filter(|m| !m.dpms)
+            .map(|m| m.name.clone())
             .collect(),
     })
 }
@@ -454,6 +542,10 @@ fn relevant(event: &str) -> bool {
             // A monitor rule applied (a mirror set or ended from the config).
             | "configreloaded"
             | "renameworkspace"
+            // A workspace's number changed (Hyprland 0.57's `changeworkspaceid>>OLD,NEW`, PR
+            // #15571): unheard, the bar kept the old number until some other event came
+            // (docs/research/ADVANCED-SHELLS-TECH-2026-12-14.md §4.1).
+            | "changeworkspaceid"
             // The layer list (`State::layers`): what waits for a kestrel panel to be really
             // gone (`App::after_close`: a capture, a window focused from a panel) was read once
             // right after the close and, if that was too early, never again until some other
@@ -474,16 +566,33 @@ pub(crate) struct Extra {
     pub(crate) recorder: Option<Recorder>,
     pub(crate) captured: Option<std::time::SystemTime>,
     pub(crate) layout: String,
+    /// `State::urgent`, as the events said.
+    pub(crate) urgent: Vec<String>,
+    /// `State::submap` and `State::submap_exit`.
+    pub(crate) submap: String,
+    pub(crate) submap_exit: Vec<String>,
+    /// `State::config_errors`.
+    pub(crate) config_errors: Vec<String>,
 }
 
 impl Extra {
     fn decorate(&self, mut s: State) -> State {
+        // Only windows still there (a closed one says nothing more).
+        s.urgent = self
+            .urgent
+            .iter()
+            .filter(|a| s.windows.iter().any(|w| &w.address == *a))
+            .cloned()
+            .collect();
         s.screencast = self.casting;
         s.recording = self.recorder.as_ref().map(|r| r.1.clone());
         s.recording_pid = self.recorder.as_ref().map(|r| r.0);
         s.recording_since = self.recorder.as_ref().and_then(|r| r.2);
         s.captured_at = self.captured;
         s.layout.clone_from(&self.layout);
+        s.submap.clone_from(&self.submap);
+        s.submap_exit.clone_from(&self.submap_exit);
+        s.config_errors.clone_from(&self.config_errors);
         s
     }
 }
@@ -500,6 +609,16 @@ pub(crate) enum Do {
     Read,
     /// Look for a running recorder, then hand it to `Tracker::recorder_found`.
     FindRecorder,
+    /// Read the binds of the mode named, then hand the keys that leave it to
+    /// `Tracker::submap_exit_found`.
+    FindSubmapExit(String),
+    /// Read what Hyprland found wrong in its configuration, then hand it to
+    /// `Tracker::config_errors_found`.
+    FindConfigErrors,
+    /// Set kestrel's layer rules again (`keep_layer_rules`): a reload dropped them.
+    KeepLayerRules,
+    /// Read the main keyboard's layout, then hand it to `Tracker::layout_found`.
+    FindLayout,
 }
 
 /// The event socket's logic, with no IO and no clock of its own (sans-IO, ROADMAP-v3 phase 2):
@@ -542,6 +661,10 @@ impl Tracker {
                 recorder,
                 captured: None,
                 layout,
+                urgent: Vec::new(),
+                submap: String::new(),
+                submap_exit: Vec::new(),
+                config_errors: Vec::new(),
             },
             ..Tracker::default()
         }
@@ -596,6 +719,18 @@ impl Tracker {
         vec![Do::Send(Box::new(s))]
     }
 
+    /// The main keyboard's layout as read (None: the read failed, nothing is known anew).
+    pub(crate) fn layout_found(&mut self, layout: Option<String>) -> Vec<Do> {
+        match layout.filter(|l| !l.is_empty() && *l != self.extra.layout) {
+            Some(l) => {
+                log::debug!("keyboard layout: {l:?} (was {:?})", self.extra.layout);
+                self.extra.layout = l;
+                vec![Do::Read]
+            }
+            None => Vec::new(),
+        }
+    }
+
     /// The recorder's process ended.
     pub(crate) fn recorder_ended(&mut self) -> Vec<Do> {
         self.extra.recorder = None;
@@ -618,7 +753,10 @@ impl Tracker {
         // A line without ">>" is a name with no data.
         let (name, data) = line.split_once(">>").unwrap_or((line, ""));
         match name {
-            // "activelayout>>KEYBOARD,LAYOUT": every keyboard says it; only a new name is news.
+            // "activelayout>>KEYBOARD,LAYOUT": every keyboard says it, each its own (a keyboard
+            // plugged in, or the AirPods' media keys connecting, says the first layout while
+            // the one typed with is on another). A new name is a reason to read the main
+            // keyboard's, which is the layout (as the lock keys are read, `locks`).
             "activelayout" => {
                 let (kb, layout) = data.split_once(',').unwrap_or_default();
                 let layout = layout.trim();
@@ -629,9 +767,7 @@ impl Tracker {
                 {
                     return Vec::new();
                 }
-                log::debug!("activelayout: {layout:?} (was {:?})", self.extra.layout);
-                self.extra.layout = layout.to_string();
-                vec![Do::Read]
+                vec![Do::FindLayout]
             }
             "screencast" => {
                 let on = data.starts_with('1');
@@ -658,11 +794,86 @@ impl Tracker {
                 }
                 Vec::new()
             }
+            // "fullscreen>>1|0": the focused screen's active window went fullscreen or came
+            // back. Said at once from the event (the read after it took tens of milliseconds:
+            // the pop-up stayed in its fullscreen card over the bar that had come back, a
+            // recording 2026-12-05), then read whole as any change.
+            "fullscreen" => {
+                self.dirty.get_or_insert(now + BURST);
+                let Some(st) = self.last.as_mut() else {
+                    return Vec::new();
+                };
+                // Only an end is said early: "1" is said for a maximize too, which is not a
+                // fullscreen (`State::fullscreen`); the read tells those apart.
+                let mon = st.focused_monitor.clone();
+                if data.trim() != "0" || !st.fullscreen.contains(&mon) {
+                    return Vec::new();
+                }
+                st.fullscreen.retain(|m| *m != mon);
+                vec![Do::Send(Box::new(st.clone()))]
+            }
+            // "submap>>NAME": the key-binding mode entered ("" or "default": back to the
+            // normal one). Said at once; the keys that leave it are read after.
+            "submap" => {
+                let name = match data.trim() {
+                    "default" => "",
+                    n => n,
+                };
+                if name == self.extra.submap {
+                    return Vec::new();
+                }
+                self.extra.submap = name.to_string();
+                self.extra.submap_exit.clear();
+                let mut out = match self.last.as_mut() {
+                    Some(st) => {
+                        st.submap = name.to_string();
+                        st.submap_exit.clear();
+                        vec![Do::Send(Box::new(st.clone()))]
+                    }
+                    None => vec![Do::Read],
+                };
+                if !name.is_empty() {
+                    out.push(Do::FindSubmapExit(name.to_string()));
+                }
+                out
+            }
+            // "urgent>>ADDRESS" (no "0x"): marked until the window is focused or closed.
+            "urgent" => {
+                let address = format!("0x{}", data.trim());
+                if self.extra.urgent.contains(&address) {
+                    return Vec::new();
+                }
+                self.extra.urgent.push(address.clone());
+                match self.last.as_mut() {
+                    Some(st) if st.windows.iter().any(|w| w.address == address) => {
+                        st.urgent.push(address);
+                        vec![Do::Send(Box::new(st.clone()))]
+                    }
+                    _ => {
+                        self.dirty.get_or_insert(now + BURST);
+                        Vec::new()
+                    }
+                }
+            }
             _ => {
                 let mut out = Vec::new();
-                if name == "workspacev2"
-                    && let Some(st) = self.last.as_mut()
-                    && switched(st, data)
+                // Focused: it has the attention it asked for.
+                if name == "activewindowv2" {
+                    let address = format!("0x{}", data.trim());
+                    self.extra.urgent.retain(|a| *a != address);
+                    if let Some(st) = self.last.as_mut() {
+                        st.urgent.retain(|a| *a != address);
+                    }
+                }
+                // The focus and the workspace are put in the last state as they come (`quick`);
+                // a switch is said at once, carrying the focus that came with it. Hyprland says
+                // the window focused just before the workspace (0.1 ms apart, 7 ms for a window
+                // focused on another workspace): said only from the read, the focus reached the
+                // bar a frame after the workspace (the island's Back went, then the middle
+                // moved, at every switch).
+                if let Some(st) = self.last.as_mut()
+                    && quick(st, name, data)
+                    && name == "workspacev2"
                 {
                     out.push(Do::Send(Box::new(st.clone())));
                 }
@@ -681,8 +892,51 @@ impl Tracker {
                 if relevant(name) {
                     self.dirty.get_or_insert(now + BURST);
                 }
+                // The configuration loaded again: what it found wrong is read again, and the
+                // rules it dropped set again.
+                if name == "configreloaded" {
+                    out.push(Do::FindConfigErrors);
+                    out.push(Do::KeepLayerRules);
+                }
                 out
             }
+        }
+    }
+
+    /// What Hyprland found wrong in its configuration (after `Do::FindConfigErrors`; its
+    /// empty lines dropped): sent with the state when it changed.
+    pub(crate) fn config_errors_found(&mut self, errors: Vec<String>) -> Vec<Do> {
+        let errors: Vec<String> = errors
+            .into_iter()
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+            .collect();
+        if errors == self.extra.config_errors {
+            return Vec::new();
+        }
+        self.extra.config_errors.clone_from(&errors);
+        match self.last.as_mut() {
+            Some(st) => {
+                st.config_errors = errors;
+                vec![Do::Send(Box::new(st.clone()))]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// The keys that leave mode `name` (after `Do::FindSubmapExit`), if it is still the one in
+    /// force: sent with the state.
+    pub(crate) fn submap_exit_found(&mut self, name: &str, keys: Vec<String>) -> Vec<Do> {
+        if self.extra.submap != name || keys.is_empty() {
+            return Vec::new();
+        }
+        self.extra.submap_exit.clone_from(&keys);
+        match self.last.as_mut() {
+            Some(st) => {
+                st.submap_exit = keys;
+                vec![Do::Send(Box::new(st.clone()))]
+            }
+            None => Vec::new(),
         }
     }
 
@@ -715,11 +969,6 @@ impl Tracker {
     }
 }
 
-/// A workspace switch ("workspacev2>>ID,NAME") applied to the last state sent: the monitor
-/// that holds workspace ID shows it and has the focus (a workspace not known yet is new, made
-/// on the focused monitor, as Hyprland makes it). It was always put on the focused monitor, so
-/// switching to a workspace on the other screen showed it on both bars until the read (found by
-/// the simulation, `sim::hyprland`). False when the event says no workspace.
 /// `windowtitlev2`'s "ADDRESS,TITLE" (the address without its "0x") put in `last`; false when
 /// the window is not in it.
 fn retitled(last: &mut State, data: &str) -> bool {
@@ -737,8 +986,70 @@ fn retitled(last: &mut State, data: &str) -> bool {
     true
 }
 
+/// An event that says all there is to it put in `last`: a workspace switch (`switched`) or the
+/// focus (`focused`). False when it is neither, or `last` cannot take it.
+fn quick(last: &mut State, name: &str, data: &str) -> bool {
+    match name {
+        "workspacev2" => switched(last, data),
+        "activewindowv2" => focused(last, data),
+        _ => false,
+    }
+}
+
+/// `activewindowv2>>ADDRESS` (without its "0x"; empty: no window has the focus) put in `last`
+/// as a read would say it: the focused window, its class and title, the focus history (the
+/// window first, as Hyprland's `focusHistoryID`) and its workspace's app. False when the window
+/// is not in it (one just opened: the read says).
+fn focused(last: &mut State, data: &str) -> bool {
+    let data = data.trim();
+    if data.is_empty() {
+        last.window_address.clear();
+        last.window_class.clear();
+        last.window_title.clear();
+        return true;
+    }
+    let address = format!("0x{data}");
+    let Some(w) = last.windows.iter().find(|w| w.address == address) else {
+        return false;
+    };
+    let (class, title, ws, was) = (w.class.clone(), w.title.clone(), w.workspace, w.focus);
+    for w in &mut last.windows {
+        if w.address == address {
+            w.focus = 0;
+        } else if w.focus < was {
+            w.focus += 1;
+        }
+    }
+    last.windows.sort_by_key(|w| (w.workspace, w.focus));
+    if !class.is_empty()
+        && let Some(on) = last.workspaces.iter_mut().find(|o| o.id == ws)
+    {
+        on.app.clone_from(&class);
+    }
+    last.window_address = address;
+    last.window_class = class;
+    last.window_title = title;
+    true
+}
+
+/// A workspace switch ("workspacev2>>ID,NAME") applied to the last state sent: the monitor
+/// that holds workspace ID shows it and has the focus (a workspace not known yet is new, made
+/// on the focused monitor, as Hyprland makes it). It was always put on the focused monitor, so
+/// switching to a workspace on the other screen showed it on both bars until the read (found by
+/// the simulation, `sim::hyprland`). False when the event says no workspace.
+///
+/// Hyprland 0.57 writes the workspace's address there, not a number (`addressableName`,
+/// src/output/Monitor.cpp and src/state/workspace/PlacementController.cpp at v0.57.2): a
+/// numbered one's is its number, a named one's its name, a special one's "special:NAME". Only
+/// a number above 0 is a numbered workspace; a named one called "-5" is not (the read that
+/// follows says where it is).
 fn switched(last: &mut State, data: &str) -> bool {
-    let Some(id) = data.split(',').next().and_then(|i| i.parse::<i32>().ok()) else {
+    let Some(id) = data
+        .split(',')
+        .next()
+        .and_then(|i| i.parse::<i32>().ok())
+        .filter(|id| *id > 0)
+    else {
         return false;
     };
     let mon = last
@@ -753,12 +1064,44 @@ fn switched(last: &mut State, data: &str) -> bool {
     true
 }
 
-/// Does what the tracker asks, until there is nothing left to do now: reads the state (the
-/// socket), looks for a recorder (/proc), sends states.
+/// A state read under way (`read_state`), awaited beside the event socket.
+type Reading = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<State>> + Send>>;
+
+/// A read of the state in flight, and what came meanwhile: the event socket keeps being read
+/// while the state is (five requests and every window's JSON, tens of milliseconds), so a held
+/// workspace key's switches each reach the bar as they happen instead of in clumps after each
+/// read (a fast switch stuttered, audit 2026-12-03).
+#[derive(Default)]
+struct Reads {
+    now: Option<Reading>,
+    /// Asked for again while one was under way: read once more after it.
+    again: bool,
+    /// The switches and focus changes (`quick` events, as name and data) since the read under
+    /// way began: put back on its state, which may predate them.
+    quick: Vec<(String, String)>,
+    /// Reads failed in a row: the next is tried after 1 s, doubling to 30 s.
+    failures: u32,
+}
+
+impl Reads {
+    fn start(&mut self) {
+        if self.now.is_some() {
+            self.again = true;
+        } else {
+            self.now = Some(Box::pin(read_state()));
+            self.quick.clear();
+        }
+    }
+}
+
+/// Does what the tracker asks, until there is nothing left to do now: starts a read of the
+/// state (finished beside the event socket: `Reads`), looks for a recorder (/proc), sends
+/// states.
 async fn perform(
     t: &mut Tracker,
     mut todo: Vec<Do>,
     out: &mut futures::channel::mpsc::Sender<State>,
+    reads: &mut Reads,
 ) {
     while !todo.is_empty() {
         let mut next = Vec::new();
@@ -767,15 +1110,98 @@ async fn perform(
                 Do::Send(s) => {
                     let _ = out.send(*s).await;
                 }
-                Do::Read => match read_state().await {
-                    Ok(s) => next.extend(t.read(s)),
-                    Err(e) => log::warn!("hyprland state: {e}"),
-                },
+                Do::Read => reads.start(),
                 Do::FindRecorder => next.extend(t.recorder_found(find_recorder().await)),
+                Do::FindSubmapExit(name) => {
+                    let keys = binds::submap_exit(&name).await;
+                    next.extend(t.submap_exit_found(&name, keys));
+                }
+                Do::FindConfigErrors => {
+                    let errors = config_errors().await;
+                    next.extend(t.config_errors_found(errors));
+                }
+                Do::KeepLayerRules => keep_layer_rules().await,
+                Do::FindLayout => next.extend(t.layout_found(main_layout().await)),
             }
         }
         todo = next;
     }
+}
+
+/// One line from the event socket handed to the tracker; a switch or a focus change kept to be
+/// put back on the read under way (`Reads::quick`).
+/// Hyprland's events as they come, for the other parts that follow them (`events`): the one
+/// reader of its event socket is this service's; the screens' follower opened a second and
+/// parsed the lines again (STRUCTURE-AUDIT 2026-12-17 B3).
+static EVENTS: std::sync::LazyLock<tokio::sync::broadcast::Sender<std::sync::Arc<str>>> =
+    std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
+
+/// Hyprland's event lines from now on ("monitoraddedv2>>1,DP-1,…"), as this service reads them.
+/// A receiver too slow for a burst misses its oldest lines (`RecvError::Lagged`), never the
+/// service's.
+pub fn events() -> tokio::sync::broadcast::Receiver<std::sync::Arc<str>> {
+    EVENTS.subscribe()
+}
+
+fn heard(t: &mut Tracker, reads: &mut Reads, l: &str) -> Vec<Do> {
+    if EVENTS.receiver_count() > 0 {
+        let _ = EVENTS.send(l.into());
+    }
+    if reads.now.is_some()
+        && let Some((name, data)) = l.split_once(">>")
+        && matches!(name, "workspacev2" | "activewindowv2")
+    {
+        reads.quick.push((name.to_string(), data.to_string()));
+    }
+    t.line(
+        l,
+        std::time::Instant::now(),
+        std::time::SystemTime::now(),
+        crate::previews::own_capture(),
+    )
+}
+
+/// What a burst of lines asks, with only its last state to send: each is the whole state, the
+/// last the newest.
+fn newest_send(todo: Vec<Do>) -> Vec<Do> {
+    let last = todo.iter().rposition(|d| matches!(d, Do::Send(_)));
+    todo.into_iter()
+        .enumerate()
+        .filter(|(i, d)| !matches!(d, Do::Send(_)) || Some(*i) == last)
+        .map(|(_, d)| d)
+        .collect()
+}
+
+/// A finished read handed to the tracker, with the switches that came while it was read put
+/// back on it; another read started if one was asked for meanwhile.
+fn read_done(t: &mut Tracker, reads: &mut Reads, r: anyhow::Result<State>) -> Vec<Do> {
+    reads.now = None;
+    let mut todo = match r {
+        Ok(mut s) => {
+            for (name, data) in reads.quick.drain(..) {
+                quick(&mut s, &name, &data);
+            }
+            t.read(s)
+        }
+        Err(e) => {
+            // Tried again, later each time: dropped, the bar kept a wrong state until some
+            // other event came, minutes on an idle desktop (QA 2026-12-05).
+            reads.failures += 1;
+            let wait = std::time::Duration::from_secs(1 << reads.failures.min(5).saturating_sub(1))
+                .min(std::time::Duration::from_secs(30));
+            log::error!("hyprland state: {e}; read again in {} s", wait.as_secs());
+            reads.now = Some(Box::pin(async move {
+                tokio::time::sleep(wait).await;
+                read_state().await
+            }));
+            return Vec::new();
+        }
+    };
+    reads.failures = 0;
+    if std::mem::take(&mut reads.again) {
+        todo.push(Do::Read);
+    }
+    todo
 }
 
 /// The service's state stream: a snapshot on start and after every change (`Tracker` decides;
@@ -797,14 +1223,32 @@ pub fn stream() -> impl Stream<Item = State> {
                     // The main keyboard's layout now, then each `activelayout`.
                     let layout = main_layout().await.unwrap_or_default();
                     let mut t = Tracker::new(find_recorder().await, layout);
-                    perform(&mut t, vec![Do::Read], &mut out).await;
+                    let mut reads = Reads::default();
+                    perform(&mut t, vec![Do::Read], &mut out, &mut reads).await;
+                    // What the configuration has wrong now, and kestrel's layer rules; both
+                    // again after every reload.
+                    perform(
+                        &mut t,
+                        vec![Do::FindConfigErrors, Do::KeepLayerRules],
+                        &mut out,
+                        &mut reads,
+                    )
+                    .await;
+                    // A mode already in force (the shell restarted inside one): said from the
+                    // start, as its event would have.
+                    if let Some(m) = current_submap().await {
+                        let now = (std::time::Instant::now(), std::time::SystemTime::now());
+                        let todo = t.line(&format!("submap>>{m}"), now.0, now.1, false);
+                        perform(&mut t, todo, &mut out, &mut reads).await;
+                    }
                     let mut lines = BufReader::new(stream).lines();
                     // The recorder's end, as the kernel reports it (its pidfd turns readable).
                     let mut exit_watch: Option<(u32, Exit)> = None;
                     loop {
                         match t.recorder() {
                             Some(pid) if exit_watch.as_ref().map(|w| w.0) != Some(pid) => {
-                                exit_watch = Some((pid, Box::pin(process_exit(pid))));
+                                exit_watch =
+                                    Some((pid, Box::pin(process_exit_logged(pid, "the recorder"))));
                             }
                             None => exit_watch = None,
                             _ => {}
@@ -812,14 +1256,37 @@ pub fn stream() -> impl Stream<Item = State> {
                         let deadline = t.deadline();
                         let todo = tokio::select! {
                             l = lines.next_line() => match l {
-                                Ok(Some(l)) => t.line(
-                                    &l,
-                                    std::time::Instant::now(),
-                                    std::time::SystemTime::now(),
-                                    crate::previews::own_capture(),
-                                ),
+                                Ok(Some(l)) => {
+                                    // Every line already here is heard before anything is
+                                    // sent, and one state goes for them all: sent apart, the
+                                    // events of one switch each became a frame of their own.
+                                    let mut todo = heard(&mut t, &mut reads, &l);
+                                    let mut ended = false;
+                                    loop {
+                                        match lines.next_line().now_or_never() {
+                                            Some(Ok(Some(l))) => {
+                                                todo.extend(heard(&mut t, &mut reads, &l));
+                                            }
+                                            Some(_) => {
+                                                ended = true;
+                                                break;
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                    if ended {
+                                        break;
+                                    }
+                                    newest_send(todo)
+                                }
                                 _ => break,
                             },
+                            r = async {
+                                match reads.now.as_mut() {
+                                    Some(f) => f.await,
+                                    None => std::future::pending().await,
+                                }
+                            } => read_done(&mut t, &mut reads, r),
                             () = async {
                                 match deadline {
                                     Some(d) => tokio::time::sleep_until(d.into()).await,
@@ -837,7 +1304,7 @@ pub fn stream() -> impl Stream<Item = State> {
                                 t.recorder_ended()
                             }
                         };
-                        perform(&mut t, todo, &mut out).await;
+                        perform(&mut t, todo, &mut out, &mut reads).await;
                     }
                 }
                 Err(e) => {
@@ -880,12 +1347,63 @@ mod quick_tests {
     }
 
     #[test]
+    fn a_key_binding_mode_is_said_at_once_and_its_way_out_after() {
+        let now = std::time::Instant::now();
+        let wall = std::time::SystemTime::now();
+        let mut t = Tracker::new(None, String::new());
+        t.last = Some(State::default());
+        let out = t.line("submap>>virtual-machine", now, wall, false);
+        assert!(matches!(&out[..], [Do::Send(s), Do::FindSubmapExit(n)]
+            if s.submap == "virtual-machine" && n == "virtual-machine"));
+        let keys = vec!["Super".to_string(), "Alt".into(), "F1".into()];
+        let out = t.submap_exit_found("virtual-machine", keys.clone());
+        assert!(matches!(&out[..], [Do::Send(s)] if s.submap_exit == keys));
+        // Late: the mode was left before its keys were read.
+        let out = t.line("submap>>", now, wall, false);
+        assert!(
+            matches!(&out[..], [Do::Send(s)] if s.submap.is_empty() && s.submap_exit.is_empty())
+        );
+        assert!(t.submap_exit_found("virtual-machine", keys).is_empty());
+        assert!(
+            t.line("submap>>default", now, wall, false).is_empty(),
+            "already normal"
+        );
+    }
+
+    #[test]
+    fn config_errors_are_read_after_a_reload_and_blank_lines_dropped() {
+        let now = std::time::Instant::now();
+        let wall = std::time::SystemTime::now();
+        let mut t = Tracker::new(None, String::new());
+        t.last = Some(State::default());
+        let reloaded = t.line("configreloaded>>", now, wall, false);
+        assert!(reloaded.contains(&Do::FindConfigErrors));
+        assert!(
+            reloaded.contains(&Do::KeepLayerRules),
+            "the reload dropped kestrel's layer rules"
+        );
+        assert!(
+            t.config_errors_found(vec![String::new()]).is_empty(),
+            "[\"\"] is none"
+        );
+        let e = "Config error in file /h/.config/hypr/hyprland.lua at line 3: oops".to_string();
+        let out = t.config_errors_found(vec![e.clone()]);
+        assert!(matches!(&out[..], [Do::Send(s)] if s.config_errors == [e.clone()]));
+        assert!(
+            t.config_errors_found(vec![e]).is_empty(),
+            "unchanged: nothing sent"
+        );
+    }
+
+    #[test]
     fn a_quick_workspace_switch_keeps_what_only_the_events_know() {
         let ex = Extra {
             casting: true,
             recorder: Some((42, "/tmp/r.mp4".into(), None)),
             captured: Some(std::time::UNIX_EPOCH),
             layout: "English (US)".into(),
+            urgent: Vec::new(),
+            ..Extra::default()
         };
         let read = State {
             active: vec![("eDP-1".into(), 1)],
@@ -902,6 +1420,39 @@ mod quick_tests {
         assert_eq!(last.recording_pid, Some(42));
         assert_eq!(last.captured_at, Some(std::time::UNIX_EPOCH));
         assert!(!switched(&mut last, "special:x"));
+        // Hyprland 0.57: a named workspace's address, even one that reads as a number.
+        assert!(!switched(&mut last, "-5,-5"));
+        assert!(!switched(&mut last, "music,music"));
+    }
+
+    #[test]
+    fn a_window_asking_for_attention_marks_its_workspace_until_focused() {
+        let mut t = Tracker::default();
+        let win = |address: &str, workspace| Window {
+            address: address.into(),
+            workspace,
+            ..Window::default()
+        };
+        t.last = Some(State {
+            windows: vec![win("0xa1", 2), win("0xb2", 3)],
+            ..State::default()
+        });
+        let now = std::time::Instant::now();
+        let wall = std::time::SystemTime::now();
+        let out = t.line("urgent>>a1", now, wall, false);
+        assert!(matches!(out.as_slice(), [Do::Send(s)] if s.urgent_on(2) && !s.urgent_on(3)));
+        // Focused: no longer marked, nor after the next read.
+        t.line("activewindowv2>>a1", now, wall, false);
+        let last = t.last.clone().unwrap();
+        assert!(!last.urgent_on(2));
+        assert!(!t.extra.decorate(last).urgent_on(2));
+        // A window gone says nothing more.
+        t.line("urgent>>b2", now, wall, false);
+        let read = State {
+            windows: vec![win("0xa1", 2)],
+            ..State::default()
+        };
+        assert!(t.extra.decorate(read).urgent.is_empty());
     }
 }
 
@@ -913,6 +1464,24 @@ mod tolerant_tests {
             serde_json::from_str(r#"[{"name":"eDP-1","focused":false,"activeWorkspace":{}}]"#)
                 .unwrap();
         assert_eq!(m[0].active.id, 0);
+        assert!(!m[0].special.special());
+    }
+
+    /// Hyprland 0.57's workspaces as its clients list writes them: a numbered one, a named one
+    /// (no id), the scratchpad (no id, type "special") and a normal one named like it.
+    #[test]
+    fn hyprland_057_workspaces_are_read_by_kind_not_by_name() {
+        let w: Vec<super::JRef> = serde_json::from_str(
+            r#"[{"address":"4","id":4,"type":"normal","name":"4"},
+                {"address":"music","type":"normal","name":"music"},
+                {"address":"special:special","type":"special","name":"special:special"},
+                {"address":"specials","type":"normal","name":"specials"}]"#,
+        )
+        .unwrap();
+        let listed: Vec<bool> = w.iter().map(super::JRef::lists_windows).collect();
+        assert_eq!(listed, [true, false, true, false]);
+        assert_eq!((w[0].id, w[1].id, w[2].id), (4, 0, 0));
+        assert_eq!(w[2].address, "special:special");
     }
 }
 
@@ -989,26 +1558,35 @@ async fn main_layout() -> Option<String> {
 type Exit = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// Resolves when process `pid` ends: its pidfd turns readable then, no polling. Already gone:
-/// at once. Without pidfd (old kernels): a look at /proc once a second.
-async fn process_exit(pid: u32) {
+/// at once. An error when its pidfd can't be had or watched (pidfd is in every kernel since
+/// 5.3): before, a once-a-second look at /proc took over without a word.
+pub(crate) async fn process_exit(pid: u32) -> std::io::Result<()> {
     use std::os::fd::FromRawFd;
     // Safety: pidfd_open takes a pid and flags and returns a new fd or -1.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-    if fd >= 0 {
-        // Safety: a fresh fd that nothing else owns.
-        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
-        // Safety: the fd is owned here and stays open as long as the AsyncFd holds it.
-        if let Ok(a) = unsafe {
-            tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)
-        } {
-            let _ = a.readable().await;
-            return;
-        }
-    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-        return;
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return if e.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(e)
+        };
     }
-    while std::path::Path::new(&format!("/proc/{pid}")).exists() {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    // Safety: a fresh fd that nothing else owns.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+    // Safety: the fd is owned here and stays open as long as the AsyncFd holds it.
+    let a = unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)
+    }?;
+    a.readable().await.map(drop)
+}
+
+/// `process_exit`, for a watcher with nothing else to do on an error: said in the log, and
+/// the end is then not seen (never made up).
+pub(crate) async fn process_exit_logged(pid: u32, what: &str) {
+    if let Err(e) = process_exit(pid).await {
+        log::error!("{what} {pid}: its end can't be watched: {e}");
+        std::future::pending::<()>().await;
     }
 }
 
@@ -1025,14 +1603,24 @@ mod exit_tests {
         let waiter = tokio::spawn(super::process_exit(pid));
         // Reap it once it ends (the pidfd turns readable at exit, before the reap).
         let _ = tokio::task::spawn_blocking(move || c.wait()).await;
-        waiter.await.unwrap();
+        waiter.await.unwrap().unwrap();
         let d = t.elapsed();
         assert!(
             d >= std::time::Duration::from_millis(250) && d < std::time::Duration::from_secs(2)
         );
         // Already gone: at once.
         let t = std::time::Instant::now();
-        super::process_exit(pid).await;
+        super::process_exit(pid).await.unwrap();
         assert!(t.elapsed() < std::time::Duration::from_millis(1100));
+    }
+}
+
+#[cfg(test)]
+mod events {
+    #[test]
+    fn hyprland_057_renumbering_is_heard() {
+        assert!(super::relevant("changeworkspaceid"));
+        assert!(super::relevant("renameworkspace"));
+        assert!(!super::relevant("activelayout"));
     }
 }

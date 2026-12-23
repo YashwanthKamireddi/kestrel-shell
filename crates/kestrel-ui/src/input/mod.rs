@@ -12,6 +12,7 @@ mod scroll;
 mod text;
 
 pub(crate) use focus::Focus;
+pub use focus::find_next;
 pub(crate) use pointer::Pointer;
 pub(crate) use scroll::Scroll;
 pub(crate) use text::Typing;

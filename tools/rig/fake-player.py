@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A stand-in music player for the test rig: publishes one song over MPRIS on the session bus
 it is started on (rig.sh bus python3 fake-player.py ART [TITLE ARTIST]), with artwork, length and a running
-position, and answers play/pause, next, previous, seek and set-position. Makes no sound."""
+position, and answers play/pause, next, previous, seek and set-position (FAKE_SEEK_LAG_MS=N:
+a set-position lands N ms late, as a real player's). Makes no sound."""
 
 import sys
 import time
@@ -40,6 +41,9 @@ XML = """
 
 SONGS = [("Midnight City", "M83"), ("Blinding Lights", "The Weeknd"), ("Cry", "Charlie Puth")]
 LENGTH = 240_000_000  # µs
+
+# FAKE_SEEK_LAG_MS: how late a SetPosition lands (0: at once).
+LAG_MS = int(__import__("os").environ.get("FAKE_SEEK_LAG_MS", "0"))
 
 state = {"song": 0, "playing": True, "pos": 30_000_000, "since": time.monotonic()}
 art = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -118,7 +122,18 @@ def on_call(_c, _sender, _path, _iface, method, params, inv):
     elif method == "Seek":
         set_position(position() + params.unpack()[0])
     elif method == "SetPosition":
-        set_position(params.unpack()[1])
+        to = params.unpack()[1]
+        if LAG_MS:
+            # As a real player (Spotify): the seek lands a moment later, and the position read
+            # in between is still the old one.
+            def land():
+                set_position(to)
+                changed()
+                return False
+
+            GLib.timeout_add(LAG_MS, land)
+        else:
+            set_position(to)
     inv.return_value(None)
     changed()
 

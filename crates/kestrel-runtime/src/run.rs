@@ -70,6 +70,8 @@ pub struct Application<S, M> {
     lock: Option<Box<dyn Fn(LockEvent) -> M>>,
     /// The async runtime's worker threads (`workers`).
     workers: usize,
+    /// Run once on each worker thread (`on_worker_start`).
+    worker_start: Option<fn()>,
 }
 
 /// The async runtime's worker threads unless the app says (`Application::workers`). Its work
@@ -95,6 +97,7 @@ pub fn application<S: 'static, M: Send + 'static>(
         output: None,
         lock: None,
         workers: WORKERS,
+        worker_start: None,
     }
 }
 
@@ -154,6 +157,19 @@ impl<S: 'static, M: Send + 'static> Application<S, M> {
         self
     }
 
+    /// Runs `f` once on each of the async runtime's worker threads, before its first wait,
+    /// and on none of the blocking pool's (the shell raises its workers' priority there: they
+    /// read the IPC socket, Hyprland's events and every bus, the input path; the blocking pool
+    /// decodes and reads files, which can wait). tokio's `on_thread_start` runs on both kinds
+    /// alike; its park hook runs on workers only (the blocking pool's threads wait on a
+    /// condition variable of their own), so `f` runs at a worker's first park: one
+    /// thread-local check per park after that.
+    #[must_use]
+    pub fn on_worker_start(mut self, f: fn()) -> Self {
+        self.worker_start = Some(f);
+        self
+    }
+
     /// Runs until the app asks to exit ([`crate::task::exit`]) or the connection ends.
     ///
     /// # Errors
@@ -196,14 +212,31 @@ impl<S: 'static, M: Send + 'static> Loop<S, M> {
         let mut wl = State::new(
             RegistryState::new(&globals),
             CompositorState::bind(&globals, &qh).map_err(|e| err("wl_compositor", e))?,
-            LayerShell::bind(&globals, &qh).ok(),
-            XdgShell::bind(&globals, &qh).ok(),
+            // Missing, what needs them says so when asked for (a layer or a window refused);
+            // said here too, at once.
+            LayerShell::bind(&globals, &qh)
+                .inspect_err(|e| log::error!("the compositor has no zwlr_layer_shell_v1: {e}"))
+                .ok(),
+            XdgShell::bind(&globals, &qh)
+                .inspect_err(|e| log::error!("the compositor has no xdg_wm_base: {e}"))
+                .ok(),
             SessionLockState::new(&globals, &qh),
             SeatState::new(&globals, &qh),
             OutputState::new(&globals, &qh),
-            CursorShapeManager::bind(&globals, &qh).ok(),
+            // Without it the pointer's image is never set over kestrel's surfaces.
+            CursorShapeManager::bind(&globals, &qh)
+                .inspect_err(|e| {
+                    log::error!("the compositor has no wp_cursor_shape_manager_v1: {e}")
+                })
+                .ok(),
             events.handle(),
         );
+        // Activation tokens for the apps it starts (`crate::activation`); without it they are
+        // started with none, and their windows cannot take the focus by asking.
+        wl.activation = globals
+            .bind(&qh, 1..=1, ())
+            .inspect_err(|e| log::warn!("the compositor has no xdg_activation_v1: {e}"))
+            .ok();
         match smithay_client_toolkit::subcompositor::SubcompositorState::bind(
             wl.compositor.wl_compositor().clone(),
             &globals,
@@ -226,15 +259,36 @@ impl<S: 'static, M: Send + 'static> Loop<S, M> {
             .handle()
             .insert_source(ping_source, |(), (), _| {})
             .map_err(|e| err("ping source", e))?;
+        // Tokens asked for from any thread (`activation::token`), asked of the compositor on
+        // this loop, which owns the connection's state.
+        let (ask, asked) = calloop::channel::channel::<crate::activation::Reply>();
+        let token_qh = qh.clone();
+        events
+            .handle()
+            .insert_source(asked, move |e, (), wl: &mut State| {
+                if let calloop::channel::Event::Msg(reply) = e {
+                    wl.ask_token(&token_qh, reply);
+                }
+            })
+            .map_err(|e| err("activation source", e.error))?;
+        let _ = crate::activation::ASK.set(std::sync::Mutex::new(ask));
         // The one async runtime: tasks, subscriptions and the app's own spawns (its update
         // runs inside it, so `tokio::spawn` works there).
         // Multi-threaded, not `current_thread`: this loop's thread waits on Wayland, not on
         // tokio, so the runtime needs threads of its own to drive its tasks.
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(app.workers)
-            .enable_all()
-            .build()
-            .map_err(|e| err("tokio", e))?;
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(app.workers).enable_all();
+        if let Some(f) = app.worker_start {
+            builder.on_thread_park(move || {
+                thread_local! {
+                    static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+                }
+                if !DONE.replace(true) {
+                    f();
+                }
+            });
+        }
+        let rt = builder.build().map_err(|e| err("tokio", e))?;
         let (tx, rx) = mpsc::channel();
         let guard = rt.enter();
         let boot = std::mem::replace(&mut app.boot, Box::new(|| unreachable!()));
@@ -306,6 +360,14 @@ impl<S: 'static, M: Send + 'static> Loop<S, M> {
             self.events
                 .dispatch(wait, &mut self.wl)
                 .map_err(|e| err("Wayland", e))?;
+            // The compositor ended the connection with a protocol error (Hyprland does when an
+            // output is bound as it goes, a monitor coming back on wake): nothing more can be
+            // drawn or read, so the process ends with it and systemd starts it again within a
+            // second. It ran on with a dead connection before: a black screen after waking
+            // until the shell was restarted by hand (a report, 2026-12-14).
+            if let Some(e) = self.conn.protocol_error() {
+                return Err(err("the compositor ended the connection", e));
+            }
         }
     }
 
@@ -447,7 +509,7 @@ impl<S: 'static, M: Send + 'static> Loop<S, M> {
                 w.set_app_id(s.app_id);
                 w.set_min_size(Some(s.min_size));
                 w.commit();
-                handover::created(id, w.wl_surface(), false);
+                handover::created(id, w.wl_surface(), false, None);
                 wl.register(id, Role::Window(w), s.size);
             }
             Command::Destroy(id) => wl.closed.push(id),
@@ -480,7 +542,7 @@ impl<S: 'static, M: Send + 'static> Loop<S, M> {
                 };
                 let surface = wl.compositor.create_surface(qh);
                 let l = lock.create_lock_surface(surface, &o, qh);
-                handover::created(id, l.wl_surface(), true);
+                handover::created(id, l.wl_surface(), true, None);
                 wl.register(id, Role::Lock(l), (0, 0));
             }
             Command::UnlockSession => {
@@ -532,18 +594,6 @@ impl<S: 'static, M: Send + 'static> Loop<S, M> {
                     handover::commit(id);
                 }
             }
-            Command::SetSize(id, (w, h)) => {
-                if let Some(l) = layer(wl, id) {
-                    l.set_size(w, h);
-                    handover::commit(id);
-                }
-            }
-            Command::SetMargin(id, (t, r, b, l_)) => {
-                if let Some(l) = layer(wl, id) {
-                    l.set_margin(t, r, b, l_);
-                    handover::commit(id);
-                }
-            }
             Command::SetInputRegion(id, rects) => {
                 let Some(s) = wl.get(id) else {
                     return;
@@ -552,12 +602,19 @@ impl<S: 'static, M: Send + 'static> Loop<S, M> {
                 match rects {
                     None => surface.set_input_region(None),
                     Some(rects) => {
-                        if let Ok(region) = Region::new(&wl.compositor) {
-                            for r in &rects {
-                                region.add(r.x, r.y, r.width, r.height);
+                        // A region that can't be made is said and nothing is committed: the
+                        // surface took clicks over its whole size, unsaid (QA 2026-12-05).
+                        let region = match Region::new(&wl.compositor) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                log::error!("surface {id}: input region not made: {e}");
+                                return;
                             }
-                            surface.set_input_region(Some(region.wl_region()));
+                        };
+                        for r in &rects {
+                            region.add(r.x, r.y, r.width, r.height);
                         }
+                        surface.set_input_region(Some(region.wl_region()));
                     }
                 }
                 handover::commit(id);
@@ -603,12 +660,25 @@ fn new_layer(
         log::error!("the compositor has no layer shell: surface {id} not made");
         return;
     };
-    let output = settings.output.and_then(|o| {
-        wl.outputs
-            .iter()
-            .find(|(_, i)| i.id == o)
-            .map(|(w, _)| w.clone())
-    });
+    // A surface for an output that has just gone is not made, as a lock surface is not: made
+    // with no output, the compositor put it on a screen of its choosing (a second bar on the
+    // laptop's screen when a monitor was unplugged: QA 2026-12-05). The app lets its surfaces
+    // for that output go when it hears the output went.
+    let output = match settings.output {
+        None => None,
+        Some(o) => {
+            let Some(w) = wl
+                .outputs
+                .iter()
+                .find(|(_, i)| i.id == o)
+                .map(|(w, _)| w.clone())
+            else {
+                log::warn!("surface {id} not made: output {o} is gone");
+                return;
+            };
+            Some(w)
+        }
+    };
     let surface = wl.compositor.create_surface(qh);
     let l = shell.create_layer_surface(
         qh,
@@ -625,14 +695,23 @@ fn new_layer(
     }
     let (t, r, b, left) = settings.margin;
     l.set_margin(t, r, b, left);
-    // A surface on the background layer takes no input meant for those above it.
-    if settings.layer == Layer::Background
-        && let Ok(empty) = Region::new(&wl.compositor)
-    {
-        l.wl_surface().set_input_region(Some(empty.wl_region()));
+    // A surface on the background layer takes no input meant for those above it. Without its
+    // empty region it would take input meant for the windows above: not made, said.
+    if settings.layer == Layer::Background {
+        match Region::new(&wl.compositor) {
+            Ok(empty) => l.wl_surface().set_input_region(Some(empty.wl_region())),
+            Err(e) => {
+                log::error!("surface {id} not made: its empty input region could not be: {e}");
+                return;
+            }
+        }
     }
     l.commit();
-    handover::created(id, l.wl_surface(), false);
+    let role = match l.kind() {
+        smithay_client_toolkit::shell::wlr_layer::SurfaceKind::Wlr(w) => Some(w.clone()),
+        _ => None,
+    };
+    handover::created(id, l.wl_surface(), false, role);
     wl.register(id, Role::Layer(l), (0, 0));
 }
 

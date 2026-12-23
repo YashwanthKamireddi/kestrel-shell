@@ -25,11 +25,10 @@ struct View {
     want: Want,
 }
 
-/// The live surfaces by id, and those that start see-through (a cross-fade's incoming).
+/// The live surfaces by id.
 #[derive(Default)]
 pub struct Lives {
     views: HashMap<SurfaceId, View>,
-    fading: Vec<SurfaceId>,
 }
 
 impl Lives {
@@ -47,7 +46,6 @@ impl Lives {
                 }
             }
         }
-        self.fading.retain(|id| keep(*id));
     }
 
     /// Each wanted surface taken over once configured (or changed to what it should show);
@@ -60,10 +58,9 @@ impl Lives {
         for (id, want) in wanted {
             // A thread that ended on its own (a panic) is started again, within the limit.
             if self.views.get(&id).is_some_and(|v| !v.live.alive()) {
-                if !super::may_restart("The live wallpaper") {
+                if !super::may_restart("The live wallpaper", "its thread ended") {
                     continue;
                 }
-                log::warn!("live wallpaper: its thread ended; the surface is started again");
                 self.views.remove(&id);
             }
             if let Some(v) = self.views.get_mut(&id) {
@@ -110,15 +107,12 @@ impl Lives {
                 surface.commit();
                 let _ = conn.flush();
             });
-            let Ok(mut target) = Target::new(&h.conn, h.surface, h.size.0, h.size.1)
+            let Ok(target) = Target::new(&h.conn, h.surface, h.size.0, h.size.1)
                 .map(|t| t.leased(h.lease))
                 .inspect_err(|e| log::warn!("live wallpaper: surface not taken over: {e}"))
             else {
                 continue;
             };
-            if self.fading.contains(&id) {
-                target.set_alpha(0.0, false);
-            }
             let start = Start {
                 show: want.show.clone(),
                 poster: want.poster.clone(),
@@ -141,45 +135,6 @@ impl Lives {
                 Err(e) => log::warn!("live wallpaper: no thread: {e}"),
             }
         }
-    }
-
-    /// Surface `id` holds the picture it shows (a cross-fade's outgoing clip: it fades out as
-    /// a still, as macOS fades its desktop picture, and its decoder stops once its pictures
-    /// ahead are ready). Two clips decoding through the fade, a 4K one included, filled the
-    /// GPU's video engine (measured 100 % busy for a quarter second at each change).
-    pub fn hold(&mut self, id: SurfaceId) {
-        if let Some(v) = self.views.get_mut(&id)
-            && !v.want.paused
-        {
-            v.want.paused = true;
-            v.live.set_paused(true);
-        }
-    }
-
-    /// Surface `id` starts fully see-through (a cross-fade's incoming picture).
-    pub fn fade_in(&mut self, id: SurfaceId) {
-        self.fading.push(id);
-    }
-
-    /// Surface `id` at `opacity` (the compositor blends it); false when it shows nothing yet.
-    /// The opacity is set either way: a fade that ends before the surface shows anything
-    /// leaves it whole, not see-through for good.
-    pub fn set_alpha(&mut self, id: SurfaceId, opacity: f32) -> bool {
-        if opacity >= 1.0 {
-            self.fading.retain(|s| *s != id);
-        }
-        match self.views.get(&id) {
-            Some(v) => {
-                v.live.set_alpha(opacity);
-                v.live.shown()
-            }
-            None => false,
-        }
-    }
-
-    /// Whether surface `id` shows something (its still or a live picture).
-    pub fn shown(&self, id: SurfaceId) -> bool {
-        self.views.get(&id).is_some_and(|v| v.live.shown())
     }
 
     pub fn has(&self, id: SurfaceId) -> bool {

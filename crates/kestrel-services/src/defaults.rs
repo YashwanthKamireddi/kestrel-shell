@@ -140,11 +140,13 @@ pub fn command_of(id: &str, arg: &str) -> Option<String> {
         cmd = format!("{cmd} {quoted}");
     }
     let cmd = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
-    Some(if terminal {
-        in_terminal(&cmd, None)
-    } else {
-        cmd
-    })
+    if terminal {
+        // A terminal app with no terminal chosen: said, and nothing to run.
+        return in_terminal(&cmd, None)
+            .inspect_err(|e| log::error!("{id}: {e}"))
+            .ok();
+    }
+    Some(cmd)
 }
 
 // --- Terminal and editor -------------------------------------------------------------------
@@ -178,16 +180,20 @@ pub fn terminals(apps: &[App]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The terminal in use: the first installed one in xdg-terminals.list, else kitty.
-pub fn terminal() -> String {
+/// The terminal in use: the first installed one in xdg-terminals.list; none when it names no
+/// installed terminal (it was kitty then, whatever was installed: QA 2026-12-05).
+pub fn terminal() -> Option<String> {
     std::fs::read_to_string(terminals_list())
         .unwrap_or_default()
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .find(|id| crate::apps::desktop_file(id).is_some())
-        .map_or_else(|| "kitty.desktop".into(), str::to_string)
+        .map(str::to_string)
 }
+
+/// What a terminal command says when no terminal is chosen.
+const NO_TERMINAL: &str = "no terminal is chosen (Settings › Default apps)";
 
 /// Makes `id` the first terminal in xdg-terminals.list, keeping the rest of the list. Blocking:
 /// the shell runs it on its disk writer.
@@ -209,21 +215,40 @@ pub fn set_terminal(id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// `cmd` run in the default terminal (with a window title where the terminal takes one).
-pub fn in_terminal(cmd: &str, title: Option<&str>) -> String {
-    let id = terminal();
-    let bin = id
+/// The default terminal's program name ("kitty" from kitty.desktop, "ptyxis" from
+/// org.gnome.Ptyxis.desktop), or why there is none. Blocking: reads xdg-terminals.list.
+fn terminal_bin() -> Result<String, String> {
+    let id = terminal().ok_or(NO_TERMINAL)?;
+    Ok(id
         .trim_end_matches(".desktop")
         .rsplit('.')
         .next()
-        .unwrap_or("kitty")
-        .to_lowercase();
+        .unwrap_or(&id)
+        .to_lowercase())
+}
+
+/// A new default terminal window with its shell in `dir`. Blocking: reads xdg-terminals.list.
+pub fn terminal_in(dir: &std::path::Path) -> Result<String, String> {
+    let bin = terminal_bin()?;
+    let start = match bin.as_str() {
+        "ptyxis" | "console" => "ptyxis --new-window".to_string(),
+        "terminal" | "gnome-terminal" => "gnome-terminal --window".to_string(),
+        "wezterm" => "wezterm start".to_string(),
+        other => other.to_string(),
+    };
+    let dir = dir.to_string_lossy().replace('\'', "'\\''");
+    Ok(format!("cd '{dir}' && {start}"))
+}
+
+/// `cmd` run in the default terminal (with a window title where the terminal takes one).
+pub fn in_terminal(cmd: &str, title: Option<&str>) -> Result<String, String> {
+    let bin = terminal_bin()?;
     let t = |flag: &str| {
         title.map_or_else(String::new, |t| {
             format!("{flag} '{}' ", t.replace('\'', ""))
         })
     };
-    match bin.as_str() {
+    Ok(match bin.as_str() {
         "kitty" => format!("kitty {}-e {cmd}", t("--title")),
         "alacritty" => format!("alacritty {}-e {cmd}", t("--title")),
         "foot" => format!("foot {}{cmd}", t("--title")),
@@ -233,7 +258,37 @@ pub fn in_terminal(cmd: &str, title: Option<&str>) -> String {
         "ptyxis" | "console" => format!("ptyxis -- {cmd}"),
         "terminal" | "gnome-terminal" => format!("gnome-terminal -- {cmd}"),
         other => format!("{other} -e {cmd}"),
-    }
+    })
+}
+
+/// `cmd` run in the default terminal, its window kept open once `cmd` ends, so what it printed
+/// can be read (a log, a crash report): each terminal's own hold where it has one (kitty,
+/// Alacritty, foot, Konsole `--hold`; Ghostty `--wait-after-command`), else a shell line that
+/// waits for Enter. A log shown through a pager closed its window at once on a machine without
+/// `less` (Show log, reported 2026-12-19: the window flashed for 0.2 s), so `cmd` prints whole and
+/// the terminal's scrollback is the pager.
+pub fn in_terminal_held(cmd: &str, title: Option<&str>) -> Result<String, String> {
+    let bin = terminal_bin()?;
+    let t = |flag: &str| {
+        title.map_or_else(String::new, |t| {
+            format!("{flag} '{}' ", t.replace('\'', ""))
+        })
+    };
+    let waits = || {
+        let line = format!("{cmd}; read -r _").replace('\'', "'\\''");
+        format!("sh -c '{line}'")
+    };
+    Ok(match bin.as_str() {
+        "kitty" => format!("kitty --hold {}-e {cmd}", t("--title")),
+        "alacritty" => format!("alacritty --hold {}-e {cmd}", t("--title")),
+        "foot" => format!("foot --hold {}{cmd}", t("--title")),
+        "konsole" => format!("konsole --hold -e {cmd}"),
+        "ghostty" => format!("ghostty --wait-after-command {}-e {cmd}", t("--title")),
+        "wezterm" => format!("wezterm start -- {}", waits()),
+        "ptyxis" | "console" => format!("ptyxis -- {}", waits()),
+        "terminal" | "gnome-terminal" => format!("gnome-terminal -- {}", waits()),
+        other => format!("{other} -e {}", waits()),
+    })
 }
 
 /// Text editors that run in a terminal (what $EDITOR names), those installed.

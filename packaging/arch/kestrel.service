@@ -5,28 +5,48 @@ After=graphical-session.target
 Requisite=graphical-session.target
 # No start limit: restarting from the key several times in a row hit systemd's default
 # (5 starts in 10 s) and left the desktop without a shell. A crash loop is still paced by
-# RestartSec below (one start a second at most).
+# RestartSec's back-off below (5 s apart at most once it keeps ending).
 StartLimitIntervalSec=0
 # The polkit, Wi-Fi secret and Bluetooth pairing agents run in kestrel-prompt.service (its own
 # process, src/prompt.rs); the shell pulls it in and leaves the agents to it. No KDE agent.
 Wants=kestrel-prompt.service kestrel-tray.service
 
 [Service]
-Type=simple
+# Started once every output's bar has shown its first frame (READY=1 at the compositor's
+# presentation feedback, src/latency.rs; the journal says "first light +N ms"), not at exec.
+# Nothing is ordered After= this unit (the prompt and the tray are only wanted, kestrel-idle
+# comes before it, the lock is apart), so this only changes when its start job ends:
+# `systemctl --user restart kestrel` (make install) returns once the bars are on screen.
+Type=notify
 ExecStart=/usr/bin/kestrel
 Environment=KESTREL_SEPARATE_PROMPTS=1
 Restart=on-failure
-RestartSec=1
-# A freeze restarts it too: kestrel's update loop pings every 10 s (src/watchdog.rs); 20 s
-# without one and systemd ends it, and Restart= brings it back.
+# Back at once after a crash (100 ms: the bar is up ~50 ms after a start, so the wait was
+# most of a black screen, 2026-12-14), slowing to 5 s if it keeps ending (systemd's own
+# back-off: a crash loop is paced without a start limit).
+RestartSec=100ms
+RestartSteps=5
+RestartMaxDelaySec=5s
+# A freeze restarts it too: kestrel's update loop pings every 5 s, held back while a render
+# thread is stuck (src/watchdog.rs); 20 s without one and systemd ends it, and Restart= brings
+# it back.
 WatchdogSec=20
 NotifyAccess=main
 Slice=session.slice
 # Kept in RAM under memory pressure: swapped out, the shell paged itself back in before it
-# could draw (2026-11-18: 55.7 MB of it in zram, ~16k major faults an hour). Takes effect only
-# because every parent up to user.slice has a MemoryLow too (memory_recursiveprot);
-# the drop-ins are listed in ~/.config/system-layout.md.
-MemoryLow=200M
+# could draw (2026-11-18: 55.7 MB of it in zram, ~16k major faults an hour). MemoryMin, not
+# MemoryLow: under build load MemoryLow was overridden 33k times and 60 MB went to swap anyway
+# (2026-12-02). Takes effect only because every parent up to user.slice protects as much
+# (memory_recursiveprot); the drop-ins are listed in ~/.config/system-layout.md.
+# Sized from what the cgroup holds (2026-12-14): live, memory.current 209.7 MB = anon 39.7 +
+# file 164.2, of which shmem 28.2 (memory.stat's "file" counts shmem). That shmem is the GPU's
+# buffers plus the shm pools, nothing else: in the rig, GPU on, shmem 41.6 MB = i915 GEM 33.0
+# (fdinfo drm-total, all resident) + memfd pages 8.3; GPU off, shmem 12.5 = memfd 12.5 exactly.
+# So the 120 MB of shmem seen on 2026-12-14 (with 111 MB swapped) was GEM, charged here since
+# i915 objects are shmem-backed. The hot set is then anon (40-50) + GEM and pools (28-42) +
+# the mapped code and fonts (21-32 PSS) = ~90-125 MB, and 200M keeps that with a panel open
+# and the icons and fonts it reads.
+MemoryMin=200M
 
 [Install]
 WantedBy=graphical-session.target

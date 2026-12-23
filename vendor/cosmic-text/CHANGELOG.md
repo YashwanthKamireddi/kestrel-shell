@@ -5,6 +5,101 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-04-22
+
+### Fixed
+
+- Empty lines use span metrics: https://github.com/pop-os/cosmic-text/pull/479
+- Match variable fonts using wght axis: https://github.com/pop-os/cosmic-text/pull/486
+- Used normalized\_coords for swash scaler: https://github.com/pop-os/cosmic-text/pull/488
+- Fix highlight for editor: https://github.com/pop-os/cosmic-text/pull/491
+- Optimize shape\_until\_scroll with large line count: https://github.com/pop-os/cosmic-text/pull/490
+- Fix shape\_until\_scroll if a buffer\_line is modified: https://github.com/pop-os/cosmic-text/pull/494
+- Remove 1px horizontal offset on pixel fonts: https://github.com/pop-os/cosmic-text/pull/495
+- Make the swash feature compile with no\_std: https://github.com/pop-os/cosmic-text/pull/492
+- Fallback to a default font in basic shaping mode: https://github.com/pop-os/cosmic-text/pull/498
+- Clamp scroll.line to a valid range: https://github.com/pop-os/cosmic-text/pull/501
+
+### Added
+
+- Text decoration: https://github.com/pop-os/cosmic-text/pull/480
+- Implement layout\_runs for BufferLine: https://github.com/pop-os/cosmic-text/pull/484
+- Add cursor\_position and is\_rtl methods to buffer: https://github.com/pop-os/cosmic-text/pull/496
+
+### Changed
+
+- Buffer setter methods are now lazy: https://github.com/pop-os/cosmic-text/pull/483
+- Update hashbrown: https://github.com/pop-os/cosmic-text/pull/502
+
+## [0.18.2] - 2026-02-20
+
+### Fixed
+
+- Fixes for ellipsize
+
+## [0.18.1] - 2026-02-20
+
+### Fixed
+
+- Fix aggressive ellipsizing
+
+## [0.18.0] - 2026-02-19
+
+### Added
+
+- Support for ellipsizing at the start, middle, and end of a line
+
+## [0.17.2] - 2026-02-18
+
+### Fixed
+
+- Motion::Home and Motion::End operate on unwrapped lines
+
+## [0.17.1] - 2026-01-30
+
+### Fixed
+
+- Set correct rust-version to 1.89
+
+### Changed
+
+- Update all dependencies to latest versions
+
+## [0.17.0] - 2026-01-29
+
+### Fixed
+
+- Fix variable font weight for SwashCache::get_outline_commands()
+- Allow fallback to fonts with mismatched stretch or style
+- Shape as fake italic if no matching italic font exists
+- Prevent line break opportunities from splitting ligatures
+
+### Changed
+
+- Update all dependencies to latest versions
+
+### Removed
+
+- Attrs::matches was removed as it is not compatible with new fallback logic
+
+## [0.16.0] - 2025-12-29
+
+### Added
+
+- Add `Renderer` trait for more flexible rendering of buffers and editors
+- Make hinting configurable with `Hinting` enum
+
+### Fixed
+
+- Fix bench compilation
+- Round x_advance to nearest monospace width when requested
+- Do not use ASCII fast path when a word has incompatible spans
+
+### Changed
+
+- Update harfrust to 0.4.1
+- Update skrifa to 0.39.0
+
 ## [0.15.0] - 2025-10-30
 
 ### Added

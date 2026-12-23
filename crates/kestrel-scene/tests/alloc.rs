@@ -1,12 +1,12 @@
-//! No allocation per frame in the steady state: stepping animations, building the draw list,
-//! finding damage and rasterising reuse what earlier frames allocated.
+//! No allocation per frame in the steady state: applying a frame's changes, building the draw
+//! list, finding damage and rasterising reuse what earlier frames allocated.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kestrel_scene::{Compositor, Content, Ids, Motion, Prop, Rect, Transaction};
+use kestrel_scene::{Compositor, Content, Ids, Op, Prop, Rect, Transaction};
 use tiny_skia::Pixmap;
 
 struct Counting;
@@ -37,8 +37,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static A: Counting = Counting;
 
-/// Counts allocations over 120 animated frames after 10 warm-up frames, and checks that each of
-/// them had something to draw. `radius` 0 keeps every shape off tiny-skia's path scanner.
+/// Counts allocations over 120 frames that each change something, after 10 warm-up frames, and
+/// checks that each of them had something to draw. `radius` 0 keeps every shape off
+/// tiny-skia's path scanner.
 fn count(radius: f32) -> u64 {
     let shape = if radius > 0.0 {
         Content::RoundedRect
@@ -51,17 +52,17 @@ fn count(radius: f32) -> u64 {
     img.fill(tiny_skia::Color::from_rgba8(200, 100, 50, 255));
     let mut tx = Transaction::new();
     let bg = ids.create(&mut tx, None, Content::Rect);
-    tx.frame(bg, Rect::new(0.0, 0.0, 640.0, 360.0), None);
+    tx.frame(bg, Rect::new(0.0, 0.0, 640.0, 360.0));
     let panel = ids.create(&mut tx, None, shape.clone());
-    tx.frame(panel, Rect::new(40.0, 40.0, 300.0, 200.0), None)
-        .radius(panel, [radius; 4], None)
-        .clip(panel, Rect::new(0.0, 0.0, 300.0, 10.0), None);
+    tx.frame(panel, Rect::new(40.0, 40.0, 300.0, 200.0))
+        .radius(panel, [radius; 4])
+        .clip(panel, Rect::new(0.0, 0.0, 300.0, 10.0));
     let pic = ids.create(&mut tx, Some(panel), Content::Image(Arc::new(img)));
-    tx.frame(pic, Rect::new(16.0, 40.0, 64.0, 64.0), None)
-        .radius(pic, [radius; 4], None);
+    tx.frame(pic, Rect::new(16.0, 40.0, 64.0, 64.0))
+        .radius(pic, [radius; 4]);
     let dot = ids.create(&mut tx, None, shape);
-    tx.frame(dot, Rect::new(0.0, 300.0, 24.0, 24.0), None)
-        .radius(dot, [radius; 4], None);
+    tx.frame(dot, Rect::new(0.0, 300.0, 24.0, 24.0))
+        .radius(dot, [radius; 4]);
     if radius > 0.0 {
         let text = ids.create(
             &mut tx,
@@ -70,25 +71,35 @@ fn count(radius: f32) -> u64 {
                 "Hello", 14.0, 400,
             ))),
         );
-        tx.frame(text, Rect::new(16.0, 16.0, 120.0, 14.0), None);
+        tx.frame(text, Rect::new(16.0, 16.0, 120.0, 14.0));
     }
-    // Long animations so every measured frame moves, clips, fades and recolours something.
-    let long = Motion::EaseOut(Duration::from_secs(20));
-    tx.animate(panel, Prop::ClipHeight, 200.0, long)
-        .animate(dot, Prop::X, 600.0, long)
-        .animate(pic, Prop::Opacity, 0.2, long)
-        .animate(bg, Prop::Red, 0.5, long);
     comp.apply(tx.into_ops());
+    // Every frame moves, clips, fades and recolours something: its changes made beforehand,
+    // so what is counted is the compositor's work, not the making of them.
+    let changes: Vec<Vec<Op>> = (1..=130)
+        .map(|i| {
+            let f = i as f32 / 130.0;
+            let mut tx = Transaction::new();
+            tx.set(panel, Prop::ClipHeight, 10.0 + 190.0 * f)
+                .set(dot, Prop::X, 600.0 * f)
+                .set(pic, Prop::Opacity, 1.0 - 0.8 * f)
+                .set(bg, Prop::Red, 0.5 * f);
+            tx.into_ops()
+        })
+        .collect();
+    let mut changes = changes.into_iter();
 
     let mut t = Instant::now();
-    for _ in 0..10 {
+    for ops in changes.by_ref().take(10) {
         t += Duration::from_micros(16_667);
+        comp.apply(ops);
         comp.frame(t);
     }
     COUNT.with(|c| c.set(Some(0)));
     let mut drawn = 0;
-    for _ in 0..120 {
+    for ops in changes {
         t += Duration::from_micros(16_667);
+        comp.apply(ops);
         drawn += usize::from(comp.frame(t));
     }
     let n = COUNT.with(|c| c.replace(None)).unwrap_or(0);
@@ -96,12 +107,12 @@ fn count(radius: f32) -> u64 {
     n
 }
 
-/// Stepping springs and curves, the tree walk, damage, clearing, rectangles and images: none
-/// of it allocates once warm.
+/// Applying changes, the tree walk, damage, clearing, rectangles and images: none of it
+/// allocates once warm.
 #[test]
 fn steady_state_frames_do_not_allocate() {
     let n = count(0.0);
-    assert_eq!(n, 0, "{n} allocations in 120 animated frames");
+    assert_eq!(n, 0, "{n} allocations in 120 changing frames");
 }
 
 /// Rounded shapes go through tiny-skia's anti-aliased path scanner, which allocates its

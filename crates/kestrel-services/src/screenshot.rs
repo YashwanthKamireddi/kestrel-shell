@@ -1,9 +1,15 @@
 //! Pictures of a screen, taken as grim takes them: `wlr-screencopy` (version 3) on a Wayland
 //! connection of its own, into a shared-memory buffer. No `grim`, `hyprshot` or `slurp`
-//! processes. Blocking: call off the UI thread.
+//! processes. Blocking: call off the UI thread. A scrolling capture (`scrolling`) copies a part
+//! of the screen each time it changes and joins the pictures where their rows overlap
+//! (`stitch`).
+
+mod stitch;
 
 use std::io::{Read, Seek};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
@@ -22,12 +28,17 @@ pub struct Shot {
 }
 
 impl Shot {
-    /// As a PNG file's bytes.
+    /// As a PNG file's bytes (encoded from its pixels where they are: a scrolling capture's
+    /// can be hundreds of megabytes).
     pub fn png(&self) -> Option<Vec<u8>> {
         let mut out = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::from_raw(self.width, self.height, self.rgba.clone())?
-            .write_to(&mut out, image::ImageFormat::Png)
-            .ok()?;
+        image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+            self.width,
+            self.height,
+            self.rgba.as_slice(),
+        )?
+        .write_to(&mut out, image::ImageFormat::Png)
+        .ok()?;
         Some(out.into_inner())
     }
 }
@@ -236,30 +247,109 @@ impl Copier {
     /// The whole output, without the pointer.
     pub fn whole(&mut self) -> Result<Shot, String> {
         let frame = self.manager.capture_output(0, &self.output, &self.qh, ());
-        self.copy(frame)
+        self.copy(frame, false, None)?
+            .ok_or_else(|| "the copy was stopped".to_string())
     }
 
     /// The part `(x, y, w, h)` of the output (logical pixels from its corner), without the
     /// pointer, at the output's own resolution.
-    pub fn region(&mut self, (x, y, w, h): (i32, i32, i32, i32)) -> Result<Shot, String> {
+    pub fn region(&mut self, area: (i32, i32, i32, i32)) -> Result<Shot, String> {
+        self.region_when(area, false, None)?
+            .ok_or_else(|| "the copy was stopped".to_string())
+    }
+
+    /// `region`, and when `damage` only once something on the output changed since the last
+    /// copy (wlr-screencopy's `copy_with_damage`: the compositor answers at its next frame with
+    /// damage, so nothing is copied while the screen rests); None when `stop` asked first.
+    fn region_when(
+        &mut self,
+        (x, y, w, h): (i32, i32, i32, i32),
+        damage: bool,
+        stop: Option<&Stop>,
+    ) -> Result<Option<Shot>, String> {
         let frame = self
             .manager
             .capture_output_region(0, &self.output, x, y, w, h, &self.qh, ());
-        self.copy(frame)
+        self.copy(frame, damage, stop)
     }
 
-    /// `frame` copied into a shared-memory buffer and read as RGBA.
-    fn copy(&mut self, frame: ZwlrScreencopyFrameV1) -> Result<Shot, String> {
-        let st = &mut self.st;
-        st.offer = None;
-        st.offered = false;
-        st.ready = false;
-        st.failed = false;
-        st.y_invert = false;
-        let queue = &mut self.queue;
-        while !st.offered && !st.failed {
-            queue.blocking_dispatch(st).map_err(|e| e.to_string())?;
+    /// Events dispatched until `done` holds of what they said (true), or `stop` asks (false).
+    /// The connection and the stop's eventfd are waited on together, so a copy waiting for
+    /// damage on a resting screen wakes nothing until one of them speaks.
+    fn wait(&mut self, done: impl Fn(&Grab) -> bool, stop: Option<&Stop>) -> Result<bool, String> {
+        let Some(stop) = stop else {
+            while !done(&self.st) {
+                self.queue
+                    .blocking_dispatch(&mut self.st)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(true);
+        };
+        loop {
+            self.queue
+                .dispatch_pending(&mut self.st)
+                .map_err(|e| e.to_string())?;
+            if done(&self.st) {
+                return Ok(true);
+            }
+            if stop.asked() != Ask::Go {
+                return Ok(false);
+            }
+            self.queue.flush().map_err(|e| e.to_string())?;
+            // None: events already read wait to be dispatched (above, on the next turn).
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+            let mut fds = [
+                libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stop.fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // Safety: two valid pollfds, and their count.
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e.to_string());
+            }
+            if fds[0].revents != 0 {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
         }
+    }
+
+    /// `frame` copied into a shared-memory buffer and read as RGBA: once there is damage when
+    /// `damage`; None when `stop` asked before it was done.
+    fn copy(
+        &mut self,
+        frame: ZwlrScreencopyFrameV1,
+        damage: bool,
+        stop: Option<&Stop>,
+    ) -> Result<Option<Shot>, String> {
+        self.st.offer = None;
+        self.st.offered = false;
+        self.st.ready = false;
+        self.st.failed = false;
+        self.st.y_invert = false;
+        if !self.wait(|st| st.offered || st.failed, stop)? {
+            frame.destroy();
+            return Ok(None);
+        }
+        let st = &self.st;
         let Some((format, w, h, stride)) = st.offer.filter(|_| !st.failed) else {
             frame.destroy();
             return Err("no buffer kestrel can read was offered".into());
@@ -278,14 +368,20 @@ impl Copier {
             .shm
             .create_pool(file.as_fd(), size as i32, &self.qh, ());
         let buffer = pool.create_buffer(0, w as i32, h as i32, stride as i32, format, &self.qh, ());
-        frame.copy(&buffer);
-        while !st.ready && !st.failed {
-            queue.blocking_dispatch(st).map_err(|e| e.to_string())?;
+        if damage {
+            frame.copy_with_damage(&buffer);
+        } else {
+            frame.copy(&buffer);
         }
+        let copied = self.wait(|st| st.ready || st.failed, stop);
         frame.destroy();
         buffer.destroy();
         pool.destroy();
         let _ = self.conn.flush();
+        if !copied? {
+            return Ok(None);
+        }
+        let st = &self.st;
         if st.failed {
             return Err("the compositor could not copy the screen".into());
         }
@@ -303,11 +399,11 @@ impl Copier {
                 rgba.extend_from_slice(&to_rgba(layout, px));
             }
         }
-        Ok(Shot {
+        Ok(Some(Shot {
             width: w,
             height: h,
             rgba,
-        })
+        }))
     }
 }
 
@@ -399,6 +495,266 @@ pub fn live(name: String, size: (i32, i32)) -> impl futures::Stream<Item = Sampl
         }
     })
 }
+
+/// What a scrolling capture is asked to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Go on following the scroll.
+    Go,
+    /// End and give the picture.
+    Save,
+    /// End with nothing.
+    Cancel,
+}
+
+/// How a scrolling capture is told to end: the word, and an eventfd its thread waits on beside
+/// the compositor's connection (so it ends at once, even while the screen rests).
+pub struct Stop {
+    fd: OwnedFd,
+    ask: AtomicU8,
+}
+
+impl Stop {
+    pub fn new() -> Result<Arc<Stop>, String> {
+        // Safety: a fresh eventfd, owned at once.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(Arc::new(Stop {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            ask: AtomicU8::new(Ask::Go as u8),
+        }))
+    }
+
+    /// End, giving the picture.
+    pub fn save(&self) {
+        self.tell(Ask::Save);
+    }
+
+    /// End with nothing.
+    pub fn cancel(&self) {
+        self.tell(Ask::Cancel);
+    }
+
+    /// The first word stands: a Cancel after Save (the session's card gone, then the shell
+    /// stopping) does not take the picture back.
+    fn tell(&self, a: Ask) {
+        if self
+            .ask
+            .compare_exchange(Ask::Go as u8, a as u8, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let one = 1u64.to_ne_bytes();
+            // Safety: 8 bytes to an eventfd we own.
+            let _ = unsafe { libc::write(self.fd.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+        }
+    }
+
+    fn asked(&self) -> Ask {
+        match self.ask.load(Ordering::Acquire) {
+            x if x == Ask::Save as u8 => Ask::Save,
+            x if x == Ask::Cancel as u8 => Ask::Cancel,
+            _ => Ask::Go,
+        }
+    }
+
+    /// Waits `d` (for good: None) unless told to end first: whether it was.
+    fn sleep(&self, d: Option<std::time::Duration>) -> bool {
+        let ms = d.map_or(-1, |d| i32::try_from(d.as_millis()).unwrap_or(i32::MAX));
+        let mut fd = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            if self.asked() != Ask::Go {
+                return true;
+            }
+            // Safety: one valid pollfd.
+            let n = unsafe { libc::poll(&raw mut fd, 1, ms) };
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return self.asked() != Ask::Go;
+        }
+    }
+}
+
+/// How a scrolling capture is going.
+#[derive(Clone)]
+pub enum Scrolled {
+    /// The picture so far, `width` × `height` pixels; `lost`: the last view does not join it
+    /// (the page jumped further than one view), so nothing is added until one does or the
+    /// view rests (then it is added under the picture as a new part); `full`: as long as a
+    /// picture is kept (128 MB, 30 000 rows: `stitch::MAX_CANVAS_BYTES`), nothing more is added.
+    Going {
+        width: u32,
+        height: u32,
+        lost: bool,
+        full: bool,
+    },
+    /// Saved: the picture joined.
+    Done(Arc<Shot>),
+    /// It could not go on, or nothing was captured: why.
+    Failed(String),
+}
+
+impl std::fmt::Debug for Scrolled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Scrolled::Going {
+                width,
+                height,
+                lost,
+                full,
+            } => write!(f, "Going({width}×{height}, lost {lost}, full {full})"),
+            Scrolled::Done(s) => write!(f, "Done({}×{})", s.width, s.height),
+            Scrolled::Failed(why) => write!(f, "Failed({why})"),
+        }
+    }
+}
+
+/// How long a view that does not join is left to rest before it is looked at again (DMS's
+/// capture interval), and how many such looks at a resting view make it a new part.
+const LOST_LOOK: std::time::Duration = std::time::Duration::from_millis(45);
+const SEAM_LOOKS: u32 = 4;
+/// Failed copies in a row that end the capture.
+const MOST_FAILURES: u32 = 5;
+
+/// A scrolling capture of the part `area` (logical pixels from its corner) of the output named
+/// `name`, until `stop` says (DMS's and CleanShot's scrolling capture): the part copied each
+/// time the screen changes (`copy_with_damage`: nothing while it rests), each view joined
+/// where it overlaps the picture so far (`stitch`), how it goes said after each change, the
+/// picture given at Save. Its own thread; the stream ends with it.
+pub fn scrolling(
+    name: String,
+    area: (i32, i32, i32, i32),
+    stop: Arc<Stop>,
+) -> impl futures::Stream<Item = Scrolled> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let said = tx.clone();
+    let made = std::thread::Builder::new()
+        .name("kestrel-scroll".into())
+        .spawn(move || follow_scroll(&name, area, &stop, &tx));
+    if let Err(e) = made {
+        let _ = said.try_send(Scrolled::Failed(format!("no thread for it: {e}")));
+    }
+    drop(said);
+    futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
+}
+
+/// `scrolling`'s thread.
+fn follow_scroll(
+    name: &str,
+    area: (i32, i32, i32, i32),
+    stop: &Stop,
+    tx: &tokio::sync::mpsc::Sender<Scrolled>,
+) {
+    // Nobody listens any more: the capture ends.
+    let say = |s: Scrolled| tx.blocking_send(s).is_ok();
+    let mut copier = match Copier::new(name) {
+        Ok(c) => c,
+        Err(e) => {
+            say(Scrolled::Failed(e));
+            return;
+        }
+    };
+    let mut st: Option<stitch::Stitcher> = None;
+    let mut seen: Vec<f32> = Vec::new();
+    let (mut placed, mut lost, mut looks, mut failures) = (false, false, 0u32, 0u32);
+    // The first view at once; the next ones when the screen changes, or after a pause while
+    // the last one did not join (a resting view gives no damage).
+    let mut damage = false;
+    loop {
+        if st.as_ref().is_some_and(stitch::Stitcher::full) {
+            stop.sleep(None);
+            break;
+        }
+        let shot = match copier.region_when(area, damage, Some(stop)) {
+            Ok(Some(s)) => {
+                failures = 0;
+                s
+            }
+            Ok(None) => break,
+            Err(e) => {
+                failures += 1;
+                if failures >= MOST_FAILURES {
+                    say(Scrolled::Failed(e));
+                    return;
+                }
+                continue;
+            }
+        };
+        let stitcher = st.get_or_insert_with(|| stitch::Stitcher::new(shot.width));
+        if shot.width != stitcher.width() {
+            say(Scrolled::Failed("the screen changed size".into()));
+            return;
+        }
+        let bands = stitcher.bands(&shot.rgba);
+        let signature = stitcher.signature(&shot.rgba);
+        let still = stitch::duplicate(&signature, &seen);
+        seen = signature;
+        let was_lost = lost;
+        let added = if still && lost {
+            looks += 1;
+            if looks < SEAM_LOOKS {
+                damage = false;
+                if stop.sleep(Some(LOST_LOOK)) {
+                    break;
+                }
+                continue;
+            }
+            // Rested where the capture could not follow: a new part, under the picture.
+            let (n, ok) = stitcher.push(&shot.rgba, &bands);
+            let n = if ok {
+                n
+            } else {
+                stitcher.seam(&shot.rgba, &bands)
+            };
+            (placed, lost, looks) = (true, false, 0);
+            n
+        } else if still && placed {
+            damage = true;
+            continue;
+        } else {
+            let (n, ok) = stitcher.push(&shot.rgba, &bands);
+            (placed, lost, looks) = (ok, !ok, 0);
+            n
+        };
+        damage = !lost;
+        if (added > 0 || lost != was_lost)
+            && !say(Scrolled::Going {
+                width: stitcher.width(),
+                height: stitcher.rows() as u32,
+                lost,
+                full: stitcher.full(),
+            })
+        {
+            return;
+        }
+        if lost && stop.sleep(Some(LOST_LOOK)) {
+            break;
+        }
+    }
+    if stop.asked() != Ask::Save {
+        return;
+    }
+    match st.filter(|s| s.rows() > 0) {
+        Some(s) => {
+            let (width, height, rgba) = s.into_parts();
+            say(Scrolled::Done(Arc::new(Shot {
+                width,
+                height,
+                rgba,
+            })));
+        }
+        None => {
+            say(Scrolled::Failed("nothing was captured".into()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -48,6 +48,21 @@ fn add_as<S>(tree: &mut Tree, e: &El<S>, style: Style) -> Option<NodeId> {
     tree.new_with_children(style, &children).ok()
 }
 
+/// A text leaf's size offered `room` wide: its measured line, except that a truncating run
+/// (`TextRun::truncate`) asks for no more than the room and for nothing at its smallest, so a
+/// row shrinks it (and `commit` cuts it with "…") instead of being pushed past its edge.
+fn leaf_size(run: &TextRun, room: AvailableSpace) -> (f32, f32) {
+    let (w, h) = text_size(run);
+    if !run.truncate {
+        return (w, h);
+    }
+    match room {
+        AvailableSpace::MinContent => (0.0, h),
+        AvailableSpace::Definite(r) => (w.min(r.max(0.0)), h),
+        AvailableSpace::MaxContent => (w, h),
+    }
+}
+
 /// A child's identity: its parent's, then its key, or its place (`Id::child`). A key and a
 /// place are hashed with seeds of their own, so a key that is a number (a notification's id
 /// `1`) never names the parent's second child (the two were once mounted as one, the card
@@ -86,7 +101,8 @@ pub(crate) fn lay_out<'a, S>(
 #[derive(PartialEq)]
 struct Bone {
     style: Style,
-    text: Option<(f32, f32)>,
+    /// Its measured size, and whether it may be cut short (`TextRun::truncate`).
+    text: Option<(f32, f32, bool)>,
     layer: bool,
     /// Its key's hash (`id::key_hash`: what its identity is made from).
     key: Option<u64>,
@@ -103,7 +119,10 @@ fn bones<'a, S>(e: &'a El<S>, slot: usize, out: &mut Vec<Bone>, els: &mut Vec<&'
     out.push(Bone {
         slot,
         style: e.style.clone(),
-        text: e.text.as_deref().map(text_size),
+        text: e.text.as_deref().map(|r| {
+            let (w, h) = text_size(r);
+            (w, h, r.truncate)
+        }),
         layer: e.layer,
         key: e.key.as_deref().map(key_hash),
         kids: e.children.len(),
@@ -214,7 +233,7 @@ pub fn measure<S>(root: &El<S>, width: f32) -> f32 {
     let measured =
         tree.compute_layout_with_measure(viewport, available, |input, _node, ctx, _style| {
             let (w, h) = match ctx {
-                Some(Some(run)) => text_size(run),
+                Some(Some(run)) => leaf_size(run, input.available_space.width),
                 _ => (0.0, 0.0),
             };
             taffy::LayoutOutput::from_outer_size(Size {
@@ -307,7 +326,7 @@ fn place<'a, S>(
             // Called for every leaf, not only text: sizes taffy already knows (a box's own
             // fixed size) stand; text fills in the rest from its measured line.
             let (w, h) = match ctx {
-                Some(Some(run)) => text_size(run),
+                Some(Some(run)) => leaf_size(run, input.available_space.width),
                 _ => (0.0, 0.0),
             };
             let size = Size {

@@ -1,6 +1,13 @@
 //! The blur region of a frame: the presented shapes of its blurred layers as whole-pixel
-//! rectangles (a `wl_region` has no curves). A rounded shape is inscribed with horizontal
-//! slabs, adapted from iced_layershell's `blur_region.rs` (MIT), for one radius on all corners.
+//! rectangles (a `wl_region` has no curves), one per pixel row along a curve, adapted from
+//! iced_layershell's `blur_region.rs` (MIT). A pixel is in it when the shape covers at least
+//! half of it, as near to the drawn curve as whole pixels allow. A pixel of tint left out lies
+//! over the sharp, unblurred backdrop, and one of blur taken in shows the blur untinted beside
+//! the shape: either way a thin line along the curve. Inscribed in coarse slabs, the region
+//! left out up to a pixel and a half of fully tinted pixels inside each rounded corner and
+//! concave join, a see-through line (a report 2026-12-15); taking in every pixel the curve
+//! touched drew a light one outside it (rig, the same day). Half covered, neither is more than
+//! half a pixel's worth.
 
 use crate::compositor::DrawCmd;
 use crate::geom::{Px, Rect};
@@ -8,11 +15,10 @@ use crate::geom::{Px, Rect};
 /// Opacity counted as fully shown (a fade's last steps land within float error of 1).
 const WHOLE: f32 = 0.999;
 
-/// The region a frame's blurred layers cover, as presented (mid-motion included).
+/// The region a frame's blurred layers cover, as presented.
 ///
-/// Only fully shown layers: a compositor blurs a region fully or not at all, so a fading layer
-/// blurred would be a sharp-edged frosted box with almost no fill on it (a panel's card fading
-/// in or out showed exactly that). Its frost comes once it is whole and goes as it starts to go.
+/// Only fully shown layers: a compositor blurs a region fully or not at all, so a see-through
+/// layer blurred would be a sharp-edged frosted box with almost no fill on it.
 pub fn region(draw_list: &[DrawCmd]) -> Vec<Px> {
     let mut out = Vec::new();
     for c in draw_list.iter().filter(|c| c.blur && c.opacity >= WHOLE) {
@@ -34,9 +40,21 @@ pub fn region(draw_list: &[DrawCmd]) -> Vec<Px> {
     out
 }
 
+/// One shape's region, as `region` finds a drawn layer's: a box with corner radii `radius`
+/// (clockwise from the top left), or a concave corner filled at `fillet`. For a picture drawn
+/// without the scene (a still surface) whose shapes are known.
+pub fn shape(r: Rect, radius: [f32; 4], fillet: Option<crate::scene::Corner>) -> Vec<Px> {
+    let mut out = Vec::new();
+    match fillet {
+        Some(c) => self::fillet(r, c, &mut |p| out.push(p)),
+        None => rounded(r, radius, &mut |p| out.push(p)),
+    }
+    out
+}
+
 /// `r` with corner radii `radius` (clockwise from the top left, fitted as drawn), as
-/// rectangles inside it: the straight middle, then each corner band in slabs, every slab as
-/// wide as both its side curves allow over its whole height.
+/// rectangles: the straight middle, then each corner band a rectangle per pixel row, its ends
+/// at the pixels the side curves cross at the row's middle, each in when its centre is in.
 fn rounded(r: Rect, radius: [f32; 4], out: &mut impl FnMut(Px)) {
     if r.w <= 0.0 || r.h <= 0.0 {
         return;
@@ -64,19 +82,25 @@ fn rounded(r: Rect, radius: [f32; 4], out: &mut impl FnMut(Px)) {
     if r.h - bottom > top {
         whole(Rect::new(r.x, r.y + top, r.w, r.h - bottom - top), out);
     }
+    // Each pixel row the band `y0..y1` (from the top) crosses: the shape's width at the row's
+    // middle, its ends rounded to the nearest pixel edge.
     let mut band = |y0: f32, y1: f32| {
         if y1 <= y0 {
             return;
         }
-        let steps = ((y1 - y0).ceil() as u32).clamp(4, 32);
-        let slab = (y1 - y0) / steps as f32;
-        for i in 0..steps {
-            let (a, b) = (y0 + i as f32 * slab, y0 + (i + 1) as f32 * slab);
-            let left = inset(a, tl, bl).max(inset(b, tl, bl));
-            let right = inset(a, tr, br).max(inset(b, tr, br));
-            let w = r.w - left - right;
-            if w > 0.0 {
-                whole(Rect::new(r.x + left, r.y + a, w, slab), out);
+        let (first, last) = ((r.y + y0).floor() as i32, (r.y + y1).ceil() as i32);
+        for py in first..last {
+            let a = (py as f32 - r.y).max(y0);
+            let b = (py as f32 + 1.0 - r.y).min(y1);
+            let mid = (a + b) / 2.0;
+            let p = Px {
+                x0: (r.x + inset(mid, tl, bl)).round() as i32,
+                y0: py,
+                x1: (r.x + r.w - inset(mid, tr, br)).round() as i32,
+                y1: py + 1,
+            };
+            if !p.is_empty() {
+                out(p);
             }
         }
     };
@@ -84,28 +108,53 @@ fn rounded(r: Rect, radius: [f32; 4], out: &mut impl FnMut(Px)) {
     band(r.h - bottom, r.h);
 }
 
-/// A concave corner (`Content::Fillet`) as slabs: each row from the filled corner's side to
-/// where the quarter circle cuts it, never past the curve.
+/// A concave corner (`Content::Fillet`) as a rectangle per pixel row: from the filled corner's
+/// side to where the quarter circle's cut crosses the row's middle, rounded to a pixel edge.
 fn fillet(r: Rect, corner: crate::scene::Corner, out: &mut impl FnMut(Px)) {
     let s = r.w.min(r.h);
     if s <= 0.0 {
         return;
     }
     let (sx, sy) = corner.signs();
-    let steps = (s.ceil() as u32).clamp(4, 32);
-    let slab = s / steps as f32;
-    for i in 0..steps {
-        // Rows counted from the filled edge: the cut is nearest there.
-        let (d0, d1) = (i as f32 * slab, (i + 1) as f32 * slab);
-        // Width filled at distance d from the filled edge, along the row (circle centred s, s).
-        let filled = |d: f32| s - (s * s - (s - d) * (s - d)).max(0.0).sqrt();
-        let w = filled(d0).min(filled(d1));
+    // Width filled at distance d from the filled edge, along the row (the continuous corner's
+    // quarter centred s, s, as drawn: `compositor::draw_fillet`).
+    let n = crate::compositor::CONTINUOUS;
+    let filled = |d: f32| {
+        let u = ((s - d) / s).clamp(0.0, 1.0);
+        s - s * (1.0 - u.powf(n)).max(0.0).powf(1.0 / n)
+    };
+    // The corner's square, at the box's filled corner: its rows from the square's top, the
+    // distance from the filled edge counted from the top (filled at the top) or the bottom.
+    let y = if sy < 0.0 { r.y } else { r.y + r.h - s };
+    let (first, last) = (y.floor() as i32, (y + s).ceil() as i32);
+    for py in first..last {
+        let (a, b) = ((py as f32 - y).max(0.0), (py as f32 + 1.0 - y).min(s));
+        if b <= a {
+            continue;
+        }
+        let mid = (a + b) / 2.0;
+        let w = filled(if sy < 0.0 { mid } else { s - mid });
         if w <= 0.0 {
             continue;
         }
-        let x = if sx < 0.0 { r.x } else { r.x + r.w - w };
-        let y = if sy < 0.0 { r.y + d0 } else { r.y + r.h - d1 };
-        whole(Rect::new(x, y, w, slab), out);
+        let p = if sx < 0.0 {
+            Px {
+                x0: r.x.round() as i32,
+                y0: py,
+                x1: (r.x + w).round() as i32,
+                y1: py + 1,
+            }
+        } else {
+            Px {
+                x0: (r.x + r.w - w).round() as i32,
+                y0: py,
+                x1: (r.x + r.w).round() as i32,
+                y1: py + 1,
+            }
+        };
+        if !p.is_empty() {
+            out(p);
+        }
     }
 }
 
@@ -163,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pill_stays_inside_its_curve_and_reaches_its_ends() {
+    fn a_pill_follows_its_curve_and_reaches_its_ends() {
         let rs = all(Rect::new(0.0, 0.0, 100.0, 34.0), 17.0);
         // The middle row spans the whole width; the top row is inset (the curve).
         assert!(rs.iter().any(|r| r.x0 == 0 && r.x1 == 100), "{rs:?}");

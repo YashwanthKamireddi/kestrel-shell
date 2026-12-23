@@ -2,14 +2,14 @@
 //! from iced_layershell's (MIT) with everything for drawing taken out: kestrel draws every
 //! surface itself (`kestrel-scene`), on its own queue of this connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use calloop::LoopHandle;
 
 use crate::cursor::CursorShape;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
-use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryHandler, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym};
 use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
@@ -30,11 +30,13 @@ use smithay_client_toolkit::{
     delegate_registry, delegate_seat, delegate_session_lock, delegate_xdg_shell,
     delegate_xdg_window,
 };
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use wayland_client::protocol::{
+    wl_callback::{self, WlCallback},
     wl_keyboard::WlKeyboard, wl_output::WlOutput, wl_pointer::WlPointer, wl_seat::WlSeat,
     wl_surface::WlSurface,
 };
-use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
 use crate::event::{Event, keyboard, mouse, window};
 use crate::geom::Point;
@@ -88,6 +90,9 @@ pub(crate) struct State {
     pub ids: HashMap<SurfaceId, WlSurface>,
     pub outputs: HashMap<WlOutput, OutputInfo>,
     next_output: u32,
+    /// Outputs announced after start, by global name, not bound until a `wl_display.sync`
+    /// answers (`OutputSync`).
+    unbound_outputs: HashSet<u32>,
 
     pub keyboard: Option<WlKeyboard>,
     pub keyboard_focus: Option<SurfaceId>,
@@ -100,6 +105,10 @@ pub(crate) struct State {
     cursor_device: Option<WpCursorShapeDeviceV1>,
     enter_serial: u32,
     cursor_shown: CursorShape,
+    /// xdg-activation (`crate::activation`), when the compositor has it, and the last press its
+    /// tokens are bound to.
+    pub activation: Option<XdgActivationV1>,
+    pub last_press: Option<crate::activation::Press>,
 
     // What happened since the loop last looked, in order.
     /// Input as it came, each with where the pointer was on its surface at that moment (not
@@ -142,6 +151,7 @@ impl State {
             ids: HashMap::new(),
             outputs: HashMap::new(),
             next_output: 0,
+            unbound_outputs: HashSet::new(),
             keyboard: None,
             keyboard_focus: None,
             modifiers: keyboard::Modifiers::empty(),
@@ -151,6 +161,8 @@ impl State {
             cursor_device: None,
             enter_serial: 0,
             cursor_shown: CursorShape::Default,
+            activation: None,
+            last_press: None,
             events: Vec::new(),
             output_events: Vec::new(),
             lock_events: Vec::new(),
@@ -382,10 +394,17 @@ impl SeatHandler for State {
                         self.loop_handle.clone(),
                         Box::new(|state, _, event| state.key(&event, true)),
                     )
+                    // No keyboard means nothing can be typed (the launcher, a password):
+                    // never silent (a keymap xkbcommon cannot compile, for one).
+                    .inspect_err(|e| log::error!("the keyboard could not be set up: {e}"))
                     .ok();
             }
             Capability::Pointer if self.pointer.is_none() => {
-                self.pointer = self.seat.get_pointer(qh, &seat).ok();
+                self.pointer = self
+                    .seat
+                    .get_pointer(qh, &seat)
+                    .inspect_err(|e| log::error!("the pointer could not be set up: {e}"))
+                    .ok();
             }
             _ => {}
         }
@@ -426,6 +445,47 @@ impl SeatHandler for State {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
 }
 
+/// The keyboard's modifiers as the seat last said (`modifiers`), one bit set per
+/// `keyboard::Modifiers` flag.
+static MODIFIERS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The modifiers held now, as the seat last said (`wl_keyboard.modifiers`): what a click or a
+/// key means with Ctrl, Shift or Alt is read here at that moment, from the seat itself. A copy
+/// kept by a surface from the modifier events it is sent goes stale as soon as those events
+/// go elsewhere (the file picker's, once panels were drawn on the bar's surface: Ctrl- and
+/// Shift-clicks and Alt+arrows did nothing, 2026-12-16).
+pub fn modifiers() -> keyboard::Modifiers {
+    keyboard::Modifiers::from_bits(MODIFIERS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// When the newest key or button press happened (`last_press`).
+static LAST_PRESS: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Notes a press at the compositor's `time` (`wl_keyboard.key`, `wl_pointer.button`:
+/// milliseconds; Hyprland's, as wlroots' and libinput's, are CLOCK_MONOTONIC, this process's
+/// `Instant` clock) as an `Instant`. A time that does not fit (another clock, or older than a
+/// few seconds) is not kept.
+fn pressed_at(time: u32) {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let now_ms = (ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32;
+    let ago = now_ms.wrapping_sub(time);
+    let at = (ago < 5_000)
+        .then(|| {
+            std::time::Instant::now().checked_sub(std::time::Duration::from_millis(ago.into()))
+        })
+        .flatten();
+    if let Ok(mut l) = LAST_PRESS.lock() {
+        *l = at;
+    }
+}
+
+/// When the newest key or button press on one of this app's surfaces happened, by the
+/// compositor's own time on it (none: it gave none this process's clock can read). For
+/// measuring an input to the screen (the shell's `latency`).
+pub fn last_press() -> Option<std::time::Instant> {
+    LAST_PRESS.lock().ok().and_then(|l| *l)
+}
+
 impl State {
     /// Queues `e` for surface `id` with where the pointer is on it now (`events`).
     fn push_event(&mut self, id: SurfaceId, e: Event) {
@@ -433,8 +493,24 @@ impl State {
         self.events.push((id, e, at));
     }
 
+    /// A key or button press with `serial` on `surface`: what an activation token is bound to
+    /// (`crate::activation`).
+    fn pressed(&mut self, serial: u32, surface: Option<SurfaceId>) {
+        if let Some(surface) = surface {
+            self.last_press = Some(crate::activation::Press {
+                serial,
+                surface,
+                at: std::time::Instant::now(),
+            });
+        }
+    }
+
     fn key(&mut self, event: &KeyEvent, repeat: bool) {
         if let Some(id) = self.keyboard_focus {
+            // A repeat comes from the loop's own timer: no time of the compositor's.
+            if !repeat {
+                pressed_at(event.time);
+            }
             let text = event
                 .utf8
                 .clone()
@@ -464,6 +540,9 @@ impl KeyboardHandler for State {
         _: &[Keysym],
     ) {
         self.keyboard_focus = self.id_of(surface);
+        if let Some(id) = self.keyboard_focus {
+            self.push_event(id, Event::Keyboard(keyboard::Event::Entered));
+        }
     }
 
     fn leave(
@@ -474,7 +553,9 @@ impl KeyboardHandler for State {
         _: &WlSurface,
         _: u32,
     ) {
-        self.keyboard_focus = None;
+        if let Some(id) = self.keyboard_focus.take() {
+            self.push_event(id, Event::Keyboard(keyboard::Event::Left));
+        }
     }
 
     fn press_key(
@@ -482,9 +563,10 @@ impl KeyboardHandler for State {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &WlKeyboard,
-        _: u32,
+        serial: u32,
         event: KeyEvent,
     ) {
+        self.pressed(serial, self.keyboard_focus);
         self.key(&event, false);
     }
 
@@ -531,6 +613,7 @@ impl KeyboardHandler for State {
             }
         }
         self.modifiers = ours;
+        MODIFIERS.store(ours.bits(), std::sync::atomic::Ordering::Relaxed);
         if let Some(id) = self.keyboard_focus {
             self.push_event(id, Event::Keyboard(keyboard::Event::ModifiersChanged(ours)));
         }
@@ -594,7 +677,13 @@ impl PointerHandler for State {
                     self.cursor = at;
                     mouse::Event::CursorMoved { position: at }
                 }
-                PointerEventKind::Press { button, .. } => {
+                PointerEventKind::Press {
+                    button,
+                    time,
+                    serial,
+                } => {
+                    pressed_at(time);
+                    self.pressed(serial, Some(id));
                     mouse::Event::ButtonPressed(button_of(button))
                 }
                 PointerEventKind::Release { button, .. } => {
@@ -734,11 +823,79 @@ fn key_of(keysym: Keysym) -> keyboard::Key {
     Key::Named(named)
 }
 
+/// An output announced after start (a screen plugged in or woken), bound only once the
+/// compositor has answered a `wl_display.sync` sent after its announcement, and not at all if
+/// it was removed before that answer. Hyprland destroys a retired output's global at once
+/// (`retireOutputGlobal`, no `wl_fixes`), and a bind that reaches it after that is a protocol
+/// error that ends the client: on a monitor flicker at wake (2026-12-14 07:48:07) the shell,
+/// the tint, the prompts, the portal and an app all died in the same millisecond, each with
+/// a bind in flight. The answer comes after every event sent before it, so an output gone by
+/// then is never bound; the window left is the round trip after the answer, which only the
+/// compositor can close (wlroots keeps a removed global 5 s). winit PR #4867 does the same.
+/// The outputs there at start are bound with the first round trip (`OutputState::new`).
+pub(crate) struct OutputSync(u32);
+
 impl ProvidesRegistryState for State {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
     }
-    smithay_client_toolkit::registry_handlers!(OutputState, SeatState);
+
+    fn runtime_add_global(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        name: u32,
+        interface: &str,
+        version: u32,
+    ) {
+        if interface == "wl_output" {
+            self.unbound_outputs.insert(name);
+            conn.display().sync(qh, OutputSync(name));
+            return;
+        }
+        <SeatState as RegistryHandler<Self>>::new_global(self, conn, qh, name, interface, version);
+    }
+
+    fn runtime_remove_global(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        name: u32,
+        interface: &str,
+    ) {
+        // Gone before it was bound: nothing of it exists here (SCTK's output state would
+        // panic on a removal of an output it never had).
+        if interface == "wl_output" && self.unbound_outputs.remove(&name) {
+            return;
+        }
+        <OutputState as RegistryHandler<Self>>::remove_global(self, conn, qh, name, interface);
+        <SeatState as RegistryHandler<Self>>::remove_global(self, conn, qh, name, interface);
+    }
+}
+
+impl Dispatch<WlCallback, OutputSync> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        sync: &OutputSync,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        // Still announced: bound now (its `new_output` follows its first `done`).
+        if let wl_callback::Event::Done { .. } = event
+            && state.unbound_outputs.remove(&sync.0)
+        {
+            <OutputState as RegistryHandler<Self>>::new_global(
+                state,
+                conn,
+                qh,
+                sync.0,
+                "wl_output",
+                0,
+            );
+        }
+    }
 }
 
 delegate_compositor!(State);

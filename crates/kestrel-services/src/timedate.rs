@@ -3,7 +3,6 @@
 //! it without a prompt; otherwise kestrel's own password prompt appears).
 
 use super::dbus;
-use zbus::Connection;
 
 const TD: &str = "org.freedesktop.timedate1";
 const PATH: &str = "/org/freedesktop/timedate1";
@@ -39,7 +38,7 @@ pub async fn read() -> State {
 
 /// Sets the time zone ("Europe/Paris"); Err with a plain reason.
 pub async fn set_timezone(zone: String) -> Result<(), String> {
-    let c = Connection::system().await.map_err(|e| e.to_string())?;
+    let c = dbus::system_asking().await.map_err(|e| e.to_string())?;
     let p = dbus::proxy(&c, TD, PATH, TD)
         .await
         .map_err(|e| e.to_string())?;
@@ -54,7 +53,7 @@ pub async fn set_timezone(zone: String) -> Result<(), String> {
 
 /// Sets the clock from the network (or not).
 pub async fn set_ntp(on: bool) -> Result<(), String> {
-    let c = Connection::system().await.map_err(|e| e.to_string())?;
+    let c = dbus::system_asking().await.map_err(|e| e.to_string())?;
     let p = dbus::proxy(&c, TD, PATH, TD)
         .await
         .map_err(|e| e.to_string())?;

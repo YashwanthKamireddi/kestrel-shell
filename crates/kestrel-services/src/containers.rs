@@ -77,23 +77,25 @@ async fn request(method: &str, path: &str) -> Result<String, String> {
         .await
         .map_err(|_| "The container engine did not answer".to_string())?
         .map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let (head, body) = text
-        .split_once("\r\n\r\n")
+    // Bytes until the body is whole: a chunk ends at any byte (Go's server cuts every 4 KB),
+    // so text decoded before joining split characters and its slices fell inside them.
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "A broken answer".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let body = &raw[split + 4..];
     let status = head
         .split_whitespace()
         .nth(1)
         .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = if head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        dechunk(body)
+        .ok_or_else(|| "An answer without a status".to_string())?;
+    let body = if head.contains("transfer-encoding: chunked") {
+        dechunk(body)?
     } else {
-        body.to_string()
+        body.to_vec()
     };
+    let body = String::from_utf8(body).map_err(|e| format!("The answer is not text: {e}"))?;
     if (200..300).contains(&status) {
         Ok(body)
     } else {
@@ -101,21 +103,30 @@ async fn request(method: &str, path: &str) -> Result<String, String> {
     }
 }
 
-/// A chunked body joined back into one.
-fn dechunk(body: &str) -> String {
-    let mut out = String::new();
+/// A chunked body joined back into one, as bytes; a broken one is an error.
+fn dechunk(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
     let mut rest = body;
-    while let Some((size, after)) = rest.split_once("\r\n") {
-        let Ok(n) = usize::from_str_radix(size.trim(), 16) else {
-            break;
-        };
-        if n == 0 || after.len() < n {
-            break;
+    loop {
+        let line = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("A chunked answer cut short")?;
+        let size = std::str::from_utf8(&rest[..line]).map_err(|e| e.to_string())?;
+        // A size may carry extensions after ';'.
+        let size = size.split(';').next().unwrap_or("").trim();
+        let n =
+            usize::from_str_radix(size, 16).map_err(|_| format!("A bad chunk size {size:?}"))?;
+        let after = &rest[line + 2..];
+        if n == 0 {
+            return Ok(out);
         }
-        out.push_str(&after[..n]);
-        rest = after[n..].trim_start_matches("\r\n");
+        if after.len() < n {
+            return Err("A chunked answer cut short".into());
+        }
+        out.extend_from_slice(&after[..n]);
+        rest = after[n..].strip_prefix(b"\r\n").unwrap_or(&after[n..]);
     }
-    out
 }
 
 /// Every container, running ones first.
@@ -209,8 +220,19 @@ mod tests {
     #[test]
     fn a_chunked_body_is_joined() {
         assert_eq!(
-            dechunk("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
-            "hello world"
+            dechunk(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").as_deref(),
+            Ok(&b"hello world"[..])
         );
+    }
+
+    #[test]
+    fn a_character_split_across_chunks_is_whole_and_a_cut_answer_is_an_error() {
+        // "é" is two bytes, here in two chunks.
+        let body = b"2\r\na\xc3\r\n1\r\n\xa9\r\n0\r\n\r\n";
+        assert_eq!(
+            String::from_utf8(dechunk(body).unwrap()).unwrap(),
+            "a\u{e9}"
+        );
+        assert!(dechunk(b"5\r\nhel").is_err());
     }
 }

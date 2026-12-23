@@ -72,12 +72,10 @@ fn roots() -> &'static Vec<PathBuf> {
     })
 }
 
-fn search(name: &str) -> Option<PathBuf> {
-    let p = Path::new(name);
-    if p.is_absolute() {
-        return p.is_file().then(|| p.to_path_buf());
-    }
-    for root in roots() {
+/// `name` in these theme folders, in the freedesktop layouts (size/kind or kind/size), SVG
+/// before PNG, the sizes in `SIZES`' order.
+fn search_roots<'a>(roots: impl IntoIterator<Item = &'a PathBuf>, name: &str) -> Option<PathBuf> {
+    for root in roots {
         for size in SIZES {
             for kind in KINDS {
                 for (layout, ext) in [
@@ -93,6 +91,84 @@ fn search(name: &str) -> Option<PathBuf> {
                 }
             }
         }
+    }
+    None
+}
+
+/// `name` in an app's own icon theme path (a tray item's `IconThemePath`, as the
+/// StatusNotifierItem spec has it: a folder searched before the system themes). It may be a
+/// theme folder itself, a folder of themes (`…/icons` holding `hicolor`), or hold the file flat.
+/// Blocking: off the UI thread.
+pub fn lookup_in(theme_path: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || !theme_path.is_dir() {
+        return None;
+    }
+    for ext in ["svg", "png"] {
+        let f = theme_path.join(format!("{name}.{ext}"));
+        if f.is_file() {
+            return Some(f);
+        }
+    }
+    let mut roots = vec![theme_path.to_path_buf(), theme_path.join("hicolor")];
+    if let Ok(rd) = std::fs::read_dir(theme_path) {
+        roots.extend(
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && !roots_contains_size(p)),
+        );
+    }
+    // An app's own folder holds whatever sizes it ships (tray marks are often only 16 or 22
+    // px, which the system search's list leaves out): every size folder found, scalable
+    // first, then the largest.
+    for root in &roots {
+        let Ok(rd) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut sizes: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| roots_contains_size(p))
+            .collect();
+        sizes.sort_by_key(|p| {
+            let n = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            std::cmp::Reverse(if n == "scalable" {
+                u32::MAX
+            } else {
+                n.split('x')
+                    .next()
+                    .and_then(|w| w.parse().ok())
+                    .unwrap_or(0)
+            })
+        });
+        for size in sizes {
+            for kind in KINDS {
+                for ext in ["svg", "png"] {
+                    let f = size.join(kind).join(format!("{name}.{ext}"));
+                    if f.is_file() {
+                        return Some(f);
+                    }
+                }
+            }
+        }
+    }
+    search_roots(&roots, name)
+}
+
+/// Whether `p` is a size folder (`22x22`, `scalable`, …), not a theme.
+fn roots_contains_size(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n == "scalable"
+            || (n.split('x').count() == 2 && n.chars().next().is_some_and(|c| c.is_ascii_digit()))
+    })
+}
+
+fn search(name: &str) -> Option<PathBuf> {
+    let p = Path::new(name);
+    if p.is_absolute() {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    if let Some(f) = search_roots(roots(), name) {
+        return Some(f);
     }
     for ext in ["svg", "png", "xpm"] {
         let f = Path::new("/usr/share/pixmaps").join(format!("{name}.{ext}"));
@@ -176,6 +252,16 @@ fn find(name: &str) -> Option<PathBuf> {
 /// together: the callers keep the old ones until then (the cache was emptied, and each name
 /// searched again by whichever caller asked next, which could be the bar's view). A name first
 /// looked up meanwhile was searched after the change, so it stays as found.
+/// Bumped each time the icon folders changed and the names were searched again: pictures
+/// decoded from icon files watch it to drop their copies of files that changed (an app updated
+/// in place keeps the same path for its new icon).
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times the icon folders have changed (see `CHANGES`).
+pub fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn research() {
     let names: Vec<String> = CACHE
         .lock()
@@ -195,6 +281,7 @@ fn research() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_or_insert_default()
         .extend(fresh);
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 pub fn lookup(name: &str) -> Option<PathBuf> {
@@ -228,3 +315,22 @@ pub fn lookup(name: &str) -> Option<PathBuf> {
 /// The most names `lookup` keeps answers for (the apps, tray items and sounds in use are a few
 /// hundred).
 const NAMES_MAX: usize = 4096;
+
+#[cfg(test)]
+mod theme_path_tests {
+    #[test]
+    fn an_apps_own_theme_path_is_searched_in_every_layout() {
+        let d = std::env::temp_dir().join(format!("kestrel-icons-{}", std::process::id()));
+        let file = d.join("hicolor/22x22/apps/app.Tray.png");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"png").unwrap();
+        // A folder of themes, and the theme folder itself.
+        assert_eq!(super::lookup_in(&d, "app.Tray"), Some(file.clone()));
+        assert_eq!(super::lookup_in(&d.join("hicolor"), "app.Tray"), Some(file));
+        // Flat.
+        std::fs::write(d.join("flat.svg"), b"svg").unwrap();
+        assert_eq!(super::lookup_in(&d, "flat"), Some(d.join("flat.svg")));
+        assert_eq!(super::lookup_in(&d, "missing"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

@@ -16,20 +16,19 @@ struct StillView {
 /// and committed, no render thread, no copy kept (the wallpaper on a render thread held ~15 MB
 /// more, measured 2026-11-22).
 #[derive(Default)]
-pub struct Stills(HashMap<SurfaceId, StillView>, Vec<SurfaceId>);
+pub struct Stills(HashMap<SurfaceId, StillView>);
 
 impl Stills {
     /// After every update: each still surface (`live`: the surface and a number for what it
     /// shows) is taken over once configured, follows its size, and is drawn (`draw`: its
-    /// picture at a size, `Some(None)` for nothing, or `None`: not yet, it keeps what it shows
-    /// and is asked again at the next update) when what it shows or its size changed.
+    /// picture at a size and its blur, or `None`: not yet, it keeps what it shows and is asked
+    /// again at the next update) when what it shows or its size changed.
     pub fn sync<'a>(
         &mut self,
         live: &[(SurfaceId, u64)],
-        mut draw: impl FnMut(SurfaceId, u32, u32) -> Option<Option<std::borrow::Cow<'a, Pixmap>>>,
+        mut draw: impl FnMut(SurfaceId, u32, u32) -> Option<Still<'a>>,
     ) {
         self.0.retain(|id, _| live.iter().any(|(s, _)| s == id));
-        self.1.retain(|id| live.iter().any(|(s, _)| s == id));
         for &(id, key) in live {
             let v = match self.0.entry(id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -44,16 +43,14 @@ impl Stills {
                         surface.commit();
                         let _ = conn.flush();
                     });
-                    let Ok(mut target) = Target::new(&h.conn, h.surface, h.size.0, h.size.1)
-                        .map(|t| t.leased(h.lease))
+                    // Its blur region goes with each picture (`Still::blur`): the surface's one
+                    // blur object is the target's.
+                    let Ok(target) = Target::new(&h.conn, h.surface, h.size.0, h.size.1)
+                        .map(|t| t.leased(h.lease).with_blur().still())
                         .inspect_err(|e| log::warn!("still surface: not taken over: {e}"))
                     else {
                         continue;
                     };
-                    // One that fades in shows its first picture see-through.
-                    if self.1.contains(&id) {
-                        target.set_alpha(0.0, false);
-                    }
                     e.insert(StillView {
                         target,
                         size: h.size,
@@ -71,32 +68,17 @@ impl Stills {
                 v.shown = None;
             }
             if v.shown != Some(key) {
-                let Some(picture) = draw(id, v.size.0, v.size.1) else {
+                let Some(still) = draw(id, v.size.0, v.size.1) else {
                     continue;
                 };
-                if v.target.show(picture.as_deref()) {
+                if let Some(region) = still.blur {
+                    v.target.set_blur(region);
+                }
+                if v.target.show(still.picture.as_deref()) {
                     v.shown = Some(key);
                 }
             }
         }
-    }
-
-    /// Surface `id` (not yet shown) shows its first picture fully see-through, for its fade
-    /// in (`set_alpha`).
-    pub fn fade_in(&mut self, id: SurfaceId) {
-        self.1.push(id);
-    }
-
-    /// Surface `id` drawn at `opacity` by the compositor (`Target::set_alpha`), committed now;
-    /// false when it is not shown yet or the compositor cannot.
-    pub fn set_alpha(&mut self, id: SurfaceId, opacity: f32) -> bool {
-        if opacity >= 1.0 {
-            self.1.retain(|s| *s != id);
-        }
-        self.0
-            .get_mut(&id)
-            .filter(|v| v.shown.is_some())
-            .is_some_and(|v| v.target.set_alpha(opacity, true))
     }
 
     /// What surface `id` shows now (the number it was drawn for), none before its first

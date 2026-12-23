@@ -1,6 +1,7 @@
 //! The machine's health, for the few notices worth a notification (GNOME's housekeeping
 //! plugin, gsd-disk-space.c, and Cockpit's failed units): disks nearly full, and the user's
-//! systemd units that failed. No memory or OOM watching.
+//! systemd units that failed, apps the system closed because memory ran out, and programs that
+//! crashed.
 
 use futures::{SinkExt, Stream, StreamExt};
 use std::time::Duration;
@@ -27,8 +28,8 @@ impl Low {
 }
 
 /// GNOME's thresholds (gsd-disk-space.c with its schema's defaults): low when no more than 5 %
-/// is free and no more than 1 GB. A big disk with 5 % free still has plenty; a small one with
-/// 1 GB free is not full.
+/// is free and no more than 1 GiB (gsd's GIGABYTE is 1024³ bytes). A big disk with 5 % free
+/// still has plenty; a small one with 1 GiB free is not full.
 pub fn is_low(free: u64, size: u64) -> bool {
     const PERCENT: f64 = 0.05;
     const BYTES: u64 = 1 << 30;
@@ -74,16 +75,6 @@ pub fn low_now() -> Vec<Low> {
         }
     }
     out
-}
-
-/// What is left, the way people say it: "640 MB", "1.2 GB".
-pub fn left(bytes: u64) -> String {
-    let mb = bytes as f64 / 1e6;
-    if mb < 1000.0 {
-        format!("{mb:.0} MB")
-    } else {
-        format!("{:.1} GB", mb / 1000.0)
-    }
 }
 
 /// The low filesystems: sent at each check while there are any (the shell decides whether it
@@ -182,26 +173,31 @@ fn note(e: &zbus::Error) {
 /// first list is what was failed before; the shell tells only of units that join it later.
 pub fn failed_units() -> impl Stream<Item = Vec<Failed>> {
     crate::stream::channel(2, async |mut out| {
-        let Ok(c) = zbus::Connection::session().await else {
-            return;
+        // Its calls give up after `dbus::CALL_TIMEOUT` (a plain connection waited forever on a
+        // wedged systemd), and every early end says why in the log.
+        let c = match crate::dbus::connect(crate::dbus::Bus::Session).await {
+            Ok(c) => c,
+            Err(e) => return note(&e),
         };
-        let Ok(manager) = crate::dbus::proxy(
+        let manager = match crate::dbus::proxy(
             &c,
             SYSTEMD,
             "/org/freedesktop/systemd1",
             "org.freedesktop.systemd1.Manager",
         )
         .await
-        else {
-            return;
+        {
+            Ok(m) => m,
+            Err(e) => return note(&e),
         };
         let subscribed: zbus::Result<()> = manager.call("Subscribe", &()).await;
         if let Err(e) = subscribed {
             note(&e);
             return;
         }
-        let Ok(mut changes) = crate::dbus::changes(&c, SYSTEMD).await else {
-            return;
+        let mut changes = match crate::dbus::changes(&c, SYSTEMD).await {
+            Ok(changes) => changes,
+            Err(e) => return note(&e),
         };
         let mut last = None;
         loop {
@@ -225,9 +221,285 @@ pub fn failed_units() -> impl Stream<Item = Vec<Failed>> {
     })
 }
 
+// --- Apps closed for memory -------------------------------------------------------------------
+
+/// The app a unit is: "app-kestrel-kitty-1a2b3c4d.service" is kitty, "app-org.chromium.Chromium-
+/// 1648.scope" is org.chromium.Chromium (the systemd desktop-environment naming: app-
+/// [launcher-]ID-RANDOM). None for a unit that is not an app's.
+pub fn app_of_unit(unit: &str) -> Option<String> {
+    let rest = unit.strip_prefix("app-")?;
+    let rest = rest
+        .strip_suffix(".service")
+        .or_else(|| rest.strip_suffix(".scope"))?;
+    // The random part after the last dash, then kestrel's own launcher word.
+    let (id, _) = rest.rsplit_once('-')?;
+    let id = id.strip_prefix("kestrel-").unwrap_or(id);
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// A unit's name from its systemd object path ("/org/freedesktop/systemd1/unit/app_2dkitty_2eservice"
+/// is "app-kitty.service": bus-escaped, `_XX` a byte in hex).
+fn unit_of_path(path: &str) -> Option<String> {
+    let esc = path.strip_prefix("/org/freedesktop/systemd1/unit/")?;
+    let b = esc.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'_' && i + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Apps the system closed because memory ran out, as each happens: the user's systemd marks the
+/// app's unit `Result=oom-kill` (the kernel's OOM killer or systemd-oomd ended it), which an app
+/// unit only gets that way (KDE Plasma 6.3's notice). Each app runs as its unit
+/// (`systemd::launch`, or the scope Chromium makes itself); before, such an app just vanished.
+pub fn apps_killed() -> impl Stream<Item = String> {
+    crate::stream::channel(4, async |mut out| {
+        let c = match crate::dbus::connect(crate::dbus::Bus::Session).await {
+            Ok(c) => c,
+            Err(e) => return note(&e),
+        };
+        let manager = match crate::dbus::proxy(
+            &c,
+            SYSTEMD,
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => return note(&e),
+        };
+        let subscribed: zbus::Result<()> = manager.call("Subscribe", &()).await;
+        if let Err(e) = subscribed {
+            return note(&e);
+        }
+        let rule = match zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(SYSTEMD)
+            .and_then(|r| r.interface("org.freedesktop.DBus.Properties"))
+            .and_then(|r| r.member("PropertiesChanged"))
+            .and_then(|r| r.path_namespace("/org/freedesktop/systemd1/unit"))
+        {
+            Ok(r) => r.build(),
+            Err(e) => return note(&e),
+        };
+        let mut signals = match zbus::MessageStream::for_match_rule(rule, &c, Some(64)).await {
+            Ok(s) => s,
+            Err(e) => return note(&e),
+        };
+        while let Some(m) = signals.next().await {
+            let Ok(m) = m else { continue };
+            type Changed = (
+                String,
+                std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+                Vec<String>,
+            );
+            let Ok((iface, changed, _)) = m.body().deserialize::<Changed>() else {
+                continue;
+            };
+            if iface != "org.freedesktop.systemd1.Service"
+                && iface != "org.freedesktop.systemd1.Scope"
+            {
+                continue;
+            }
+            let oom = changed
+                .get("Result")
+                .and_then(|v| String::try_from(v.clone()).ok())
+                .is_some_and(|r| r == "oom-kill");
+            if !oom {
+                continue;
+            }
+            let Some(unit) = m.header().path().and_then(|p| unit_of_path(p.as_str())) else {
+                continue;
+            };
+            let Some(app) = app_of_unit(&unit) else {
+                continue;
+            };
+            log::error!("{unit}: closed by the system, memory ran out");
+            // Its name as its desktop entry gives it (read off the async threads).
+            let name = match tokio::task::spawn_blocking({
+                let app = app.clone();
+                move || crate::apps::name_for_class(&app)
+            })
+            .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    log::error!("{unit}: its app's name not read ({e})");
+                    app
+                }
+            };
+            if out.send(name).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+// --- Programs that crashed ---------------------------------------------------------------------
+
+/// Where systemd-coredump keeps each crash's core (`Storage=external`, the default), one file
+/// per crash, readable by its owner (an ACL); a crash it does not keep is not told.
+const COREDUMPS: &str = "/var/lib/systemd/coredump";
+/// The same program's crashes told once a minute at most (Omarchy's crash watch: a program
+/// crashing in a loop is one notice, not a stream).
+const CRASH_QUIET: Duration = Duration::from_secs(60);
+/// At start, a kestrel crash this recent is told: it was this shell's last run, restarted.
+const OWN_CRASH: Duration = Duration::from_secs(120);
+
+/// A program that crashed: its process name and pid (what `coredumpctl info` takes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Crash {
+    /// The name it is known by (its desktop entry's, else its process name).
+    pub name: String,
+    pub program: String,
+    pub pid: u32,
+    /// When, from the file name (microseconds since 1970).
+    pub at_us: u64,
+}
+
+/// A core's file name read: "core.COMM.UID.BOOT_ID.PID.USEC[.zst|.lz4|.xz]", COMM with its dots,
+/// slashes and spaces written `\xHH` (systemd's coredump.c `make_filename`). Only `uid`'s.
+pub fn crash_of_file(name: &str, uid: u32) -> Option<Crash> {
+    let parts: Vec<&str> = name.strip_prefix("core.")?.split('.').collect();
+    let (comm, u, _boot, pid, at) = match parts.as_slice() {
+        [c, u, b, p, t] | [c, u, b, p, t, _] => (*c, *u, *b, *p, *t),
+        _ => return None,
+    };
+    if u.parse::<u32>().ok()? != uid {
+        return None;
+    }
+    let mut program = Vec::with_capacity(comm.len());
+    let b = comm.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], b.get(i + 1)) {
+            (b'\\', Some(b'x')) if i + 4 <= b.len() => {
+                let hex = std::str::from_utf8(&b[i + 2..i + 4]).ok()?;
+                program.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 4;
+            }
+            (c, _) => {
+                program.push(c);
+                i += 1;
+            }
+        }
+    }
+    let program = String::from_utf8_lossy(&program).into_owned();
+    Some(Crash {
+        name: program.clone(),
+        program,
+        pid: pid.parse().ok()?,
+        at_us: at.parse().ok()?,
+    })
+}
+
+/// The user's programs that crash, as systemd-coredump keeps each one's core (the folder
+/// followed with inotify: no journal reader, nothing polled). At start, a kestrel crash of the
+/// last two minutes is told too: the shell that crashed could not tell it. Each program at most
+/// once a minute; the same crash never twice.
+pub fn apps_crashed() -> impl Stream<Item = Crash> {
+    crate::stream::channel(4, async |mut out| {
+        // Safety: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let Ok(ino) = inotify::Inotify::init() else {
+            return;
+        };
+        // Its core made in place or moved into it (written under a temporary name first).
+        let mask = inotify::WatchMask::CREATE | inotify::WatchMask::MOVED_TO;
+        if let Err(e) = ino.watches().add(COREDUMPS, mask) {
+            log::info!("crashes: {COREDUMPS} not followed ({e})");
+            return std::future::pending().await;
+        }
+        let Ok(mut events) = ino.into_event_stream([0u8; 1024]) else {
+            return;
+        };
+        let mut told: std::collections::HashMap<String, std::time::Instant> =
+            std::collections::HashMap::new();
+        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let now_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        let own: Vec<Crash> = std::fs::read_dir(COREDUMPS)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| crash_of_file(&e.file_name().to_string_lossy(), uid))
+            .filter(|c| {
+                c.program == "kestrel"
+                    && now_us.saturating_sub(c.at_us) < OWN_CRASH.as_micros() as u64
+            })
+            .collect();
+        for c in own {
+            seen.insert(c.pid);
+            told.insert(c.program.clone(), std::time::Instant::now());
+            if out.send(c).await.is_err() {
+                return;
+            }
+        }
+        while let Some(e) = events.next().await {
+            let Ok(e) = e else { continue };
+            let Some(c) = e
+                .name
+                .as_deref()
+                .and_then(|n| crash_of_file(&n.to_string_lossy(), uid))
+            else {
+                continue;
+            };
+            if !seen.insert(c.pid) {
+                continue;
+            }
+            log::warn!("{} (pid {}) crashed", c.program, c.pid);
+            let now = std::time::Instant::now();
+            if told
+                .get(&c.program)
+                .is_some_and(|t| now.duration_since(*t) < CRASH_QUIET)
+            {
+                continue;
+            }
+            told.insert(c.program.clone(), now);
+            // Its name as its desktop entry gives it (read off the async threads).
+            let program = c.program.clone();
+            let name = tokio::task::spawn_blocking(move || crate::apps::name_for_class(&program))
+                .await
+                .unwrap_or_else(|_| c.program.clone());
+            if out.send(Crash { name, ..c }).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_apps_unit_names_its_app_and_its_path_its_unit() {
+        assert_eq!(
+            app_of_unit("app-kestrel-kitty-1a2b3c4d.service").as_deref(),
+            Some("kitty")
+        );
+        assert_eq!(
+            app_of_unit("app-org.chromium.Chromium-1648.scope").as_deref(),
+            Some("org.chromium.Chromium")
+        );
+        assert_eq!(app_of_unit("kestrel.service"), None);
+        assert_eq!(
+            unit_of_path("/org/freedesktop/systemd1/unit/app_2dkitty_2d1_2eservice").as_deref(),
+            Some("app-kitty-1.service")
+        );
+    }
 
     #[test]
     fn low_is_gnomes_rule() {
@@ -238,6 +510,27 @@ mod tests {
         assert!(is_low(GB * 8 / 10, 500 * GB));
         // 0.8 GB free of a 10 GB partition is 8 %: not low.
         assert!(!is_low(GB * 8 / 10, 10 * GB));
+    }
+
+    /// Names systemd-coredump wrote on the development machine (2026-12-17), and its escapes.
+    #[test]
+    fn a_cores_file_name_says_who_crashed() {
+        let name =
+            "core.Xwayland.1000.dc3d4791eba8467b9ed1f8d46ebdfc91.564280.1797521583000000.zst";
+        assert_eq!(
+            crash_of_file(name, 1000),
+            Some(Crash {
+                name: "Xwayland".into(),
+                program: "Xwayland".into(),
+                pid: 564280,
+                at_us: 1797521583000000
+            })
+        );
+        assert_eq!(crash_of_file(name, 1001), None, "another user's");
+        let web = "core.Web\\x20Content.1000.dc3d.42.1797521583000000";
+        assert_eq!(crash_of_file(web, 1000).unwrap().program, "Web Content");
+        assert_eq!(crash_of_file(".#core.Xwayland.1000.x.1.2", 1000), None);
+        assert_eq!(crash_of_file("core.too.few", 1000), None);
     }
 
     #[test]

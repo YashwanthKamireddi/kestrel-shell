@@ -19,7 +19,6 @@ use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use glow::HasContext;
@@ -57,6 +56,8 @@ pub enum Show {
     Video(Arc<Player>),
     /// A Shadertoy image shader's source.
     Shader(Arc<str>),
+    /// What was to show cannot play (the host said why): the still, or black with none.
+    Failed,
 }
 
 impl Show {
@@ -66,6 +67,7 @@ impl Show {
             (Show::Still, Show::Still) => true,
             (Show::Video(a), Show::Video(b)) => Arc::ptr_eq(a, b),
             (Show::Shader(a), Show::Shader(b)) => a == b,
+            (Show::Failed, Show::Failed) => true,
             _ => false,
         }
     }
@@ -74,8 +76,6 @@ impl Show {
 /// What the thread tells its host.
 #[derive(Debug)]
 pub enum Event {
-    /// Something is on screen (the still or the first live picture).
-    Shown,
     /// The first live picture of what is shown now (a clip's or a shader's) is on the surface;
     /// said again after each change of what to show.
     Live,
@@ -97,7 +97,6 @@ pub enum Event {
 struct Inbox {
     show: Option<Show>,
     poster: Option<Option<Arc<Pixmap>>>,
-    alpha: Option<f32>,
     resize: Option<(u32, u32)>,
     paused: bool,
     fps: u32,
@@ -110,7 +109,6 @@ struct Shared {
     inbox: Mutex<Inbox>,
     /// Written to wake the thread (an eventfd): commands, and the decoder's news.
     wake: OwnedFd,
-    shown: AtomicBool,
     ended: AtomicBool,
 }
 
@@ -128,7 +126,16 @@ impl Shared {
 /// surface may be taken over next).
 pub struct Live {
     shared: Arc<Shared>,
-    join: Option<JoinHandle<()>>,
+    join: Option<crate::starter::Started>,
+}
+
+/// Marks a live surface's thread ended when dropped.
+struct Ended(Arc<Shared>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.ended.store(true, Ordering::Release);
+    }
 }
 
 /// How a live surface starts.
@@ -167,24 +174,26 @@ impl Live {
                 ..Default::default()
             }),
             wake,
-            shown: AtomicBool::new(false),
             ended: AtomicBool::new(false),
         });
         let s = shared.clone();
-        let join = std::thread::Builder::new()
-            .name("kestrel-live".into())
-            .spawn(move || {
-                // Raised as the render threads are (the shell's rtkit request, a short slice):
-                // a frame callback answered late is a late picture.
-                crate::thread::thread_started();
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Run::new(target, &s, Box::new(events)).run();
-                }));
-                if ran.is_err() {
-                    log::error!("live wallpaper: its thread ended by a panic");
-                }
-                s.ended.store(true, Ordering::Release);
-            })?;
+        // Ended however the thread goes, never created included (its work dropped by the
+        // starter): the host sees it.
+        let ended = Ended(shared.clone());
+        // Created by the starter, not here: creating a thread on the UI thread waited for any
+        // library being loaded meanwhile (`crate::starter`).
+        let join = crate::starter::start("kestrel-live", move || {
+            let _ended = ended;
+            // Raised as the render threads are (the shell's rtkit request, a short slice):
+            // a frame callback answered late is a late picture.
+            crate::thread::thread_started();
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Run::new(target, &s, Box::new(events)).run();
+            }));
+            if ran.is_err() {
+                log::error!("live wallpaper: its thread ended by a panic");
+            }
+        });
         Ok(Live {
             shared,
             join: Some(join),
@@ -202,11 +211,6 @@ impl Live {
 
     pub fn set_poster(&self, poster: Option<Arc<Pixmap>>) {
         self.send(|i| i.poster = Some(poster));
-    }
-
-    /// The whole surface at `opacity`, blended by the compositor (a cross-fade).
-    pub fn set_alpha(&self, opacity: f32) {
-        self.send(|i| i.alpha = Some(opacity));
     }
 
     pub fn resize(&self, w: u32, h: u32) {
@@ -231,11 +235,6 @@ impl Live {
         self.send(|i| i.want_poster = true);
     }
 
-    /// Whether something (the still or a live picture) has been shown.
-    pub fn shown(&self) -> bool {
-        self.shared.shown.load(Ordering::Acquire)
-    }
-
     /// Whether its thread still runs.
     pub fn alive(&self) -> bool {
         !self.shared.ended.load(Ordering::Acquire)
@@ -249,11 +248,7 @@ impl Live {
     pub fn release(mut self) {
         self.send(|i| i.quit = true);
         if let Some(j) = self.join.take() {
-            let _ = std::thread::Builder::new()
-                .name("kestrel-reap".into())
-                .spawn(move || {
-                    let _ = j.join();
-                });
+            j.join_then(|| {});
         }
     }
 }
@@ -262,7 +257,7 @@ impl Drop for Live {
     fn drop(&mut self) {
         self.send(|i| i.quit = true);
         if let Some(j) = self.join.take() {
-            let _ = j.join();
+            j.join();
         }
     }
 }
@@ -306,6 +301,19 @@ impl Imported {
                 y.destroy(egl, d, gl);
                 if let Some(uv) = uv {
                     uv.destroy(egl, d, gl);
+                }
+            }
+        }
+    }
+
+    /// The images alone, their context lost to a GPU reset (`dmabuf::Image::release`).
+    fn release(self, egl: &dmabuf::Egl, d: khronos_egl::Display) {
+        match self {
+            Imported::One(i) => i.release(egl, d),
+            Imported::Planes(y, uv) => {
+                y.release(egl, d);
+                if let Some(uv) = uv {
+                    uv.release(egl, d);
                 }
             }
         }
@@ -359,7 +367,11 @@ impl VideoGl {
                 if !graded && self.external.is_none() {
                     self.external = Some(dmabuf::Program::new(gl)?);
                 }
-                let key = rustix::fs::fstat(fd).map_or(0, |s| s.st_ino);
+                // The buffer's identity: its inode. Unknown, every picture would be taken for
+                // the first one imported, one frame shown for good.
+                let key = rustix::fs::fstat(fd)
+                    .map_err(|e| format!("fstat of a decoded picture: {e}"))?
+                    .st_ino;
                 if !self.images.contains_key(&key) {
                     if self.images.len() >= IMAGES {
                         for (_, img) in self.images.drain() {
@@ -424,10 +436,12 @@ impl VideoGl {
                             !hdr_out && matches!(g.mode, colour::Mode::Pq | colour::Mode::Hlg)
                         }) {
                             let peak = self.peak.get_or_insert_with(|| {
+                                // A missing capability, said at error level (info before:
+                                // QA 2026-12-05); once per GL state, as it is kept.
                                 crate::gpu::peak::Peak::new(gl).inspect_err(|e| {
-                                    log::info!(
-                                        "live wallpaper: HDR light not measured ({e}); the \
-                                         clip's metadata sets its tone curve"
+                                    log::error!(
+                                        "live wallpaper: the GPU can't measure HDR light \
+                                         ({e}); the clip's metadata sets its tone curve"
                                     );
                                 })
                             });
@@ -503,10 +517,14 @@ impl VideoGl {
         gl: &glow::Context,
         lost: bool,
     ) {
-        if !lost {
-            for (_, img) in self.images.drain() {
+        for (_, img) in self.images.drain() {
+            if lost {
+                img.release(egl, d);
+            } else {
                 img.destroy(egl, d, gl);
             }
+        }
+        if !lost {
             for p in [self.external.take(), self.plain.take()]
                 .into_iter()
                 .flatten()
@@ -690,6 +708,14 @@ fn grid_at_or_after(at: Instant, period: Duration, t: Instant) -> Instant {
     at + period.mul_f64(k)
 }
 
+/// The GL objects and the EGL window go before the surface's lease, however the thread ends
+/// (a panic unwinding dropped `target` first, the surface destroyed under a live EGL window).
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        self.drop_gl();
+    }
+}
+
 impl<'a> Run<'a> {
     fn new(target: Target, shared: &'a Shared, events: Box<dyn Fn(Event) + Send>) -> Run<'a> {
         target.start_gpu();
@@ -722,12 +748,6 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn shown(&self) {
-        if !self.shared.shown.swap(true, Ordering::AcqRel) {
-            (self.events)(Event::Shown);
-        }
-    }
-
     /// Sleeps until `wait` passes (none: until woken), the compositor sends something, or
     /// the inbox is poked.
     fn wait(&mut self, wait: Option<Duration>) {
@@ -739,7 +759,7 @@ impl<'a> Run<'a> {
 
     /// Takes what the host asked; false: end.
     fn take_inbox(&mut self) -> bool {
-        let (show, poster, alpha, resize) = {
+        let (show, poster, resize) = {
             let mut i = self.shared.lock();
             if i.quit {
                 return false;
@@ -748,12 +768,7 @@ impl<'a> Run<'a> {
             self.fps = i.fps;
             self.accent = i.accent;
             self.want_poster |= std::mem::take(&mut i.want_poster);
-            (
-                i.show.take(),
-                i.poster.take(),
-                i.alpha.take(),
-                i.resize.take(),
-            )
+            (i.show.take(), i.poster.take(), i.resize.take())
         };
         if let Some(p) = poster {
             self.poster = p;
@@ -765,7 +780,11 @@ impl<'a> Run<'a> {
         {
             self.unwatch();
             self.show = s;
-            self.failed = false;
+            self.failed = matches!(self.show, Show::Failed);
+            if self.failed {
+                // Drawn again: black where the still was taken away with it.
+                self.still_on = false;
+            }
             if self.hdr_out {
                 self.drop_gl();
             }
@@ -788,9 +807,6 @@ impl<'a> Run<'a> {
             }
             self.still_on = false;
             self.live_on = false;
-        }
-        if let Some(a) = alpha {
-            self.target.set_alpha(a, true);
         }
         true
     }
@@ -891,7 +907,6 @@ impl<'a> Run<'a> {
         };
         if self.target.show(Some(fitted.as_ref().unwrap_or(&p))) {
             self.still_on = true;
-            self.shown();
         }
     }
 
@@ -941,12 +956,14 @@ impl<'a> Run<'a> {
             }
         }
         if let Err(e) = g.swap() {
-            log::warn!("live wallpaper: {e}; the still shows");
+            // Not made again until the GPU is (a reset clears it): remade at once, a surface
+            // whose every swap fails spun a whole core (QA 2026-12-05).
+            log::error!("live wallpaper: the still's swap failed: {e}");
             self.drop_gl();
+            self.gl_never = Some(e);
             return;
         }
         self.still_on = true;
-        self.shown();
     }
 
     fn fail(&mut self, why: String) {
@@ -994,10 +1011,18 @@ impl<'a> Run<'a> {
                     LiveMade::Done(g) => {
                         // HDR10 as it is: a 10-bit surface described as such, else tone
                         // mapped to SDR as everywhere else.
-                        self.hdr_out = match hdr {
+                        let hdr_out = match hdr {
                             Some(meta) if g.deep => self.target.describe_hdr(&meta),
-                            _ => false,
+                            Some(_) => Err("the driver has no 10-bit config".into()),
+                            None => Ok(()),
                         };
+                        if let Err(e) = &hdr_out {
+                            log::warn!(
+                                "live wallpaper: an HDR clip on an HDR screen is tone mapped \
+                                 to SDR: {e}"
+                            );
+                        }
+                        self.hdr_out = hdr.is_some() && hdr_out.is_ok();
                         if !self.hdr_out {
                             self.target.describe_sdr();
                         }
@@ -1006,7 +1031,8 @@ impl<'a> Run<'a> {
                             match hdr {
                                 Some(h) if self.hdr_out && h.hlg => "as HLG for an HDR screen",
                                 _ if self.hdr_out => "as HDR10 for an HDR screen",
-                                _ => "for an SDR screen",
+                                Some(_) => "tone mapped to SDR on an HDR screen",
+                                None => "for an SDR screen",
                             }
                         );
                         self.gl = Some(g);
@@ -1033,7 +1059,7 @@ impl<'a> Run<'a> {
             match self.show.clone() {
                 Show::Video(p) => self.video_step(&p),
                 Show::Shader(src) => self.shader_step(&src),
-                Show::Still => {}
+                Show::Still | Show::Failed => {}
             }
         }
         self.unwatch();
@@ -1079,7 +1105,9 @@ impl<'a> Run<'a> {
 
     fn video_step(&mut self, p: &Arc<Player>) {
         self.watch(p);
-        if self.paused && self.live_on && !self.fresh {
+        // Held, it draws only to have its picture read back (`want_poster`: the lock screen
+        // shows the desktop's held picture).
+        if self.paused && self.live_on && !self.fresh && !self.want_poster {
             self.wait(None);
             return;
         }
@@ -1108,7 +1136,7 @@ impl<'a> Run<'a> {
             return;
         };
         let new = self.video.as_ref().is_none_or(|v| v.seq != f.seq());
-        if new || !self.live_on {
+        if new || !self.live_on || self.want_poster {
             self.draw_video(f, &p.info().colour);
             return;
         }
@@ -1175,8 +1203,10 @@ impl<'a> Run<'a> {
         let drawn = t0.elapsed();
         self.target.ask_frame();
         if let Err(e) = g.swap() {
-            log::warn!("live wallpaper: {e}; the still shows");
+            // Failed until something changes (a new show, a resize, a GPU reset): made again
+            // at once, a surface whose every swap fails spun a whole core (QA 2026-12-05).
             self.drop_gl();
+            self.fail(format!("swap: {e}"));
             return;
         }
         self.present.committed(Instant::now());
@@ -1204,7 +1234,6 @@ impl<'a> Run<'a> {
         let first = std::mem::take(&mut self.fresh) || !self.told_live;
         self.still_on = false;
         self.last_draw = Some(t0);
-        self.shown();
         (self.events)(Event::Drawn);
         if first {
             self.told_live = true;
@@ -1286,8 +1315,10 @@ impl<'a> Run<'a> {
         shader.draw(gl, &inputs);
         self.target.ask_frame();
         if let Err(e) = g.swap() {
-            log::warn!("live wallpaper: {e}; the still shows");
+            // Failed until something changes (a new show, a resize, a GPU reset): made again
+            // at once, a surface whose every swap fails spun a whole core (QA 2026-12-05).
             self.drop_gl();
+            self.fail(format!("swap: {e}"));
             return;
         }
         if crate::thread::tracing() {
@@ -1303,7 +1334,6 @@ impl<'a> Run<'a> {
         self.fresh = false;
         self.still_on = false;
         self.last_draw = Some(t0);
-        self.shown();
         (self.events)(Event::Drawn);
         if !self.told_live {
             self.told_live = true;
@@ -1356,12 +1386,20 @@ fn date_now() -> [f32; 4] {
 /// A clip's first picture (a video's or a GIF's), `w` x `h` cover-cropped, straight RGBA (top
 /// row first): a thumbnail, made off screen on the GPU (VA-API decode and EGL import, or the
 /// GIF frame uploaded; read back). Blocks for the decoder's start (0.2-1 s for a video): call it
-/// from a blocking task.
-pub fn first_picture(path: &std::path::Path, w: u32, h: u32) -> Result<Vec<u8>, String> {
+/// from a blocking task. Decoded on `node`, the render node playback uses (the configured
+/// one): a fixed renderD128 decoded thumbnails on one GPU and the clip on another, and the two
+/// could disagree on whether it plays (QA 2026-12-05).
+pub fn first_picture(
+    path: &std::path::Path,
+    node: &std::path::Path,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>, String> {
     let player = Player::open(
         path,
         kestrel_video::Options {
             looped: false,
+            render_node: node.to_path_buf(),
             ..Default::default()
         },
     )?;

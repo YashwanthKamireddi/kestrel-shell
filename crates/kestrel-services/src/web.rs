@@ -90,15 +90,42 @@ impl Weather {
     }
 }
 
-async fn locate(city: &str) -> Option<(f64, f64, String)> {
-    let q: String = city
-        .bytes()
+/// The place Open-Meteo finds for `city` (its name as Open-Meteo has it), before it is kept:
+/// Ok(None) when there is none, Err when Open-Meteo can't be reached. A city with no place kept
+/// the last city's weather on screen, unsaid (Settings › Weather, QA 2026-12-14).
+pub async fn find_place(city: &str) -> Result<Option<String>, String> {
+    let url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1",
+        query(city)
+    );
+    let v: Value = client()
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Open-Meteo can't be reached ({e})"))?
+        .json()
+        .await
+        .map_err(|e| format!("Open-Meteo's answer can't be read ({e})"))?;
+    Ok(v.get("results")
+        .and_then(|r| r.get(0))
+        .and_then(|r| r.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string))
+}
+
+/// `city` as a URL's query value.
+fn query(city: &str) -> String {
+    city.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(),
             b' ' => "+".into(),
             _ => format!("%{b:02X}"),
         })
-        .collect();
+        .collect()
+}
+
+async fn locate(city: &str) -> Option<(f64, f64, String)> {
+    let q = query(city);
     let v = get(&format!(
         "https://geocoding-api.open-meteo.com/v1/search?name={q}&count=1"
     ))

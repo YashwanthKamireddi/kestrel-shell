@@ -1,5 +1,5 @@
 //! Apps with colour files of their own, in the shell's colours: btop, Discord (Vesktop),
-//! Neovim, lazygit, Spotify (spicetify), fzf, Zed, Skykeep, tmux, fastfetch and cava. Each is written whole (or, in a file the user also edits, only its own
+//! Neovim, lazygit, Spotify (spicetify), fzf, Zed, Skykeep, fastfetch and cava. Each is written whole (or, in a file the user also edits, only its own
 //! part), only when it changed, and the app is told where it can hear it: btop rereads its
 //! config on SIGUSR2, Vesktop watches its themes folder, a running Neovim is asked over its
 //! own RPC socket. Apps that draw with the terminal's sixteen colours (fish, eza, git) follow
@@ -39,7 +39,6 @@ pub(super) fn write_all(s: &Scheme, wallpaper: Option<&str>) -> Done {
     fzf(s, &cfg.join("fzf/kestrel"));
     zed(s, &cfg.join("zed"));
     skykeep(s, &cfg.join("skykeep"));
-    tmux(s, &cfg.join("tmux/tmux.conf.local"));
     fastfetch(s, &cfg.join("fastfetch/config.jsonc"));
     // mpv keeps its own on-screen controller (a call 2026-11-28): kestrel's old file goes.
     forget_mpv(&cfg.join("mpv/script-opts/osc.conf"));
@@ -111,9 +110,9 @@ fn spotify(s: &Scheme, dir: &Path, wallpaper: Option<&str>) -> bool {
          --is-active-fg-color: var(--spice-button) !important; }}\n"
     );
     let theme = dir.join("Themes/kestrel");
-    // Frosted, as the shell's glass: Spotify's window cannot be see-through on Linux (its CEF
+    // Frosted, as the apps' glass: Spotify's window cannot be see-through on Linux (its CEF
     // draws opaque; the Windows-only transparency patches change its binary), so it is laid
-    // on the wallpaper itself, blurred as the compositor's blur and tinted with the shell's
+    // on the wallpaper itself, blurred as the compositor's blur and tinted with the apps'
     // glass, and its panes draw nothing over it. Its text stays solid (Hyprland's opacity
     // faded the whole window, text included). Named by its content, so a new wallpaper is a
     // new stylesheet the running Spotify swaps in (`SPOTIFY_LIVE`).
@@ -127,14 +126,14 @@ fn spotify(s: &Scheme, dir: &Path, wallpaper: Option<&str>) -> bool {
                 };
                 let (base, ink) = (rgb(s.base), rgb(s.ink));
                 let (g, fill, hover, press) = (
-                    tok::GLASS,
+                    crate::theme::material::APP_TINT,
                     tok::FILL,
                     tok::HOVER + tok::FILL,
                     tok::PRESS + tok::FILL,
                 );
                 // spicetify-glassy (vendored, MIT) draws the glass: panels, menus, bars, controls,
                 // the home page's colour band, by Spotify's stable test ids. kestrel sets its
-                // variables to the shell's glass, fills and accent, and lays it on the wallpaper
+                // variables to the apps' glass, fills and accent, and lays it on the wallpaper
                 // (Glassy's own script, which takes the song's cover and colour instead, is not
                 // used). Menus are the shell's solid surface: see-through, the list under a menu
                 // showed through its items. No blur of its own on the panels (the wallpaper under
@@ -293,13 +292,21 @@ fn spotify_live(dir: &Path, ini: &str, user_css: &str) -> bool {
 /// The file in Spotify's app folder whose change tells its page the theme changed.
 const SPOTIFY_STAMP: &str = "kestrel-theme.stamp";
 
-/// Skykeep: the `Kestrel` theme in its themes folder (Skykeep's docs/theming.md, schema 1),
-/// which it lists in Settings › Theme and draws again within two seconds of a change while it
-/// is the theme in use. Data only: kestrel's roles in Skykeep's names (one black material,
-/// the fill layers for sheets and fields, ink in three strengths, the hairline, the accent, the
-/// shell's fonts). Dark only, as kestrel is; Notes and Calendar keep their own colours (how
-/// those apps are told apart). Written whole (`write`): Skykeep never reads half a file.
-/// Only where Skykeep is set up (its config folder exists).
+/// Skykeep: the `Kestrel` theme in its themes folder (Skykeep's docs/theming.md and
+/// theme.schema.json, schema 1), which it lists in Settings › Theme and draws again within two
+/// seconds of a change while it is the theme in use. Data only: kestrel's roles in Skykeep's
+/// names, as the shell's own panels and the other apps have them:
+/// - one black material: the window, and the sidebars on it (Skykeep's sidebar glass in the
+///   window's colour, as GTK's and Spotify's sidebars draw nothing over the window);
+/// - the fill layers for sheets and fields; ink in three strengths;
+/// - the hairline: ink at the fill strength, see-through (`#rrggbbaa`), so a row's line reads
+///   over the frosted window as the shell's do;
+/// - the accent; Notes and Calendar in the shell's own amber and red (its warn and bad, which
+///   follow the wallpaper's tone) instead of Skykeep's fixed ones, so they stay told apart;
+/// - the shell's fonts, and the window frosted with the shell.
+///
+/// Dark only, as kestrel is: Light stays Skykeep's own. Written whole (`write`): Skykeep never
+/// reads half a file. Only where Skykeep is set up (its config folder exists).
 fn skykeep(s: &Scheme, dir: &Path) {
     if !dir.is_dir() {
         return;
@@ -307,7 +314,13 @@ fn skykeep(s: &Scheme, dir: &Path) {
     use crate::theme::tok;
     let layer = |a: f32| mix(s.base, s.ink, a);
     let look = crate::config::load().look;
+    let [r, g, b, _] = s.ink.into_rgba8();
+    let hairline = format!(
+        "#{r:02x}{g:02x}{b:02x}{:02x}",
+        (tok::FILL * 255.0).round() as u8
+    );
     let theme = serde_json::json!({
+        "$schema": "https://raw.githubusercontent.com/YashwanthKamireddi/Skykeep/main/docs/theme.schema.json",
         "schema": 1,
         "name": "Kestrel",
         "author": "Kestrel",
@@ -316,17 +329,71 @@ fn skykeep(s: &Scheme, dir: &Path) {
             "background": hex(s.base),
             "sheet": hex(layer(tok::FILL)),
             "field": hex(layer(tok::FILL_STRONG + tok::TONAL)),
+            "sidebar": hex(s.base),
             "text": hex(s.ink),
             "secondaryText": hex(s.ink_dim),
             "tertiaryText": hex(s.ink_faint),
-            "separator": hex(s.line),
+            "separator": hairline,
             "accent": hex(s.accent),
+            "notes": hex(s.warn),
+            "calendar": hex(s.bad),
             "danger": hex(s.bad),
         },
+        // Frosted with the shell (Skykeep 0.1.53, docs/theming.md): its window shows what is
+        // behind through the black material at the apps' glass strength (`material::APP_TINT`); Skykeep raises the
+        // tint to the lowest value where every text role stays readable. Black look or game
+        // mode: solid. Applied at Skykeep's next start.
+        "window": if super::frosted() {
+            serde_json::json!({ "material": "frosted", "tint": (f64::from(crate::theme::material::APP_TINT) * 100.0).round() / 100.0 })
+        } else {
+            serde_json::json!({ "material": "opaque" })
+        },
+        "design": skykeep_design(),
     });
     if let Ok(text) = serde_json::to_string_pretty(&theme) {
         write(&dir.join("themes/kestrel.json"), &(text + "\n"));
     }
+}
+
+/// Skykeep's `design` (Skykeep 0.1.56, docs/theming.md "Design", src/lib/themeDesign.ts): its
+/// shared parts shaped and lit as kestrel's own, from the shell's tokens, so they follow
+/// `[look] radius` as the panels do. Corners concentric as the shell's (a window as a panel,
+/// cards and rows as its cards and rows, small controls as its controls); buttons pills; the
+/// sidebar flush with the window as Settings' is; cards filled with the shell's tile fill, never
+/// outlined; a row's hover, press and selection the shell's state layer in neutral ink (the
+/// accent only for what is on); a chosen segment raised, track and cap the shell's fill and
+/// selection; the switch's knob in the accent's on-colour, as kestrel's switch; titles at the
+/// shell's heading size and weight, rows at its medium, section headings as small labels.
+/// Skykeep keeps every number in its range and eases any fill until the text on it reads.
+fn skykeep_design() -> serde_json::Value {
+    use crate::theme::{text, tok};
+    let r = |v: f32, max: f32| v.clamp(0.0, max).round() as u32;
+    let a = |v: f32| (f64::from(v) * 100.0).round() / 100.0;
+    serde_json::json!({
+        "radius": {
+            "window": r(tok::R_PANEL(), 28.0),
+            "card": r(tok::R_CARD(), 24.0),
+            "row": r(tok::R_ROW(), 14.0),
+            "control": r(tok::R_CONTROL(), 14.0),
+        },
+        "pill": true,
+        "sidebar": "flush",
+        "cards": { "style": "filled", "fill": a(tok::FILL) },
+        "states": {
+            "hover": a(tok::HOVER),
+            "press": a(tok::PRESS),
+            "selected": a(tok::SELECTED),
+            "selection": "neutral",
+        },
+        "segmented": { "chosen": "raised", "track": a(tok::FILL), "cap": a(tok::SELECTED) },
+        "switchKnob": "on-accent",
+        "type": {
+            "title": text::HEADING.round() as u32,
+            "titleWeight": crate::theme::SEMIBOLD,
+            "rowWeight": crate::theme::MEDIUM,
+        },
+        "headings": "label",
+    })
 }
 
 /// Zed: the `kestrel` theme in its themes folder (Zed reloads it as it changes), set as its dark
@@ -346,15 +413,17 @@ fn zed(s: &Scheme, dir: &Path) {
     // strength (opaque mixes read as solid grey blocks on a see-through window).
     let layer = |x: f32| a(s.ink, (x * 255.0).round() as u8);
     let hair = a(s.ink, (tok::FILL * 255.0).round() as u8);
-    // The shell's material: frosted, the window's own surfaces are see-through over the
-    // compositor's blur (as the bar and panels are); black, they are the bar's black.
+    // The apps' material: frosted, the window's own surfaces are see-through over the
+    // compositor's blur at the apps' glass (`material::APP_TINT`); black, the bar's black.
     let frosted = super::frosted();
-    // One glass, as the bar's: the window is it, and its bars, panels, code and terminal
-    // draw nothing of their own over it (stacked, each layer made the window darker and
-    // different from the shell's).
+    // One glass: the window is it, and its bars, panels, code and terminal draw nothing of
+    // their own over it (stacked, each layer made the window darker, a shade per pane).
     let (glass, over) = if frosted {
         (
-            a(s.base, (tok::GLASS * 255.0).round() as u8),
+            a(
+                s.base,
+                (crate::theme::material::APP_TINT * 255.0).round() as u8,
+            ),
             "#00000000".to_string(),
         )
     } else {
@@ -523,7 +592,7 @@ fn zed(s: &Scheme, dir: &Path) {
     }
     // Zed's keys its theme schema leaves out (found in Zed itself): unset, each fell back to
     // Zed's own default and drew as a stray solid block (the project panel's sticky folders
-    // black, the minimap's thumb a big grey slab: a screenshots).
+    // black, the minimap's thumb a big grey slab: screenshots).
     for (k, v) in [
         // What scrolls under the sticky folders must not show through as text over text.
         (
@@ -603,67 +672,6 @@ fn zed(s: &Scheme, dir: &Path) {
         }
     }
     write(&settings, &out);
-}
-
-/// tmux (oh-my-tmux): its seventeen theme colours in `tmux.conf.local`, every other line kept.
-/// The status line on the black in ink strengths, the window in front and the prefix in the
-/// accent (what is on), copy mode in `good`, alerts in `bad`. Read by tmux when it starts or
-/// its config is reloaded (prefix r).
-fn tmux(s: &Scheme, path: &Path) {
-    use crate::theme::tok;
-    let Ok(old) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let raised = mix(s.base, s.ink, tok::FILL);
-    let roles = [
-        s.base,      // 1 the status line
-        raised,      // 2 a window's tab
-        s.ink_faint, // 3 quiet text
-        s.accent,    // 4 the session
-        s.accent,    // 5 the window in front
-        s.base,      // 6
-        s.ink,       // 7 text
-        s.base,      // 8
-        s.accent,    // 9 the window in front's tab
-        s.accent,    // 10 the prefix held
-        s.good,      // 11 copy mode
-        s.ink_dim,   // 12
-        s.ink,       // 13
-        s.base,      // 14
-        s.base,      // 15
-        s.bad,       // 16 an alert
-        s.ink,       // 17
-    ];
-    let mut text = old.clone();
-    for (i, c) in roles.iter().enumerate() {
-        let key = format!("tmux_conf_theme_colour_{}", i + 1);
-        if text.lines().any(|l| l.starts_with(&format!("{key}="))) {
-            text = text
-                .lines()
-                .map(|l| {
-                    if l.starts_with(&format!("{key}=")) {
-                        format!("{key}=\"{}\"    # kestrel", hex(*c))
-                    } else {
-                        l.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-                + if old.ends_with('\n') { "\n" } else { "" };
-        }
-    }
-    // A running tmux takes it at once (its own command, where a program is the point).
-    if write(path, &text) {
-        std::thread::spawn(|| {
-            let conf = config().join("tmux/tmux.conf");
-            let _ = std::process::Command::new("tmux")
-                .arg("source-file")
-                .arg(conf)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        });
-    }
 }
 
 /// fastfetch: its keys in the quiet ink and its logo in the ink, as kestrel's own labels and
@@ -1058,15 +1066,15 @@ fn vesktop(s: &Scheme, dir: &Path) {
     ];
     let config = crate::config::load();
     let look = config.look;
-    // The shell's material: frosted, Discord's window is see-through over the compositor's
+    // The apps' material: frosted, Discord's window is see-through over the compositor's
     // blur (Vencord's "transparent" window, below): its frame, server and channel lists in the
-    // shell's glass, the chat denser so text reads; cards, menus and dialogs stay solid.
+    // apps' glass (`material::APP_TINT`); cards, menus and dialogs stay solid.
     let frosted = super::frosted();
     let alpha = |role: &str| -> Option<f32> {
         if !frosted {
             return None;
         }
-        // One glass, as the bar's: Discord's frame is it and every pane over it (the
+        // One glass: Discord's frame is it and every pane over it (the
         // channel list, the chat, the member list) draws nothing of its own.
         match role {
             // Every one of Discord's panes draws nothing: the glass is laid once, on the app's
@@ -1104,7 +1112,7 @@ fn vesktop(s: &Scheme, dir: &Path) {
         vars += &format!(
             "    --kestrel-glass: {}{:02x};\n",
             hex(s.base),
-            (tok::GLASS * 255.0).round() as u8
+            (crate::theme::material::APP_TINT * 255.0).round() as u8
         );
         vars += &format!("    --kestrel-hair: {};\n", rgba_hex(s.ink, tok::FILL));
         // What floats over the app (a modal, a popout, the account card): the glass's colour
@@ -1119,7 +1127,7 @@ fn vesktop(s: &Scheme, dir: &Path) {
              #app-mount {{ background: {glass} !important; }}\n\
              /* What floats over the app (a modal such as Settings, a popout, a menu) is a pane:\n\
              \x20  the glass's tint made nearly solid, so the app under it stays out of its words (it\n\
-             \x20  showed through Settings and the account popout as text over text, a recordings\n\
+             \x20  showed through Settings and the account popout as text over text, recordings\n\
              \x20  2026-11-29). No CSS blur anywhere in this window: Chromium draws a backdrop blur\n\
              \x20  again at every step of a resize in a see-through window, and the window flashed\n\
              \x20  (as Spotify's did). Discord's page read live: modal = container_* modal_*. */\n\
@@ -1531,17 +1539,75 @@ mod tests {
             "background",
             "sheet",
             "field",
+            "sidebar",
             "text",
             "secondaryText",
             "tertiaryText",
-            "separator",
             "accent",
+            "notes",
+            "calendar",
             "danger",
         ] {
             let c = t["dark"][k].as_str().unwrap_or_default();
             assert!(c.len() == 7 && c.starts_with('#'), "{k}: {c}");
         }
+        // The hairline is see-through (#rrggbbaa), which only `separator` may be.
+        let line = t["dark"]["separator"].as_str().unwrap_or_default();
+        assert!(
+            line.len() == 9 && line.starts_with('#'),
+            "separator: {line}"
+        );
+        // Only keys Skykeep's schema knows (it reports any other as an error).
+        let known = [
+            "$schema", "schema", "name", "author", "fonts", "light", "dark", "window", "design",
+        ];
+        for k in t.as_object().unwrap().keys() {
+            assert!(known.contains(&k.as_str()), "unknown key {k}");
+        }
         assert!(t.get("light").is_none(), "kestrel is dark only");
+        // The window's material is always stated (Skykeep requires it when the key is there).
+        let material = t["window"]["material"].as_str().unwrap_or_default();
+        assert!(matches!(material, "frosted" | "opaque"), "{material}");
+        // The design: only Skykeep's keys, each in its range (themeDesign.ts DESIGN).
+        let g = &t["design"];
+        let within = |v: &serde_json::Value, lo: f64, hi: f64| {
+            v.as_f64().is_some_and(|n| (lo..=hi).contains(&n))
+        };
+        for (k, hi) in [
+            ("window", 28.0),
+            ("card", 24.0),
+            ("row", 14.0),
+            ("control", 14.0),
+        ] {
+            assert!(
+                within(&g["radius"][k], 0.0, hi),
+                "radius.{k}: {}",
+                g["radius"][k]
+            );
+        }
+        for k in ["hover", "press", "selected"] {
+            assert!(within(&g["states"][k], 0.0, 0.3), "states.{k}");
+        }
+        assert!(within(&g["cards"]["fill"], 0.0, 0.2));
+        assert!(within(&g["segmented"]["track"], 0.0, 0.3));
+        assert!(within(&g["segmented"]["cap"], 0.0, 0.3));
+        assert!(within(&g["type"]["title"], 15.0, 28.0));
+        assert!(within(&g["type"]["titleWeight"], 400.0, 800.0));
+        assert!(within(&g["type"]["rowWeight"], 400.0, 700.0));
+        let design_keys = [
+            "radius",
+            "pill",
+            "sidebar",
+            "cards",
+            "states",
+            "segmented",
+            "switchKnob",
+            "type",
+            "headings",
+        ];
+        for k in g.as_object().unwrap().keys() {
+            assert!(design_keys.contains(&k.as_str()), "unknown design key {k}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

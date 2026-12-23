@@ -17,7 +17,13 @@ Type=dbus
 BusName=dev.kestrel.Idle
 ExecStart=/usr/bin/kestrel idle
 Restart=always
-RestartSec=1
+# Back at once after a crash, slowing to 5 s if it keeps ending (as kestrel.service).
+RestartSec=100ms
+RestartSteps=5
+RestartMaxDelaySec=5s
+# A freeze restarts it too: its loop pings every 10 s (src/watchdog.rs).
+WatchdogSec=20
+NotifyAccess=main
 # 3: another idle manager (hypridle) holds org.freedesktop.ScreenSaver; two must never run.
 RestartPreventExitStatus=3
 Slice=session.slice

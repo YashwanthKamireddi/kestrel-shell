@@ -1,7 +1,7 @@
 //! M2 of docs/design/CORE.md: hit testing, hover and press looks, clicks.
 
 use kestrel_scene::{Op, Prop};
-use kestrel_ui::{El, Motion, Ui, el, row};
+use kestrel_ui::{El, Ui, el, row};
 
 #[derive(Default)]
 struct Count {
@@ -21,7 +21,6 @@ fn view() -> El<Count> {
             .fill(BASE)
             .hover_fill(HOVER)
             .press_fill(PRESS)
-            .motion(Motion::spring((60.0, 1.0)))
             .on_press(f)
     };
     row()
@@ -44,45 +43,20 @@ fn fill_of(ops: &[Op]) -> Vec<f32> {
 }
 
 #[test]
-fn hover_and_press_change_the_look_with_motion() {
+fn hover_and_press_change_the_look() {
     let mut ui: Ui<Count> = Ui::new();
     let _ = ui.commit(&view(), 200.0, 40.0);
     assert!(ui.pointer_move(10.0, 10.0), "now over a");
     let ops = ui.commit(&view(), 200.0, 40.0).into_ops();
     assert_eq!(fill_of(&ops), vec![HOVER[0]]);
-    assert!(
-        ops.iter().all(|op| matches!(
-            op,
-            Op::Set {
-                motion: Some(_),
-                ..
-            }
-        )),
-        "animated"
-    );
     assert!(!ui.pointer_move(12.0, 11.0), "still a: nothing to commit");
     assert!(ui.button_down(12.0, 11.0));
     let ops = ui.commit(&view(), 200.0, 40.0).into_ops();
     assert_eq!(fill_of(&ops), vec![PRESS[0]]);
-    assert!(
-        ops.iter()
-            .all(|op| matches!(op, Op::Set { motion: None, .. })),
-        "a press shows at once"
-    );
-    // Let go: back to the hover tone, easing.
+    // Let go: back to the hover tone.
     let _ = ui.button_up(12.0, 11.0);
     let ops = ui.commit(&view(), 200.0, 40.0).into_ops();
     assert_eq!(fill_of(&ops), vec![HOVER[0]]);
-    assert!(
-        ops.iter().all(|op| matches!(
-            op,
-            Op::Set {
-                motion: Some(_),
-                ..
-            }
-        )),
-        "a release eases back"
-    );
 }
 
 #[test]
@@ -122,33 +96,6 @@ fn leaving_clears_hover_and_press() {
     assert!(
         ui.button_up(5.0, 5.0).is_none(),
         "the press went with the pointer"
-    );
-}
-
-#[test]
-fn a_presented_hit_on_a_label_is_its_button() {
-    use kestrel_ui::{TextRun, text};
-    let mut ui: Ui<Count> = Ui::new();
-    let v: El<Count> = row().child(
-        el().key("btn")
-            .padding(6.0, 4.0)
-            .fill(BASE)
-            .hover_fill(HOVER)
-            .on_press(|c: &mut Count| c.a += 1)
-            .child(text(TextRun::new("OK", 13.0, 500), [1.0; 4]).key("label")),
-    );
-    let _ = ui.commit(&v, 200.0, 40.0);
-    let label = ui
-        .placed()
-        .iter()
-        .find(|p| ui.path(p.id) == "/btn/label")
-        .map(|p| p.layer);
-    assert!(ui.pointer_over(label));
-    let ops = ui.commit(&v, 200.0, 40.0).into_ops();
-    assert_eq!(
-        fill_of(&ops),
-        vec![HOVER[0]],
-        "the button lights, not the label"
     );
 }
 
@@ -230,120 +177,14 @@ fn the_keyboard_moves_along_what_can_be_pressed_and_presses_it() {
     let (h, _) = ui.activate().unwrap();
     h(&mut n);
     assert_eq!(n.0, vec![2]);
-    // Lit at once: the fill is set with no motion.
+    // Lit: its fill is set.
     let ops = ui.commit(&v(), 200.0, 20.0).into_ops();
     assert!(ops.iter().any(|op| matches!(op,
-        kestrel_scene::Op::Set { prop: kestrel_scene::Prop::Green, to, motion: None, .. } if *to == 1.0)));
+        kestrel_scene::Op::Set { prop: kestrel_scene::Prop::Green, to, .. } if *to == 1.0)));
     assert!(ui.focus_step(false));
     assert_eq!(ui.focused().map(|f| ui.path(f)).as_deref(), Some("/a"));
     ui.focus_clear();
     assert!(ui.activate().is_none());
-}
-
-#[test]
-fn a_held_button_presses_in_with_what_it_holds() {
-    use kestrel_scene::Compositor;
-    #[derive(Default)]
-    struct N;
-    let v = || -> El<N> {
-        el().size(200.0, 100.0).child(
-            el().key("b")
-                .at(50.0, 25.0)
-                .size(100.0, 50.0)
-                .fill([1.0, 0.0, 0.0, 1.0])
-                .press_scale(0.96, 1.01, None)
-                .on_press(|_: &mut N| {})
-                .child(
-                    el().key("dot")
-                        .at(10.0, 10.0)
-                        .size(20.0, 20.0)
-                        .fill([0.0, 0.0, 1.0, 1.0]),
-                ),
-        )
-    };
-    let mut ui: Ui<N> = Ui::new();
-    let mut comp = Compositor::new(200, 100).unwrap();
-    comp.apply(ui.commit(&v(), 200.0, 100.0).into_ops());
-    comp.frame(std::time::Instant::now());
-    fn rect(ui: &Ui<N>, c: &Compositor, path: &str) -> kestrel_scene::Rect {
-        let id = ui
-            .placed()
-            .iter()
-            .find(|p| ui.path(p.id) == path)
-            .unwrap()
-            .layer;
-        c.draw_list().iter().find(|d| d.layer == id).unwrap().rect
-    }
-    assert_eq!(rect(&ui, &comp, "/b").w, 100.0);
-    ui.button_down(100.0, 50.0);
-    comp.apply(ui.commit(&v(), 200.0, 100.0).into_ops());
-    comp.frame(std::time::Instant::now());
-    let b = rect(&ui, &comp, "/b");
-    assert!(
-        (b.w - 96.0).abs() < 0.01 && (b.x - 52.0).abs() < 0.01,
-        "about its centre: {b:?}"
-    );
-    let d = rect(&ui, &comp, "/b/dot");
-    assert!((d.w - 19.2).abs() < 0.01, "what it holds scales too: {d:?}");
-    assert!(
-        (d.x - (52.0 + 9.6)).abs() < 0.01,
-        "and stays in place inside it: {d:?}"
-    );
-    let _ = ui.button_up(100.0, 50.0);
-    comp.apply(ui.commit(&v(), 200.0, 100.0).into_ops());
-    comp.frame(std::time::Instant::now());
-    assert_eq!(
-        rect(&ui, &comp, "/b").w,
-        100.0,
-        "back when let go (the pointer left)"
-    );
-}
-
-#[test]
-fn a_ripple_spreads_from_the_press_and_fades_when_let_go() {
-    use kestrel_scene::Compositor;
-    use std::time::{Duration, Instant};
-    #[derive(Default)]
-    struct N;
-    let v = || -> El<N> {
-        el().size(200.0, 60.0).child(
-            el().key("b")
-                .size(200.0, 60.0)
-                .radius(30.0)
-                .ripple(
-                    [1.0, 1.0, 1.0, 1.0],
-                    Motion::EaseOut(Duration::from_millis(1200)),
-                    Motion::EaseOut(Duration::from_millis(2400)),
-                )
-                .on_press(|_: &mut N| {}),
-        )
-    };
-    let mut ui: Ui<N> = Ui::new();
-    let mut comp = Compositor::new(200, 60).unwrap();
-    let t0 = Instant::now();
-    comp.apply(ui.commit(&v(), 200.0, 60.0).into_ops());
-    comp.frame(t0);
-    let a = |c: &Compositor, x, y| c.pixmap().pixel(x, y).unwrap().alpha();
-    assert_eq!(a(&comp, 40, 30), 0, "nothing before a press");
-    ui.button_down(40.0, 30.0);
-    comp.apply(ui.commit(&v(), 200.0, 60.0).into_ops());
-    for i in 1..10 {
-        comp.frame(t0 + Duration::from_millis(16 * i));
-    }
-    assert!(a(&comp, 40, 30) > 200, "a spot where it was pressed");
-    assert_eq!(a(&comp, 190, 30), 0, "not yet across");
-    for i in 10..90 {
-        comp.frame(t0 + Duration::from_millis(16 * i));
-    }
-    assert!(a(&comp, 120, 30) > 0, "it spread");
-    assert_eq!(a(&comp, 0, 0), 0, "never outside the rounded shape");
-    let _ = ui.button_up(40.0, 30.0);
-    comp.apply(ui.commit(&v(), 200.0, 60.0).into_ops());
-    let t1 = t0 + Duration::from_millis(16 * 90);
-    for i in 1..250 {
-        comp.frame(t1 + Duration::from_millis(16 * i));
-    }
-    assert_eq!(a(&comp, 40, 30), 0, "faded away once let go");
 }
 
 #[test]
@@ -383,4 +224,79 @@ fn a_drag_follows_the_pointer_along_the_element() {
     let _ = ui.button_up(130.0, 20.0);
     assert_eq!(s.ended, 1);
     assert!(ui.drag(100.0, 0.0).is_none(), "nothing held after");
+}
+
+/// A button that reaches the top edge (`El::reach_top`) takes a press on the surface's first
+/// pixel row and as far below its box, at its own width only; one that does not, does not.
+#[test]
+fn a_button_reaching_the_top_takes_the_edge_row() {
+    let bar = |reach: bool| -> El<Count> {
+        let a = el()
+            .key("a")
+            .size(40.0, 30.0)
+            .on_press(|c: &mut Count| c.a += 1);
+        let a = if reach { a.reach_top() } else { a };
+        row()
+            .h(40.0)
+            .padding(8.0, 0.0)
+            .center_cross()
+            .child(a)
+            .child(
+                el().key("b")
+                    .size(40.0, 30.0)
+                    .on_press(|c: &mut Count| c.b += 1),
+            )
+    };
+    let mut ui: Ui<Count> = Ui::new();
+    let _ = ui.commit(&bar(false), 200.0, 40.0);
+    assert!(
+        ui.hit(20.0, 0.0).is_none(),
+        "the edge row is above a plain button"
+    );
+    let _ = ui.commit(&bar(true), 200.0, 40.0);
+    let a = ui.hit(20.0, 20.0);
+    assert!(a.is_some());
+    assert_eq!(ui.hit(20.0, 0.0), a, "the top pixel row");
+    assert_eq!(
+        ui.hit(20.0, 39.0),
+        a,
+        "as far below its box as the edge is above"
+    );
+    assert!(ui.hit(60.0, 0.0).is_none(), "beside it, nothing new");
+    assert!(ui.hit(70.0, 0.0).is_none(), "b does not reach");
+}
+
+/// An element that shrank away from a still pointer is still left when the pointer next
+/// moves: leaving is by the element, not by its box (the island narrowed under the pointer
+/// and stayed "hovered" for good).
+#[test]
+fn an_element_that_moved_from_under_the_pointer_is_still_left() {
+    let view = |w: f32| -> El<Count> {
+        row().child(
+            el().key("pill")
+                .size(w, 20.0)
+                .on_hover(|c: &mut Count| c.a += 1)
+                .on_leave(|c: &mut Count| c.b += 1),
+        )
+    };
+    let mut ui: Ui<Count> = Ui::new();
+    let mut c = Count::default();
+    let _ = ui.commit(&view(100.0), 200.0, 40.0);
+    for h in ui.left(Some((80.0, 10.0))) {
+        h(&mut c);
+    }
+    for h in ui.arrived() {
+        h(&mut c);
+    }
+    assert_eq!((c.a, c.b), (1, 0), "arrived");
+    // It narrows: the pointer, still at 80, is no longer over it.
+    let _ = ui.commit(&view(50.0), 200.0, 40.0);
+    for h in ui.left(Some((150.0, 10.0))) {
+        h(&mut c);
+    }
+    assert_eq!(c.b, 1, "left, though its box no longer held the old place");
+    for h in ui.left(None) {
+        h(&mut c);
+    }
+    assert_eq!(c.b, 1, "left once");
 }

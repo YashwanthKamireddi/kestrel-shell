@@ -4,7 +4,6 @@
 
 use super::dbus;
 use std::collections::HashMap;
-use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 const UD: &str = "org.freedesktop.UDisks2";
@@ -44,21 +43,22 @@ fn free_at(mount: &str) -> Option<u64> {
     (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0).then(|| st.f_bavail * st.f_frsize)
 }
 
-pub async fn list() -> Vec<Volume> {
-    let Ok(c) = dbus::connect(dbus::Bus::System).await else {
-        return Vec::new();
-    };
-    let objects: Objects = match dbus::proxy(
+/// The filesystems udisks knows, or why it could not be asked (never read as no drives).
+pub async fn list() -> Result<Vec<Volume>, String> {
+    let c = dbus::connect(dbus::Bus::System)
+        .await
+        .map_err(|e| format!("the system bus can't be reached ({e})"))?;
+    let objects: Objects = dbus::proxy(
         &c,
         UD,
         "/org/freedesktop/UDisks2",
         "org.freedesktop.DBus.ObjectManager",
     )
     .await
-    {
-        Ok(p) => p.call("GetManagedObjects", &()).await.unwrap_or_default(),
-        Err(_) => return Vec::new(),
-    };
+    .map_err(|e| format!("udisks can't be asked ({e})"))?
+    .call("GetManagedObjects", &())
+    .await
+    .map_err(|e| format!("udisks did not answer ({e})"))?;
     let mut out = Vec::new();
     for (path, ifaces) in &objects {
         let (Some(block), Some(fs)) = (
@@ -112,7 +112,7 @@ pub async fn list() -> Vec<Volume> {
             .then((a.mount.as_deref() != Some("/")).cmp(&(b.mount.as_deref() != Some("/"))))
             .then(a.name.cmp(&b.name))
     });
-    out
+    Ok(out)
 }
 
 fn no_opts() -> HashMap<&'static str, Value<'static>> {
@@ -121,7 +121,7 @@ fn no_opts() -> HashMap<&'static str, Value<'static>> {
 
 /// Mounts a volume; Ok(where it is now).
 pub async fn mount(path: String) -> Result<String, String> {
-    let c = Connection::system().await.map_err(|e| e.to_string())?;
+    let c = dbus::system_asking().await.map_err(|e| e.to_string())?;
     let p = dbus::proxy(&c, UD, &path, "org.freedesktop.UDisks2.Filesystem")
         .await
         .map_err(|e| e.to_string())?;
@@ -135,7 +135,7 @@ pub async fn mount(path: String) -> Result<String, String> {
 
 /// Unmounts a volume and, for a drive you plug in, powers it off so it can be pulled out.
 pub async fn eject(path: String, drive: String) -> Result<(), String> {
-    let c = Connection::system().await.map_err(|e| e.to_string())?;
+    let c = dbus::system_asking().await.map_err(|e| e.to_string())?;
     let p = dbus::proxy(&c, UD, &path, "org.freedesktop.UDisks2.Filesystem")
         .await
         .map_err(|e| e.to_string())?;
@@ -230,51 +230,6 @@ fn du(dir: &std::path::Path) -> (u64, Vec<(std::path::PathBuf, u64)>) {
     items.sort_by_key(|x| std::cmp::Reverse(x.1));
     items.truncate(10);
     (total, items)
-}
-
-/// Drives plugged in while the shell runs, as they come: each new filesystem on a drive you
-/// plug in (USB stick, SD card), heard from udisks2's object manager (`InterfacesAdded`), as
-/// GNOME's removable-drive notice hears it. Nothing is read until one appears.
-pub fn plugged() -> impl futures::Stream<Item = Volume> {
-    use futures::{SinkExt, StreamExt};
-    crate::stream::channel(4, async |mut out| {
-        let Ok(c) = dbus::connect(dbus::Bus::System).await else {
-            return std::future::pending::<()>().await;
-        };
-        let Ok(om) = zbus::fdo::ObjectManagerProxy::builder(&c)
-            .destination(UD)
-            .and_then(|b| b.path("/org/freedesktop/UDisks2"))
-        else {
-            return std::future::pending::<()>().await;
-        };
-        let Ok(om) = om.build().await else {
-            return std::future::pending::<()>().await;
-        };
-        let Ok(mut added) = om.receive_interfaces_added().await else {
-            return std::future::pending::<()>().await;
-        };
-        while let Some(sig) = added.next().await {
-            let Ok(a) = sig.args() else {
-                continue;
-            };
-            if !a
-                .interfaces_and_properties()
-                .keys()
-                .any(|k| k.as_str() == "org.freedesktop.UDisks2.Filesystem")
-            {
-                continue;
-            }
-            let path = a.object_path().to_string();
-            if let Some(v) = list()
-                .await
-                .into_iter()
-                .find(|v| v.path == path && v.removable)
-                && out.send(v).await.is_err()
-            {
-                return;
-            }
-        }
-    })
 }
 
 /// Any filesystem appearing or going (a drive plugged in or pulled out, a phone's storage),

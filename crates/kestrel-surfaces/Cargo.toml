@@ -1,0 +1,51 @@
+[package]
+name = "kestrel-surfaces"
+description = "kestrel's surfaces: the panels, the bar's modules and the shell's drawing (the bar, the frame, what hangs from them), each seeing only its model (docs/BUILD-SPLIT-2026-12-15.md)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# The design kit's lint (clippy.toml), switched on file by file (`#![deny(clippy::disallowed_methods)]`
+# at a file's top), as in the shell's own crate.
+[lints.clippy]
+disallowed_methods = "allow"
+
+[features]
+# Helpers and paths for the shell's tests (a temporary history file, every emoji listed, the
+# headless shots' samples): on only through the shell's dev-dependency.
+testing = []
+# The shell's (its Cargo.toml): the rig's made-up prompts.
+devtools = []
+
+[dependencies]
+kestrel-api = { path = "../kestrel-api" }
+kestrel-config = { path = "../kestrel-config" }
+kestrel-guard = { path = "../kestrel-guard" }
+kestrel-lua = { path = "../kestrel-lua" }
+base64 = "0.23.1"
+kestrel-scene = { path = "../kestrel-scene" }
+kestrel-video = { path = "../kestrel-video" }
+kestrel-ui = { path = "../kestrel-ui" }
+kestrel-kit = { path = "../kestrel-kit" }
+kestrel-runtime = { path = "../kestrel-runtime" }
+kestrel-services = { path = "../kestrel-services" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "time", "process", "sync"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.9"
+toml_edit = { version = "0.25", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+log = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+inotify = { version = "0.11", default-features = false, features = ["stream"] }
+libc = "0.2"
+ttf-parser = "0.25"
+fontconfig = { version = "0.11", features = ["dlopen"] }
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
+
+[dev-dependencies]
+kestrel-config = { path = "../kestrel-config", features = ["test-paths"] }
+kestrel-api = { path = "../kestrel-api", features = ["testing"] }
+kestrel-lua = { path = "../kestrel-lua", features = ["testing"] }

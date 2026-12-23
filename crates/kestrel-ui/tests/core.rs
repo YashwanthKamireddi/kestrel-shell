@@ -1,7 +1,7 @@
-//! M1 of docs/design/CORE.md: layout, commit (differences only, with motion), headless pixels.
+//! M1 of docs/design/CORE.md: layout, commit (differences only), headless pixels.
 
 use kestrel_scene::{Compositor, Op, Prop, Rect};
-use kestrel_ui::{El, Motion, TextRun, Ui, el, row, text};
+use kestrel_ui::{El, TextRun, Ui, el, row, text};
 
 struct S;
 
@@ -13,12 +13,7 @@ fn view(w: f32, first: [f32; 4]) -> El<S> {
     row()
         .padding(10.0, 5.0)
         .gap(8.0)
-        .child(
-            el().key("a")
-                .size(w, 20.0)
-                .fill(first)
-                .motion(Motion::spring((24.0, 1.0))),
-        )
+        .child(el().key("a").size(w, 20.0).fill(first))
         .child(el().key("b").size(30.0, 20.0).fill(BLUE))
 }
 
@@ -48,7 +43,7 @@ fn the_same_view_again_sends_nothing() {
 }
 
 #[test]
-fn a_change_sends_only_itself_with_its_motion() {
+fn a_change_sends_only_itself() {
     let mut ui = Ui::new();
     let _ = ui.commit(&view(40.0, RED), 300.0, 100.0);
     let a = ui
@@ -58,7 +53,7 @@ fn a_change_sends_only_itself_with_its_motion() {
         .unwrap()
         .layer;
     let ops = ui.commit(&view(60.0, RED), 300.0, 100.0).into_ops();
-    // "a" grows (animated), "b" moves along (no motion of its own: at once). Nothing else.
+    // "a" grows, "b" moves along. Nothing else.
     let width: Vec<_> = ops
         .iter()
         .filter_map(|op| match op {
@@ -66,12 +61,12 @@ fn a_change_sends_only_itself_with_its_motion() {
                 id,
                 prop: Prop::Width,
                 to,
-                motion,
-            } if *id == a => Some((*to, motion.is_some())),
+                ..
+            } if *id == a => Some(*to),
             _ => None,
         })
         .collect();
-    assert_eq!(width, vec![(60.0, true)]);
+    assert_eq!(width, vec![60.0]);
     assert!(
         ops.iter().all(|op| matches!(
             op,
@@ -154,8 +149,10 @@ fn a_view_draws_headlessly() {
 #[test]
 fn text_is_laid_out_by_its_measured_size() {
     kestrel_scene::text::register_fonts(
-        &[include_bytes!("../../../assets/fonts/Rubik-Medium.ttf")],
-        "Rubik",
+        &[include_bytes!(
+            "../../../assets/fonts/kestrel-Inter-Regular.ttf"
+        )],
+        "kestrel Inter",
     );
     let mut ui = Ui::new();
     let v: El<S> = row()
@@ -221,7 +218,6 @@ fn carrier(x: f32) -> El<S> {
             .at(x, 0.0)
             .size(60.0, 20.0)
             .fill(BLUE)
-            .motion(Motion::spring((24.0, 1.0)))
             .child(el().key("dot").size(10.0, 10.0).fill(RED)),
     )
 }
@@ -237,7 +233,7 @@ fn a_moving_box_carries_what_it_holds() {
         .unwrap()
         .layer;
     let ops = ui.commit(&carrier(50.0), 300.0, 40.0).into_ops();
-    // Only the box moves (animated); the dot rides inside it, so it is sent nothing.
+    // Only the box moves; the dot is inside it, so it is sent nothing.
     assert!(
         ops.iter()
             .all(|op| !matches!(op, Op::Set { id, .. } if *id == dot)),
@@ -282,124 +278,6 @@ fn a_clipping_box_hides_what_spills_out() {
     );
 }
 
-/// A faded, narrowing capsule after a box, or only the box.
-fn capsule(shown: bool) -> El<S> {
-    let mut r = row()
-        .size(120.0, 20.0)
-        .child(el().key("box").size(20.0, 20.0).fill(BLUE));
-    if shown {
-        r = r.child(
-            el().key("cap")
-                .size(60.0, 20.0)
-                .fill(RED)
-                .motion(Motion::spring((24.0, 1.0)))
-                .away(kestrel_ui::Away::FADE.narrow()),
-        );
-    }
-    r
-}
-
-#[test]
-fn an_element_appears_from_away_and_leaves_to_it() {
-    use std::time::{Duration, Instant};
-    let mut ui = Ui::new();
-    let mut comp = Compositor::new(120, 20).unwrap();
-    let t0 = Instant::now();
-    comp.apply(ui.commit(&capsule(false), 120.0, 20.0).into_ops());
-    comp.frame(t0);
-    // Appearing: its first frame is still away (faded), then it plays in.
-    comp.apply(ui.commit(&capsule(true), 120.0, 20.0).into_ops());
-    comp.frame(t0 + Duration::from_millis(16));
-    assert!(
-        comp.pixmap().pixel(30, 10).unwrap().alpha() < 128,
-        "starts faded"
-    );
-    for i in 2..120 {
-        comp.frame(t0 + Duration::from_millis(16 * i));
-    }
-    assert!(
-        comp.pixmap().pixel(30, 10).unwrap().red() > 200,
-        "played in"
-    );
-    // Leaving: still drawn on the next frame, gone once played out.
-    let t1 = t0 + Duration::from_secs(3);
-    comp.apply(ui.commit(&capsule(false), 120.0, 20.0).into_ops());
-    comp.frame(t1);
-    comp.frame(t1 + Duration::from_millis(16));
-    assert!(
-        comp.pixmap().pixel(22, 10).unwrap().alpha() > 0,
-        "still leaving"
-    );
-    assert!(
-        !comp.draw_list().is_empty() && comp.draw_list().iter().any(|c| c.leaving),
-        "drawn as leaving"
-    );
-    for i in 2..120 {
-        comp.frame(t1 + Duration::from_millis(16 * i));
-    }
-    assert!(
-        comp.draw_list().iter().all(|c| !c.leaving),
-        "removed once played out"
-    );
-    assert_eq!(comp.pixmap().pixel(30, 10).unwrap().alpha(), 0);
-}
-
-#[test]
-fn a_morph_keeps_what_it_holds_centred_while_it_springs() {
-    use std::time::{Duration, Instant};
-    // An island in the middle of a 200 px bar, as wide as its content plus padding.
-    let v = |content: f32| -> El<S> {
-        row().size(200.0, 20.0).center().child(
-            row()
-                .key("island")
-                .padding(10.0, 0.0)
-                .h(20.0)
-                .fill(BLUE)
-                .morph()
-                .motion(Motion::spring((12.0, 1.0)))
-                .child(el().key("c").size(content, 10.0).fill(RED)),
-        )
-    };
-    let mut ui = Ui::new();
-    let mut comp = Compositor::new(200, 20).unwrap();
-    let t0 = Instant::now();
-    comp.apply(ui.commit(&v(40.0), 200.0, 20.0).into_ops());
-    comp.frame(t0);
-    comp.apply(ui.commit(&v(100.0), 200.0, 20.0).into_ops());
-    for i in 1..8 {
-        comp.frame(t0 + Duration::from_millis(16 * i));
-    }
-    let island = ui
-        .placed()
-        .iter()
-        .find(|p| ui.path(p.id) == "/island")
-        .unwrap()
-        .layer;
-    let content = ui
-        .placed()
-        .iter()
-        .find(|p| ui.path(p.id) == "/island/c")
-        .unwrap()
-        .layer;
-    let rect = |id| {
-        comp.draw_list()
-            .iter()
-            .find(|c| c.layer == id)
-            .unwrap()
-            .rect
-    };
-    let (a, c) = (rect(island), rect(content));
-    assert!(a.w > 60.0 && a.w < 120.0, "mid-morph: {a:?}");
-    assert!(
-        (a.x + a.w / 2.0 - 100.0).abs() < 0.5,
-        "the island stays centred: {a:?}"
-    );
-    assert!(
-        (c.x + c.w / 2.0 - 100.0).abs() < 0.5,
-        "so does its content: {c:?}"
-    );
-}
-
 #[test]
 fn a_blurred_box_is_in_the_frames_blur_region_where_it_is() {
     let v = |x: f32| -> El<S> {
@@ -426,76 +304,6 @@ fn a_blurred_box_is_in_the_frames_blur_region_where_it_is() {
     comp.frame(std::time::Instant::now());
     let region = kestrel_scene::blur::region(comp.draw_list());
     assert_eq!(region.iter().map(|p| p.x0).min(), Some(100), "it follows");
-}
-
-#[test]
-fn a_breathing_element_pulses_until_the_view_stops_asking() {
-    use std::time::{Duration, Instant};
-    let pulse = Motion::Pulse {
-        period: Duration::from_millis(1600),
-        depth: 0.45,
-    };
-    let v = |on: bool| -> El<S> {
-        let dot = el().key("dot").size(10.0, 10.0).fill(RED);
-        el().size(20.0, 20.0)
-            .child(if on { dot.breathe(pulse) } else { dot })
-    };
-    let mut ui = Ui::new();
-    let mut comp = Compositor::new(20, 20).unwrap();
-    let t0 = Instant::now();
-    comp.apply(ui.commit(&v(true), 20.0, 20.0).into_ops());
-    let mut alphas = Vec::new();
-    for i in 0..60 {
-        comp.frame(t0 + Duration::from_millis(16 * i));
-        alphas.push(comp.pixmap().pixel(5, 5).unwrap().alpha());
-    }
-    let (lo, hi) = (*alphas.iter().min().unwrap(), *alphas.iter().max().unwrap());
-    assert!(hi == 255 && lo < 160, "breathes: {lo}..{hi}");
-    assert!(comp.busy(), "still breathing");
-    comp.apply(ui.commit(&v(false), 20.0, 20.0).into_ops());
-    comp.frame(t0 + Duration::from_millis(16 * 61));
-    assert_eq!(
-        comp.pixmap().pixel(5, 5).unwrap().alpha(),
-        255,
-        "full again"
-    );
-    assert!(!comp.busy(), "and still");
-}
-
-#[test]
-fn a_stretching_circle_reaches_out_then_gathers_itself() {
-    use std::time::{Duration, Instant};
-    let v = |x: f32| -> El<S> {
-        el().size(200.0, 20.0).child(
-            el().key("dot")
-                .at(x, 0.0)
-                .size(20.0, 20.0)
-                .radius(10.0)
-                .fill(RED)
-                .stretch(Motion::spring((40.0, 1.0)), Motion::spring((20.0, 1.0))),
-        )
-    };
-    let mut ui = Ui::new();
-    let mut comp = Compositor::new(200, 20).unwrap();
-    let t0 = Instant::now();
-    comp.apply(ui.commit(&v(10.0), 200.0, 20.0).into_ops());
-    comp.frame(t0);
-    comp.apply(ui.commit(&v(110.0), 200.0, 20.0).into_ops());
-    let dot = ui
-        .placed()
-        .iter()
-        .find(|p| ui.path(p.id) == "/dot")
-        .unwrap()
-        .layer;
-    let rect = |c: &Compositor| c.draw_list().iter().find(|d| d.layer == dot).unwrap().rect;
-    let mut widest: f32 = 0.0;
-    for i in 1..120 {
-        comp.frame(t0 + Duration::from_millis(16 * i));
-        widest = widest.max(rect(&comp).w);
-    }
-    assert!(widest > 40.0, "reached out: {widest}");
-    let end = rect(&comp);
-    assert_eq!((end.x, end.w), (110.0, 20.0), "gathered: {end:?}");
 }
 
 #[test]
@@ -574,7 +382,10 @@ fn a_fillet_flows_a_bar_into_the_edge() {
         0,
         "the curve passes near the far corner of its edge"
     );
-    assert!(px(18, 6) > 200, "and hugs the filled side");
+    // The curve is the continuous corner (`kestrel_scene::CONTINUOUS`, exponent 4), squarer
+    // than a circle's: (18, 6) lies inside a circle's cut but outside this one.
+    assert!(px(19, 6) > 200, "and hugs the filled side");
+    assert!(px(18, 6) < 255, "the continuous curve, not a circle's");
     // Its blur region stays inside the filled part.
     let region = kestrel_scene::blur::region(
         &comp
@@ -584,7 +395,8 @@ fn a_fillet_flows_a_bar_into_the_edge() {
             .collect::<Vec<_>>(),
     );
     assert!(region.iter().all(|p| p.x1 == 20 && p.y0 >= 0), "{region:?}");
-    assert!(region.iter().any(|p| p.y0 == 0 && p.x0 < 10), "{region:?}");
+    // Its top row starts where the continuous curve meets the top edge (x = 11.1), as drawn.
+    assert!(region.iter().any(|p| p.y0 == 0 && p.x0 <= 11), "{region:?}");
 }
 
 #[test]

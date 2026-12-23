@@ -5,36 +5,11 @@
 //! (`render::Lives`, `kestrel_scene::live`).
 
 use super::*;
+use crate::api;
+pub use crate::shell::live::{Kind, kind_of, read_shader, render_node};
 use kestrel_scene::live::{Event as SceneEvent, Show};
 use kestrel_video::Player;
 use std::path::{Path, PathBuf};
-
-/// A live wallpaper's kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// A clip (MP4, MOV, MKV, WebM, decoded by the GPU; or an animated GIF, by the CPU).
-    Video,
-    /// A Shadertoy image shader (`.frag`, `.glsl`).
-    Shader,
-}
-
-/// What `path` is as a wallpaper: a clip by its first bytes (not its name), a shader by its
-/// name; none: a picture. Reads 12 bytes: call it off the UI thread.
-pub fn kind_of(path: &Path) -> Option<Kind> {
-    use std::io::Read;
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if matches!(ext.as_str(), "frag" | "glsl" | "fs") {
-        return Some(Kind::Shader);
-    }
-    let mut head = [0u8; 12];
-    let n = std::fs::File::open(path)
-        .and_then(|mut f| f.read(&mut head))
-        .unwrap_or(0);
-    kestrel_video::is_clip(&head[..n]).then_some(Kind::Video)
-}
 
 /// A value shared into a message (messages are cloned and printed; players and pictures are
 /// neither).
@@ -58,8 +33,8 @@ pub struct Loaded {
     pub kind: Kind,
     /// The still and its colours from the cache (the clip's first picture), if there.
     pub poster: Option<(Seed, Arc<Wallpaper>, (Seed, Scheme))>,
-    /// With no still of its own: the last picture shown, which stands in for it (never black).
-    pub fallback: Option<Arc<Wallpaper>>,
+    /// With no still of its own: the last picture shown, kept up until the clip's first.
+    pub shown_until_first: Option<Arc<Wallpaper>>,
     /// A shader's source, or why it could not be read.
     pub shader: Option<Result<Arc<str>, String>>,
 }
@@ -67,7 +42,6 @@ pub struct Loaded {
 /// What a live surface's thread said.
 #[derive(Clone, Debug)]
 pub enum Said {
-    Shown,
     /// The first live picture of what the surface shows now is on it.
     Live,
     Poster(u32, u32, Shared<Vec<u8>>),
@@ -102,7 +76,27 @@ pub enum Msg {
     Locked(bool),
     /// A deadline passed (the decoder's release): the policy looked at again.
     Tick,
+    /// A screen's picture for the lock screen is written (`wallpaper_frame`): its surface, its
+    /// output's name and the file.
+    FrameWritten(SurfaceId, String, PathBuf),
+    /// The lock's question `id` is due (`FRAME_WITHIN`): answered with what it has.
+    FrameDue(u64),
 }
+
+/// The lock screen's question for the desktop's picture of this moment (`kestrel wallpaper
+/// frame`): who asked, when, the wallpaper surfaces still to read back, the files written
+/// (by output name), and the clip's place then.
+pub(crate) struct FrameAsk {
+    id: u64,
+    asked: Instant,
+    pending: Vec<SurfaceId>,
+    written: Vec<(String, PathBuf)>,
+    at: Duration,
+}
+
+/// How long the lock screen waits for the pictures (its `live::ASK`): later ones are not
+/// written.
+const FRAME_WITHIN: Duration = Duration::from_millis(250);
 
 /// The live wallpaper's state.
 #[derive(Default)]
@@ -115,12 +109,20 @@ pub struct State {
     shader: Option<Arc<str>>,
     /// The still (the clip's first picture), shared with the live threads.
     pub poster: Option<Arc<kestrel_scene::tiny_skia::Pixmap>>,
-    /// No still of its own yet: the last picture shown, which the live surfaces show in its
-    /// place (`App::live_fallback_due`) so a clip that fails before its first picture, or is
-    /// slow to it, never leaves the screen black.
-    fallback: Option<Arc<kestrel_scene::tiny_skia::Pixmap>>,
+    /// No still of its own yet: the last picture shown, which the live surfaces show until the
+    /// clip's first picture is on them, a clip slow to it never leaving the screen black
+    /// meanwhile. Only a transition: it goes with the first
+    /// picture, when the clip fails, or when its decoder has no picture by `first_by` (both
+    /// said, `live_failed`), and the surfaces then show black, never this kept for good.
+    shown_until_first: Option<Arc<kestrel_scene::tiny_skia::Pixmap>>,
+    /// The clip opened with no still of its own: its decoder's first picture is due by then
+    /// (`FIRST_PICTURE_WITHIN`), else it failed.
+    first_by: Option<Instant>,
     /// No still was cached: the first live picture is read back for it.
     want_poster: bool,
+    /// `FrameAsk`, and every wallpaper surface asked to read its next picture back for it.
+    frame_for: Option<FrameAsk>,
+    frame_wanted: bool,
     /// Where the clip was when its decoder was freed (`release_after`): opened again there.
     resume: Option<(PathBuf, Duration)>,
     /// What scripts were last told (`kestrel.on("wallpaper")`): state, reason, path.
@@ -139,7 +141,21 @@ pub struct State {
     /// The lock screen's question (`kestrel wallpaper from`), answered once the clip's
     /// picture at the place asked is on the wallpaper's surfaces.
     handing: Option<u64>,
+    /// `resume` is where the lock screen's clip was at this moment, playing on since
+    /// (`wallpaper_from`): the clip opens in step with it (`Options::running_since`).
+    resume_running: Option<Instant>,
+    /// When the lock screen last handed its clip over (`wallpaper_from`): the clip plays on
+    /// under the lock, in step with the lock's, for `HANDED_FOR` (the lock screen dissolves into
+    /// it on unlock), the "locked" hold waiting meanwhile.
+    handed_at: Option<Instant>,
 }
+
+/// How long an opened clip's decoder may take to its first picture before the clip counts as
+/// failed (`State::first_by`): 0.2-1 s cold, more under load; this long is a hang.
+const FIRST_PICTURE_WITHIN: Duration = Duration::from_secs(30);
+
+/// See `State::handed_at` (the lock screen's `live::HANDED_FOR`).
+const HANDED_FOR: Duration = Duration::from_secs(45);
 
 /// Where the threads' events go: the subscription's sender (`event_stream`).
 type Tx = futures::channel::mpsc::UnboundedSender<Msg>;
@@ -158,7 +174,6 @@ pub fn event_stream() -> impl futures::Stream<Item = Msg> {
 fn events(id: SurfaceId) -> Box<dyn Fn(SceneEvent) + Send> {
     Box::new(move |e| {
         let said = match e {
-            SceneEvent::Shown => Said::Shown,
             SceneEvent::Live => Said::Live,
             // Each picture: nothing for the shell (its wallpaper surfaces commit themselves).
             SceneEvent::Drawn => return,
@@ -177,26 +192,18 @@ fn events(id: SurfaceId) -> Box<dyn Fn(SceneEvent) + Send> {
     })
 }
 
-/// The render node VA-API decodes on (`[live] render_node`; "auto": the first there is).
-pub(crate) fn render_node(config: &config::LiveConfig) -> PathBuf {
-    if config.render_node != "auto" && !config.render_node.is_empty() {
-        return PathBuf::from(&config.render_node);
-    }
-    kestrel_video::caps::default_node()
-}
-
 impl App {
-    /// Whether a live wallpaper is in effect or still on a surface (an old one fading out).
+    /// Whether a live wallpaper is in effect or still on a surface (not let go yet).
     pub(crate) fn live_active(&self) -> bool {
         self.live.current.is_some() || self.lives.len() > 0
     }
 
-    /// A live wallpaper read: it becomes the wallpaper (with a cross-fade from the old one),
+    /// A live wallpaper read: it becomes the wallpaper,
     /// its colours from its cached still, or from its first picture once decoded.
     pub(crate) fn live_loaded(&mut self, l: &Loaded) -> Task<Message> {
-        let restoring = std::mem::take(&mut self.wallpaper_restoring);
-        self.wallpaper_pending = false;
-        self.wallpaper_released = false;
+        let restoring = std::mem::take(&mut self.wall.restoring);
+        self.wall.pending = false;
+        self.wall.released = false;
         let same = self
             .live
             .current
@@ -215,32 +222,29 @@ impl App {
             }
             return Task::none();
         }
-        let fade = if same {
-            Task::none()
-        } else {
-            self.fade_wallpaper()
-        };
         if !same {
             self.live.players.clear();
             self.live.opening = None;
             self.live.failed = None;
             self.live.held_since = None;
             self.live.resume = None;
+            self.live.first_by = None;
         }
         self.live.missing = None;
-        // The last picture shown stands in until the clip has a still of its own (kept when
-        // the same clip is read again with none yet).
+        // The last picture shown stays up until the clip's first picture (kept when the same
+        // clip is read again with none yet).
         if l.poster.is_some() {
-            self.live.fallback = None;
-        } else if let Some(f) = &l.fallback {
-            self.live.fallback = Some(f.pixels.clone());
+            self.live.shown_until_first = None;
+            self.live.first_by = None;
+        } else if !same {
+            self.live.shown_until_first = l.shown_until_first.as_ref().map(|w| w.pixels.clone());
         }
         self.live.current = Some((l.path.clone(), l.kind));
         self.live.unplayable = None;
         self.live.shader = shader;
         // Its picture is the live threads' (they show it as the still): none kept here.
-        self.wallpaper = None;
-        self.wallpaper_id += 1;
+        self.wall.picture = None;
+        self.wall.id += 1;
         let colours = match &l.poster {
             Some((seed, wall, (used, scheme))) => {
                 self.live.poster = Some(wall.pixels.clone());
@@ -255,7 +259,7 @@ impl App {
             }
         };
         log::info!("live wallpaper: {} ({:?})", l.path.display(), l.kind);
-        Task::batch([fade, colours, self.live_open()])
+        Task::batch([colours, self.live_open()])
     }
 
     /// The wallpaper is a picture again (or none): the clip is let go.
@@ -267,7 +271,8 @@ impl App {
         self.live.opening = None;
         self.live.shader = None;
         self.live.poster = None;
-        self.live.fallback = None;
+        self.live.shown_until_first = None;
+        self.live.first_by = None;
         self.live.failed = None;
         self.live.held_since = None;
         self.live.resume = None;
@@ -305,6 +310,8 @@ impl App {
             looped: true,
             render_node: render_node(&self.config.live),
             start,
+            // Said by the lock screen as it unlocks: its clip plays on while this one opens.
+            running_since: self.live.resume_running.take(),
         };
         Task::perform(
             async move {
@@ -320,37 +327,44 @@ impl App {
         )
     }
 
-    /// Says once why the live wallpaper cannot play; the still stays.
+    /// Says once why the live wallpaper cannot play. Its still stays; with none of its own the
+    /// last picture shown goes too (it was up only until the clip's first picture), and the
+    /// wallpaper is black (`Show::Failed`).
     fn live_failed(&mut self, why: String) -> Task<Message> {
         if self.live.failed.is_some() {
             return Task::none();
         }
         log::warn!("live wallpaper: {why}");
         self.live.failed = Some(why.clone());
-        self.live_notice(
-            "The live wallpaper cannot play",
-            &format!("{why}. Its still picture stays."),
-        )
+        self.live.shown_until_first = None;
+        self.live.first_by = None;
+        let stays = if self.live.poster.is_some() {
+            "Its still picture stays."
+        } else {
+            "It has no still picture of its own yet."
+        };
+        self.live_notice("The live wallpaper cannot play", &format!("{why}. {stays}"))
     }
 
-    /// The live wallpaper's one notice: each says what is true now and takes the place of the
-    /// last (trying clips one after another stacked a notice per clip), as a download's
-    /// progress updates its own.
+    /// The first picture of the clip is on the wallpaper (or is its still now): the last
+    /// picture shown is not needed any more.
+    fn live_first_picture(&mut self) {
+        self.live.shown_until_first = None;
+        self.live.first_by = None;
+    }
+
+    /// The live wallpaper's one notice (each takes the place of the last: `Said::LiveWallpaper`).
     fn live_notice(&mut self, summary: &str, body: &str) -> Task<Message> {
-        static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        let id = *ID.get_or_init(crate::app::alerts::own_id);
-        let mut n = own_notification(summary, body);
-        n.id = id;
-        n.replaced = self.notifications.iter().any(|x| x.id == id);
-        self.notify(notifications::Event::Added(n))
+        self.say(super::Said::LiveWallpaper(Notice::new(summary, body)));
+        Task::none()
     }
 
     pub(crate) fn live_message(&mut self, m: Msg) -> Task<Message> {
         match m {
             Msg::Loaded(l) => self.live_loaded(&l.0),
             Msg::Unplayable(path, why) => {
-                self.wallpaper_pending = false;
-                self.wallpaper_restoring = false;
+                self.wall.pending = false;
+                self.wall.restoring = false;
                 log::warn!("live wallpaper: {}: {why}", path.display());
                 self.live.unplayable = Some((path.clone(), why.clone()));
                 self.live_notice(
@@ -359,11 +373,11 @@ impl App {
                 )
             }
             Msg::Missing(path, why, last) => {
-                let restoring = self.wallpaper_restoring;
+                let restoring = self.wall.restoring;
                 log::warn!("wallpaper: {}: {why}", path.display());
                 // The last picture shown, as a still (the cache's copy); none cached: the
                 // plain background.
-                let show = Task::done(Message::WallpaperLoaded(last.map(|b| *b)));
+                let show = Task::done(Message::WallpaperLoaded(last.map(|b| *b).ok_or(None)));
                 if restoring || self.live.missing.as_ref().is_some_and(|(p, _)| *p == path) {
                     return show;
                 }
@@ -390,6 +404,10 @@ impl App {
                             i.fps.map_or("?".into(), |f| format!("{f:.2}"))
                         );
                         self.live.resume = None;
+                        // No still of its own: its first picture is due (`first_by`).
+                        if self.live.poster.is_none() {
+                            self.live.first_by = Some(Instant::now() + FIRST_PICTURE_WITHIN);
+                        }
                         self.live.players.insert(path, p.0);
                         Task::none()
                     }
@@ -410,17 +428,22 @@ impl App {
             Msg::Said(id, said) => {
                 self.touched = Touched::NONE;
                 match said {
-                    // A cross-fade waits for it (`wallpaper_fade_frame`).
-                    Said::Shown => Task::none(),
                     // The picture the lock screen handed over is ready under it.
                     Said::Live => {
                         if self.lives.has(id) {
                             self.answer_handing("ok");
                         }
+                        if self.roles.get(&id).is_some_and(|r| r.1 == Role::Wallpaper) {
+                            self.live_first_picture();
+                        }
                         Task::none()
                     }
                     Said::Failed(why) => self.live_failed(why),
                     Said::Poster(w, h, rgba) => {
+                        // For the lock screen (`wallpaper_frame`), not the still.
+                        if let Some(task) = self.frame_read(id, w, h, &rgba) {
+                            return task;
+                        }
                         self.live.want_poster = false;
                         let Some((path, _)) = self.live.current.clone() else {
                             return Task::none();
@@ -438,12 +461,12 @@ impl App {
                                     let seed = crate::theme::seed_from_image(&img)?;
                                     wallpaper_cache_write(&path, &img, seed);
                                     let pixels =
-                                        crate::render::pixmap(w, h, img.into_rgba8().into_raw())?;
+                                        crate::ui::picture_rgba(w, h, img.into_rgba8().into_raw())?;
                                     let colours = super::system::colours(seed, accent.as_deref());
                                     Some(Message::Live(Msg::Seeded(Box::new((
                                         path,
                                         seed,
-                                        Arc::new(Wallpaper { pixels }),
+                                        Arc::new(Wallpaper::new(pixels)),
                                         colours,
                                     )))))
                                 })
@@ -468,8 +491,9 @@ impl App {
                     seed.coverage
                 );
                 self.live.poster = Some(wall.pixels.clone());
-                self.live.fallback = None;
+                self.live_first_picture();
                 self.seed = seed;
+                self.backdrop = wall.backdrop;
                 self.apply_colours(used, scheme)
             }
             Msg::ShaderSaved => {
@@ -505,31 +529,87 @@ impl App {
                 }
             }
             Msg::Locked(l) => {
-                self.touched = Touched::NONE;
+                // Told to the scripts as it changes (`api::Event::Session`).
+                if self.live.locked != l {
+                    let what = if l { "lock" } else { "unlock" };
+                    crate::api::emit(crate::api::Kind::Session, || crate::api::Event::Session {
+                        what,
+                    });
+                }
                 self.live.locked = l;
+                // Nothing shown changed, but for the island's return digest (`attention`).
+                self.touched = if self.away_changed(None, Some(l)) {
+                    Touched::BARS
+                } else {
+                    Touched::NONE
+                };
+                // A new lock: its own hand-over to come.
+                if l {
+                    self.live.handed_at = None;
+                }
                 Task::none()
             }
             Msg::Tick => {
                 self.touched = Touched::NONE;
+                self.live_first_due()
+            }
+            Msg::FrameDue(id) => {
+                if self.live.frame_for.as_ref().is_some_and(|a| a.id == id) {
+                    log::warn!("lock's picture question: not every screen posted in time");
+                    self.frame_answer();
+                }
+                Task::none()
+            }
+            Msg::FrameWritten(id, name, file) => {
+                self.touched = Touched::NONE;
+                if let Some(ask) = self.live.frame_for.as_mut() {
+                    ask.pending.retain(|s| *s != id);
+                    if !name.is_empty() {
+                        ask.written.push((name, file));
+                    }
+                    if ask.pending.is_empty() {
+                        self.frame_answer();
+                    }
+                } else if !name.is_empty() {
+                    // Written after its question was answered: nobody reads it, so it goes
+                    // (~33 MB at 4K, in the runtime folder's RAM).
+                    if let Err(e) = std::fs::remove_file(&file) {
+                        log::error!("lock picture {}: {e}", file.display());
+                    }
+                }
                 Task::none()
             }
         }
     }
 
-    /// Why the live wallpaper holds still on monitor `monitor`, if it does.
-    pub(crate) fn live_pause_reason(&self, monitor: &str) -> Option<&'static str> {
+    /// Why the live wallpaper holds still wherever it is seen, the lock screen too (which
+    /// shows the desktop's picture of the moment instead of playing it: `frame_answer`).
+    fn live_held(&self) -> Option<&'static str> {
         let c = &self.config.live;
         if self.live.manual {
             return Some("paused with kestrel wallpaper pause");
         }
-        if self.game_mode && c.pauses_for("game") {
+        if self.switches.game_mode && c.pauses_for("game") {
             return Some("game mode");
-        }
-        if self.live.locked && c.pauses_for("locked") {
-            return Some("the session is locked");
         }
         if self.power.on_battery && c.pauses_for("battery") {
             return Some("on battery");
+        }
+        None
+    }
+
+    /// Why the live wallpaper holds still on monitor `monitor`, if it does.
+    pub(crate) fn live_pause_reason(&self, monitor: &str) -> Option<&'static str> {
+        let c = &self.config.live;
+        if let Some(why) = self.live_held() {
+            return Some(why);
+        }
+        let handed = self
+            .live
+            .handed_at
+            .is_some_and(|t| t.elapsed() < HANDED_FOR);
+        if self.live.locked && c.pauses_for("locked") && !handed {
+            return Some("the session is locked");
         }
         let active = self.hypr.active_on(monitor);
         let covering = |level: u8| {
@@ -589,6 +669,8 @@ impl App {
             open = self.live_open();
         }
         let show = match kind {
+            // Failed: its still, or black with none (never the last picture kept for good).
+            Kind::Video if self.live.failed.is_some() => Show::Failed,
             Kind::Video => match self.live.players.get(&path) {
                 Some(p) => {
                     if p.paused() != all_held {
@@ -606,12 +688,14 @@ impl App {
         let a = self.scheme.accent;
         let accent = [a.r, a.g, a.b];
         let mut want_poster = self.live.want_poster;
-        // Its own still, else the last picture shown when that is due (never nothing).
-        let poster = self.live.poster.clone().or_else(|| {
-            self.live_fallback_due()
-                .then(|| self.live.fallback.clone())
-                .flatten()
-        });
+        // The lock screen's question: every screen's next picture read back.
+        let every = std::mem::take(&mut self.live.frame_wanted);
+        // Its own still, else the last picture shown until its first, when that is due.
+        let poster = self
+            .live
+            .poster
+            .clone()
+            .or_else(|| self.live.shown_until_first.clone());
         let wants = walls
             .into_iter()
             .map(|(id, paused)| {
@@ -622,7 +706,7 @@ impl App {
                     paused,
                     fps: self.config.live.fps,
                     accent,
-                    want_poster: std::mem::take(&mut want_poster),
+                    want_poster: std::mem::take(&mut want_poster) || every,
                 };
                 (id, w)
             })
@@ -630,13 +714,49 @@ impl App {
         (wants, open)
     }
 
-    /// The decoder's release, when it is due (a wake then: `subs::at`).
+    /// The decoder's release, or the clip's first picture, whichever is due first (a wake
+    /// then: `subs::at`).
     pub(crate) fn live_deadline(&self) -> Option<Instant> {
-        let since = self.live.held_since?;
         let (path, _) = self.live.current.as_ref()?;
         let after = self.config.live.release_after;
-        (after > 0 && self.live.players.contains_key(path))
-            .then(|| since + Duration::from_secs(after))
+        let release = self
+            .live
+            .held_since
+            .filter(|_| after > 0 && self.live.players.contains_key(path))
+            .map(|since| since + Duration::from_secs(after));
+        match (release, self.live.first_by) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// `first_by` passed: a decoder still without its first picture has hung, and the clip
+    /// fails (said, the last picture shown gone) instead of that picture staying for good.
+    fn live_first_due(&mut self) -> Task<Message> {
+        let Some(by) = self.live.first_by else {
+            return Task::none();
+        };
+        if Instant::now() < by {
+            return Task::none();
+        }
+        self.live.first_by = None;
+        let Some((path, _)) = self.live.current.clone() else {
+            return Task::none();
+        };
+        let starting = self
+            .live
+            .players
+            .get(&path)
+            .is_some_and(|p| matches!(p.status(), kestrel_video::Status::Starting));
+        if !starting {
+            return Task::none();
+        }
+        self.live.players.clear();
+        self.live_failed(format!(
+            "{}: no picture decoded in {} s",
+            path.display(),
+            FIRST_PICTURE_WITHIN.as_secs()
+        ))
     }
 
     /// The live surfaces follow what they should show (`render::Lives`). Surfaces still owned
@@ -655,14 +775,13 @@ impl App {
     }
 
     /// Lets go of the live surfaces that are no longer live: not a wallpaper surface of the
-    /// live wallpaper, nor an old one fading out under the new.
+    /// live wallpaper.
     pub(crate) fn retain_live(&mut self) {
         let live = self.live.current.is_some();
         let roles = &self.roles;
         self.lives.retain(
             |id| match roles.get(&id).map(|r| r.1) {
                 Some(Role::Wallpaper) => live,
-                Some(Role::WallpaperOld) => true,
                 _ => false,
             },
             |id| roles.get(&id).is_some_and(|r| r.1 == Role::Wallpaper),
@@ -670,28 +789,145 @@ impl App {
     }
 
     /// `kestrel wallpaper play | pause | toggle | status`: answered on the socket.
-    pub(crate) fn wallpaper_command(&mut self, id: u64, what: &str) -> Task<Message> {
-        let what = what.trim();
-        if let Some(at) = what.strip_prefix("from ") {
-            // Answered once the picture is there (`Said::Live`), or at once when it cannot be.
-            return match self.wallpaper_from(id, at) {
-                Ok(open) => open,
-                Err(e) => {
-                    crate::ipc::answer(id, e);
-                    Task::none()
-                }
-            };
-        }
+    pub(crate) fn wallpaper_command(&mut self, id: u64, what: api::Wallpaper) -> Task<Message> {
         let reply = match what {
-            "status" | "" => self.live_status(),
-            "position" => self.wallpaper_position(),
-            w => match self.wallpaper_do(w) {
-                Ok(()) => "ok".to_string(),
-                Err(e) => e,
-            },
+            // Answered once the picture is there (`Said::Live`), or at once when it cannot be.
+            api::Wallpaper::From(at) => {
+                return match self.wallpaper_from(id, &at) {
+                    Ok(open) => open,
+                    Err(e) => {
+                        crate::ipc::answer(id, e);
+                        Task::none()
+                    }
+                };
+            }
+            api::Wallpaper::Frame => return self.wallpaper_frame(id),
+            api::Wallpaper::Status => self.live_status(),
+            api::Wallpaper::Position => self.wallpaper_position(),
+            api::Wallpaper::Live(l) => {
+                self.wallpaper_do(l);
+                "ok".to_string()
+            }
         };
         crate::ipc::answer(id, reply);
         Task::none()
+    }
+
+    /// The lock screen's question (`kestrel wallpaper frame`): the place, as `position`, then
+    /// each screen's picture of this moment read back off its next frame and written to a
+    /// file ("OUTPUT\tFILE\tW\tH" lines), so the lock covers the screen with it at once,
+    /// before its own clip is in step; held, its held picture is read back (drawn once for
+    /// it). The first line is "held" when the clip holds still wherever it is seen
+    /// (`live_held`: the lock plays nothing then). Answered without pictures when no clip is
+    /// open (a still, or the decoder freed after `release_after`).
+    fn wallpaper_frame(&mut self, id: u64) -> Task<Message> {
+        // Playing or held (its last picture on screen): read back either way.
+        let open = match &self.live.current {
+            Some((path, Kind::Video)) => self.live.players.contains_key(path),
+            _ => false,
+        };
+        let walls: Vec<SurfaceId> = self
+            .roles
+            .iter()
+            .filter(|(_, (_, r))| *r == Role::Wallpaper)
+            .map(|(id, _)| *id)
+            .collect();
+        if !open || walls.is_empty() {
+            let reply = if self.live.current.is_some() && self.live_held().is_some() {
+                "held".into()
+            } else {
+                self.wallpaper_position()
+            };
+            crate::ipc::answer(id, reply);
+            return Task::none();
+        }
+        let at = match &self.live.current {
+            Some((path, _)) => self
+                .live
+                .players
+                .get(path)
+                .map_or(Duration::ZERO, |p| p.position()),
+            None => Duration::ZERO,
+        };
+        // A question left over is answered with what it had.
+        self.frame_answer();
+        self.live.frame_for = Some(FrameAsk {
+            id,
+            asked: Instant::now(),
+            pending: walls,
+            written: Vec::new(),
+            at,
+        });
+        self.live.frame_wanted = true;
+        // Answered by then with what it has: a screen that never posts left the question
+        // open for good and its written pictures in the runtime folder (QA 2026-12-05).
+        Task::perform(tokio::time::sleep(FRAME_WITHIN), move |()| {
+            Message::Live(Msg::FrameDue(id))
+        })
+    }
+
+    /// A wallpaper surface's picture read back: for the lock screen's question when one waits
+    /// on it (written off the UI thread), else none (the still's).
+    fn frame_read(
+        &mut self,
+        id: SurfaceId,
+        w: u32,
+        h: u32,
+        rgba: &Shared<Vec<u8>>,
+    ) -> Option<Task<Message>> {
+        let ask = self.live.frame_for.as_mut()?;
+        if !ask.pending.contains(&id) {
+            return None;
+        }
+        if ask.asked.elapsed() > FRAME_WITHIN {
+            self.frame_answer();
+            return Some(Task::none());
+        }
+        let name = self
+            .roles
+            .get(&id)
+            .and_then(|(out, _)| self.outputs.iter().find(|o| o.id == *out))
+            .map(|o| o.name.clone())
+            .unwrap_or_default();
+        let rgba = rgba.clone();
+        Some(Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+                    let file = dir.join(format!("kestrel-frame-{}.rgba", name.replace('/', "_")));
+                    let mut bytes = Vec::with_capacity(8 + rgba.0.len());
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                    bytes.extend_from_slice(&h.to_le_bytes());
+                    bytes.extend_from_slice(&rgba.0[..]);
+                    std::fs::write(&file, bytes).ok()?;
+                    Some((name, file))
+                })
+                .await
+                .ok()
+                .flatten()
+            },
+            move |r| match r {
+                Some((name, file)) => Message::Live(Msg::FrameWritten(id, name, file)),
+                None => Message::Live(Msg::FrameWritten(id, String::new(), PathBuf::new())),
+            },
+        ))
+    }
+
+    /// Answers the lock screen's question for the pictures with the place and those written.
+    fn frame_answer(&mut self) {
+        let Some(ask) = self.live.frame_for.take() else {
+            return;
+        };
+        // "held": the lock shows these pictures and plays nothing.
+        let mut reply = match &self.live.current {
+            Some(_) if self.live_held().is_some() => "held".into(),
+            Some((path, _)) => format!("{:.3} {}", ask.at.as_secs_f64(), path.display()),
+            None => "still".into(),
+        };
+        for (name, file) in &ask.written {
+            reply.push_str(&format!("\n{name}\t{}", file.display()));
+        }
+        crate::ipc::answer(ask.id, reply);
     }
 
     /// Where the clip is (`kestrel wallpaper position`): its time in seconds and its path,
@@ -727,6 +963,8 @@ impl App {
         self.answer_handing("replaced");
         self.live.handing = Some(id);
         self.live.resume = Some((path.clone(), Duration::from_secs_f64(at.max(0.0))));
+        self.live.resume_running = Some(Instant::now());
+        self.live.handed_at = Some(Instant::now());
         // Freed after `release_after` held from now, not from when the lock began.
         if self.live.held_since.is_some() {
             self.live.held_since = Some(Instant::now());
@@ -744,18 +982,12 @@ impl App {
     /// The live wallpaper held or played by hand: `play`, `pause` or `toggle` (the socket's
     /// `kestrel wallpaper …` and scripts' `kestrel.wallpaper`). The pause policy applies it at
     /// the end of this turn (`sync_live`).
-    pub(crate) fn wallpaper_do(&mut self, what: &str) -> Result<(), String> {
-        match what {
-            "play" => self.live.manual = false,
-            "pause" => self.live.manual = true,
-            "toggle" => self.live.manual = !self.live.manual,
-            other => {
-                return Err(format!(
-                    "unknown: wallpaper {other} (play, pause, toggle, status)"
-                ));
-            }
-        }
-        Ok(())
+    pub(crate) fn wallpaper_do(&mut self, what: api::Live) {
+        self.live.manual = match what {
+            api::Live::Play => false,
+            api::Live::Pause => true,
+            api::Live::Toggle => !self.live.manual,
+        };
     }
 
     /// What the wallpaper is doing, for scripts: its state (`playing`, `paused`, `failed`, or
@@ -816,15 +1048,13 @@ impl App {
         crate::lua::set_wallpaper_status(state, &reason, &path);
         // The first state (at start) is the status's only: an event is a change.
         if self.live.told.is_some() {
-            use crate::lua::Val;
-            crate::lua::event(
-                "wallpaper",
-                vec![
-                    ("state", Val::Str(state.into())),
-                    ("reason", Val::Str(reason.clone())),
-                    ("path", Val::Str(path.clone())),
-                ],
-            );
+            crate::api::emit(crate::api::Kind::Wallpaper, || {
+                crate::api::Event::Wallpaper {
+                    state,
+                    reason: reason.clone(),
+                    path: path.clone(),
+                }
+            });
         }
         self.live.told = Some((state, reason, path));
     }
@@ -875,17 +1105,6 @@ impl App {
             )
         }
     }
-}
-
-/// A shader's source, read whole (a wallpaper shader is a few kilobytes; more is refused).
-pub(crate) fn read_shader(path: &Path) -> Result<Arc<str>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() > 1 << 20 {
-        return Err("the shader file is over 1 MiB".into());
-    }
-    std::fs::read_to_string(path)
-        .map(Arc::from)
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

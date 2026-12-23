@@ -7,6 +7,9 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     FocusWorkspace(i32),
+    /// A special workspace (by its name after "special:"; the scratchpad is "special") shown
+    /// over the monitor in focus, or hidden again.
+    ToggleSpecial(String),
     /// A window by its compositor address.
     FocusWindow(String),
     /// A command line, run by the user's shell.
@@ -20,6 +23,12 @@ pub enum Action {
     Shortcut(String, String, Option<String>),
     /// Something done to a window (by its compositor address).
     Window(String, WindowOp),
+    /// The window of an app (by its class) focused: its workspace shown.
+    FocusApp(String),
+    /// The screens' power: on, or off (DPMS) until something wakes them.
+    Screens(bool),
+    /// The session ended: the compositor exits, and the login screen comes.
+    Exit,
 }
 
 /// What can be done to a window.
@@ -55,39 +64,84 @@ pub fn detect() -> Kind {
     }
 }
 
-/// Carries out `a`.
-pub async fn run(a: Action) {
+/// Carries out `a`: Ok, or why not, in words for the island (logged here with the detail).
+/// Before, every failure stayed in the log: a tap that started nothing said nothing.
+pub async fn run(a: Action) -> Result<(), String> {
     // What opens it is worked out now (the file may not have existed when the action was made).
     let a = match a {
         Action::Open(target) => {
             match tokio::task::spawn_blocking(move || super::open::command(&target)).await {
                 Ok(Ok(cmd)) => Action::Exec(cmd),
                 Ok(Err(why)) => {
-                    log::warn!("open: {why}");
-                    return;
+                    log::error!("open: {why}");
+                    return Err(why);
                 }
-                Err(_) => return,
+                Err(e) => {
+                    log::error!("open: the lookup ended ({e})");
+                    return Err("Its app could not be found".into());
+                }
             }
         }
         a => a,
     };
+    // An app or command: a unit of its own in app.slice (`systemd::launch`), on any
+    // compositor. One path: a refusal is an error to fix, not a reason to start it another way.
+    if let Action::Exec(cmd) = &a {
+        return match super::systemd::launch(cmd).await {
+            Ok(unit) => {
+                log::info!("started {unit}");
+                Ok(())
+            }
+            Err(e) => {
+                log::error!("could not start {cmd:?}: systemd refused its app unit: {e}");
+                Err(format!("systemd refused it: {e}"))
+            }
+        };
+    }
     match detect() {
         Kind::Hyprland => {
-            // In order, each once the last is done (pinning floats the window first).
+            // In order, each once the last is done (pinning floats the window first); the
+            // first refusal ends it.
             for lua in hyprland_lua(&a) {
-                super::hyprland::dispatch(lua).await;
+                super::hyprland::dispatch(lua).await?;
             }
+            Ok(())
         }
         Kind::Other => {
-            if let Action::Exec(cmd) = a {
-                let _ = tokio::process::Command::new("systemd-run")
-                    .args(["--user", "--scope", "--quiet", "--", "sh", "-c", &cmd])
-                    .spawn();
-            } else {
-                log::warn!("compositor: {a:?} is not supported here");
-            }
+            log::error!("compositor: {a:?} needs Hyprland");
+            Err("Needs Hyprland".into())
         }
     }
+}
+
+impl Action {
+    /// What the island says when it fails ("Not opened: ...").
+    pub fn failed_words(&self) -> &'static str {
+        match self {
+            Action::Exec(_) => "Not started",
+            Action::Open(_) => "Not opened",
+            Action::FocusWorkspace(_) => "Workspace not changed",
+            Action::ToggleSpecial(_) => "Not shown",
+            Action::FocusWindow(_) => "Window not focused",
+            Action::Shortcut(..) => "Not pasted",
+            Action::Window(..) => "Window not changed",
+            Action::FocusApp(_) => "Not shown",
+            Action::Screens(_) => "Screens not changed",
+            Action::Exit => "Not logged out",
+        }
+    }
+}
+
+/// A class matched as itself in Hyprland's regex ("org.gnome.Calculator": its dots literal).
+fn regex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if "\\.+*?()|[]{}^$".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The action as Hyprland Lua dispatchers, run in order.
@@ -95,12 +149,25 @@ fn hyprland_lua(a: &Action) -> Vec<String> {
     let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let one = match a {
         Action::FocusWorkspace(id) => format!("hl.dsp.focus({{ workspace = \"{id}\" }})"),
+        Action::ToggleSpecial(name) => {
+            format!("hl.dsp.workspace.toggle_special(\"{}\")", quote(name))
+        }
         Action::FocusWindow(addr) => {
             format!("hl.dsp.focus({{ window = \"address:{}\" }})", quote(addr))
         }
-        Action::Exec(cmd) => format!("hl.dsp.exec_cmd(\"{}\")", quote(cmd)),
-        // Resolved to an Exec in run().
-        Action::Open(_) => unreachable!("Open is resolved to an Exec in run()"),
+        Action::FocusApp(class) => format!(
+            "hl.dsp.focus({{ window = \"class:^({})$\" }})",
+            quote(&regex_escape(class))
+        ),
+        Action::Screens(on) => format!(
+            "hl.dsp.dpms({{ action = \"{}\" }})",
+            if *on { "enable" } else { "disable" }
+        ),
+        Action::Exit => "hl.dsp.exit()".into(),
+        // Started as app units in run(), never through the compositor.
+        Action::Exec(_) | Action::Open(_) => {
+            unreachable!("Open and Exec are started as app units in run()")
+        }
         Action::Shortcut(mods, key, window) => {
             // Sent to that window by Hyprland, which gives it the keyboard for the shortcut
             // (whatever has it now, a panel included) and gives it back.
@@ -114,7 +181,7 @@ fn hyprland_lua(a: &Action) -> Vec<String> {
                 quote(key)
             )
         }
-        // Hyprland 0.56's window dispatchers each take the window as `window`
+        // Hyprland 0.57's window dispatchers each take the window as `window`
         // (src/config/lua/bindings/LuaBindingsDispatchers.cpp: `pushWindowUpval`).
         Action::Window(addr, op) => {
             let w = format!("window = \"address:{}\"", quote(addr));
@@ -146,6 +213,21 @@ fn hyprland_lua(a: &Action) -> Vec<String> {
 mod tests {
     use super::{Action, WindowOp, hyprland_lua};
 
+    /// The session's, the screens' and an app's window as Hyprland's dispatchers, in one place
+    /// (they were Lua strings written in four other files: STRUCTURE-AUDIT 2026-12-17 #5).
+    #[test]
+    fn the_session_screens_and_an_apps_window() {
+        assert_eq!(hyprland_lua(&Action::Exit), ["hl.dsp.exit()"]);
+        assert_eq!(
+            hyprland_lua(&Action::Screens(false)),
+            ["hl.dsp.dpms({ action = \"disable\" })"]
+        );
+        assert_eq!(
+            hyprland_lua(&Action::FocusApp("org.gnome.Calculator".into())),
+            ["hl.dsp.focus({ window = \"class:^(org\\\\.gnome\\\\.Calculator)$\" })"]
+        );
+    }
+
     #[test]
     fn hyprland_dispatchers() {
         assert_eq!(
@@ -153,8 +235,8 @@ mod tests {
             ["hl.dsp.focus({ workspace = \"3\" })"]
         );
         assert_eq!(
-            hyprland_lua(&Action::Exec("kitty --title \"x\"".into())),
-            ["hl.dsp.exec_cmd(\"kitty --title \\\"x\\\"\")"]
+            hyprland_lua(&Action::ToggleSpecial("special".into())),
+            ["hl.dsp.workspace.toggle_special(\"special\")"]
         );
         let w = |op| hyprland_lua(&Action::Window("0x5a".into(), op));
         assert_eq!(

@@ -17,30 +17,12 @@ impl App {
         if self.outputs.iter().any(|o| o.name.starts_with("eDP")) {
             return None;
         }
+        // The focused monitor's own, or none (its picture is dimmed then): never another
+        // monitor's (QA 2026-12-05).
         self.ddc
             .iter()
             .find(|d| d.connector == self.hypr.focused_monitor)
-            .or(self.ddc.first())
             .map(|d| d.bus)
-    }
-
-    /// The time as the user wants it read ("14:05" or "2:05 PM").
-    pub fn time_text(&self) -> String {
-        match self.config.clock.format {
-            config::ClockFormat::H24 if self.config.clock.seconds => {
-                self.now.format("%H:%M:%S").to_string()
-            }
-            config::ClockFormat::H12 if self.config.clock.seconds => {
-                self.now.format("%-I:%M:%S %p").to_string()
-            }
-            config::ClockFormat::H24 => self.now.format("%H:%M").to_string(),
-            config::ClockFormat::H12 => self.now.format("%-I:%M %p").to_string(),
-        }
-    }
-
-    /// A temperature (kept in °C) in the user's units, "21°".
-    pub fn temp(&self, celsius: f32) -> String {
-        self.config.weather_units.show(celsius)
     }
 
     /// What `bus` last reported as its artwork.
@@ -48,22 +30,22 @@ impl App {
         self.reported_art.get(bus).cloned()
     }
 
-    /// After every change: the in-use capsule follows what is in use (fading out when nothing
-    /// is), and apps that stop using the camera or microphone are remembered for 10 minutes.
+    /// After every change: the in-use capsule follows what is in use (gone a moment after
+    /// nothing is), and apps that stop using the camera or microphone are remembered for 10 minutes.
     /// `before`: the camera's, the microphone's and the screen's apps before the update.
     pub(crate) fn track_privacy(&mut self, before: &[Vec<String>; 3]) {
-        let now = crate::modules::privacy::glyphs(self);
+        let now = crate::modules::privacy::glyphs(&crate::app::cx::bar(self));
         // In use: shown now, with what is in use. Not any more: it stays `PRIVACY_HOLD` more
         // (`expire` takes it away), so a moment's use never blinks it in and out, as Android
         // keeps its indicator.
         if now.is_empty() {
-            if self.privacy_on && self.privacy_hold.is_none() {
-                self.privacy_hold = Some(Instant::now() + PRIVACY_HOLD);
+            if self.privacy.on && self.privacy.hold.is_none() {
+                self.privacy.hold = Some(Instant::now() + PRIVACY_HOLD);
             }
         } else {
-            self.privacy_on = true;
-            self.privacy_hold = None;
-            self.privacy_glyphs = now;
+            self.privacy.on = true;
+            self.privacy.hold = None;
+            self.privacy.glyphs = now;
         }
         let ended = |before: &[String], after: &[String], i: Icon, recent: &mut Vec<_>| {
             for a in before.iter().filter(|a| !after.contains(a)) {
@@ -72,23 +54,76 @@ impl App {
             }
         };
         let now = [
-            (self.camera_apps.clone(), Icon::Video),
+            (self.privacy.camera.clone(), Icon::Video),
             (self.audio.recording.clone(), Icon::Mic),
-            (self.screen_apps.clone(), Icon::ScreenShare),
+            (self.privacy.screen.clone(), Icon::ScreenShare),
         ];
         for (was, (is, i)) in before.iter().zip(&now) {
-            ended(was, is, *i, &mut self.privacy_recent);
+            ended(was, is, *i, &mut self.privacy.recent);
         }
         // In use again: no longer "recent".
-        self.privacy_recent.retain(|(d, n, t)| {
+        self.privacy.recent.retain(|(d, n, t)| {
             t.elapsed() < Duration::from_secs(600)
                 && !now.iter().any(|(is, i)| d == i && is.contains(n))
         });
-        self.privacy_recent.truncate(8);
+        self.privacy.recent.truncate(8);
+        self.tell_muted_mic(&before[1]);
+    }
+
+    /// An app began recording from a muted microphone: a notice says it hears nothing, with
+    /// Unmute (ChromeOS's privacy hub tells of an app starting on a muted microphone; KDE's
+    /// muted-microphone reminder, once per muted spell). Not for an app already recording when
+    /// the microphone was muted: muting in a call is the user's own doing. The notice goes once none
+    /// hears nothing (unmuted, or the apps stopped), and each app is told once until the
+    /// microphone is on again.
+    fn tell_muted_mic(&mut self, recording_before: &[String]) {
+        let deaf: Vec<String> = self
+            .audio
+            .hearing_nothing()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if self.audio.source().is_none_or(|m| !m.muted) && deaf.is_empty() {
+            self.privacy.muted_told.clear();
+        }
+        // The first picture (kestrel started again, PipeWire back): what records already is
+        // only noted, a call muted on purpose is not told after every restart.
+        let known = std::mem::replace(&mut self.privacy.mics_known, !self.audio.sources.is_empty());
+        if !known {
+            self.privacy.muted_told.extend(deaf);
+            return;
+        }
+        if deaf.is_empty() {
+            if let Some(id) = self.privacy.muted_notice.take() {
+                self.notify(services::notifications::Event::Closed(id));
+            }
+            return;
+        }
+        let new: Vec<String> = deaf
+            .iter()
+            .filter(|a| !recording_before.contains(a) && !self.privacy.muted_told.contains(a))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        self.privacy.muted_told.extend(new);
+        let body = format!(
+            "{} {} using it and {} nothing.",
+            and_list(&deaf),
+            if deaf.len() == 1 { "is" } else { "are" },
+            if deaf.len() == 1 { "hears" } else { "hear" },
+        );
+        self.privacy.muted_notice = self.say(Said::MicMuted(Notice {
+            icon: Some(Icon::MicOff),
+            actions: vec![("kestrel-mic-on".into(), "Unmute".into())],
+            replaces: self.privacy.muted_notice,
+            ..Notice::new("Microphone is muted", body)
+        }));
     }
 
     /// Apps that follow the desktop (GTK 4, Qt 6, Chromium, Firefox) read this through the
-    /// portal: dark, kestrel's accent while it themes apps, and `[motion] reduce`.
+    /// portal: dark, and kestrel's accent while it themes apps.
     pub(crate) fn tell_appearance(&self) {
         let a = self.scheme.accent;
         services::portal::set_appearance(services::portal::Appearance {
@@ -97,7 +132,6 @@ impl App {
                 f64::from(a.g),
                 f64::from(a.b),
             )),
-            reduced_motion: self.config.motion.reduce,
             ..Default::default()
         });
     }
@@ -120,13 +154,19 @@ impl App {
     /// in state), the portal's, and the apps' when kestrel themes them.
     pub fn apply_colours(&mut self, used: Seed, scheme: Scheme) -> Task<Message> {
         self.scheme = scheme;
-        // Kept for the prompt process, so its window has the shell's colours.
+        // The shell's frost over this wallpaper (`theme::material`): every surface's from the
+        // next sync (the strips' and the bar's hashes take the colour).
+        let tint = crate::theme::material::frost_tint(&scheme, self.backdrop);
+        crate::theme::material::set_tint(tint);
+        log::info!("frost: the shell's tint {tint:.2} over the wallpaper");
+        // Kept for the prompt process, so its window has the shell's colours and frost.
         crate::state::update(|s| {
             s.look = crate::state::Look {
                 hue: used.hue,
                 chroma: used.chroma,
                 coverage: used.coverage,
                 source: used.source,
+                tint: Some(tint),
             };
         });
         self.tell_appearance();
@@ -149,7 +189,7 @@ impl App {
     /// Night light by the sun (if scheduled): the change to make, if any.
     pub fn night_schedule(&mut self) -> Task<Message> {
         if !self.config.night_light_schedule {
-            self.night_auto = None;
+            self.switches.night_auto = None;
             return Task::none();
         }
         let Some(w) = &self.weather else {
@@ -161,13 +201,22 @@ impl App {
         };
         let now = self.now.time();
         let want = now >= set || now < rise;
-        if self.night_auto != Some(want) {
-            self.night_auto = Some(want);
-            if self.night_light != want {
-                self.night_light = want;
+        if self.switches.night_auto != Some(want) {
+            self.switches.night_auto = Some(want);
+            if self.switches.night_light != want {
+                self.switches.night_light = want;
                 crate::state::update(|s| s.toggles.night_light = want);
                 let k = self.config.night_light_temperature;
-                return Task::future(services::toggles::set_night_light(want, k)).discard();
+                return Task::perform(services::toggles::set_night_light(want, k), move |r| {
+                    Message::TintDone(
+                        if want {
+                            "Night light not on"
+                        } else {
+                            "Night light not off"
+                        },
+                        r,
+                    )
+                });
             }
         }
         Task::none()
@@ -181,7 +230,7 @@ impl App {
         };
         let (Some(from), Some(to)) = (parse(&self.config.quiet_from), parse(&self.config.quiet_to))
         else {
-            self.quiet_auto = None;
+            self.switches.quiet_auto = None;
             return;
         };
         let now = self.now.time();
@@ -190,10 +239,10 @@ impl App {
         } else {
             now >= from || now < to
         };
-        if self.quiet_auto != Some(want) {
-            self.quiet_auto = Some(want);
-            if self.dnd != want {
-                self.dnd = want;
+        if self.switches.quiet_auto != Some(want) {
+            self.switches.quiet_auto = Some(want);
+            if self.switches.dnd != want {
+                self.switches.dnd = want;
                 crate::state::update(|s| s.toggles.dnd = want);
             }
         }
@@ -251,46 +300,12 @@ impl App {
                 log::info!("sound: output {} gone", d.name);
             }
         }
-        // Sound moved to another output (headphones connected, a screen plugged in): the pop-up
-        // says where it plays now. Not on the first reading, and not while a panel is open
-        // (switched there, it already shows).
-        let moved_to = (!self.audio.default_sink.is_empty()
-            && s.default_sink != self.audio.default_sink
-            && !self.panel.as_ref().is_some_and(|p| p.open))
-        .then(|| s.sink().cloned())
-        .flatten();
-        let old = self.audio.sink().map(|d| (d.volume, d.muted));
-        let new = s.sink().map(|d| (d.volume, d.muted));
-        let same_device = self.audio.default_sink == s.default_sink;
+        // Nothing here pops up: the volume and the microphone are said in the island for the user's
+        // keys and the bar's wheel (`Said::Volume`, `Said::Mic`), read from this state
+        // as it is drawn; a change made anywhere else (an app, a headset plugged into the same
+        // output, the sound server putting a level back, the Desk) shows where it lives
+        // (DESIGN-v2 §12 rule 3).
         self.audio = s;
-        if let Some(d) = moved_to {
-            let icon = if d.headphones {
-                Icon::Headphones
-            } else {
-                Icon::Speaker
-            };
-            let name = panels::control::sound::device_name(&d.description).to_string();
-            self.show_event(PopUp::Output, icon, name, "Sound output".into());
-        }
-        if same_device
-            && old.is_some()
-            && let (Some(o), Some(n)) = (old, new)
-            && ((o.0 - n.0).abs() > 0.004 || o.1 != n.1)
-        {
-            let d = self.audio.sink().cloned();
-            let v = if n.1 { 0.0 } else { n.0 };
-            // The real level (above 100 % with boost); the bar fills to its end at most.
-            // Where it plays, so the level is known to be the headphones' or the speakers'.
-            let of = d
-                .as_ref()
-                .map(|d| panels::control::sound::device_name(&d.description).to_string());
-            self.show_volume(
-                PopUp::Levels,
-                panels::control::volume_icon(d.as_ref()),
-                v,
-                of,
-            );
-        }
     }
 }
 
@@ -298,7 +313,16 @@ impl App {
 /// chosen colour counts as a wallpaper made of it: Material builds the accent): the seed used
 /// and the scheme. Pure and slow-ish (Material's theme builder): call it off the UI thread.
 pub(crate) fn colours(seed: Seed, accent: Option<&str>) -> (Seed, Scheme) {
-    let used = match accent.and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok()) {
+    // "wallpaper:N": the wallpaper's Nth colour (it follows the wallpaper; past its choices,
+    // the wallpaper's own); else a colour, "#rrggbb".
+    let chosen = accent.and_then(|a| match a.strip_prefix("wallpaper:") {
+        Some(n) => n
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| seed.choices().get(n).copied()),
+        None => u32::from_str_radix(a.trim_start_matches('#'), 16).ok(),
+    });
+    let used = match chosen {
         Some(rgb) => Seed {
             source: Some(rgb),
             chroma: 0.2,
@@ -308,4 +332,13 @@ pub(crate) fn colours(seed: Seed, accent: Option<&str>) -> (Seed, Scheme) {
         None => seed,
     };
     (used, Scheme::dark(used))
+}
+
+/// Names as a sentence lists them: "Zoom", "Zoom and Discord", "Zoom, OBS and Discord".
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }

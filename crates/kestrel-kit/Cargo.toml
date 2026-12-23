@@ -1,0 +1,29 @@
+[package]
+name = "kestrel-kit"
+description = "kestrel's design kit: the theme (tokens, scheme, type) and the kit every surface is built from (docs/DESIGN.md)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# The kit is where the core's own measures are made; the design-kit lint (clippy.toml) is for
+# the surfaces built from it, switched on file by file.
+[lints.clippy]
+disallowed_methods = "allow"
+
+[dependencies]
+kestrel-services = { path = "../kestrel-services" }
+# The plain choices it writes with (`ClockFormat`, `Units`, the apps' faces: `config::format`).
+kestrel-config = { path = "../kestrel-config" }
+kestrel-icons = { path = "../kestrel-icons" }
+kestrel-scene = { path = "../kestrel-scene" }
+kestrel-ui = { path = "../kestrel-ui" }
+# `Outbox::at`, a pressed element's box (the runtime's geometry).
+kestrel-runtime = { path = "../kestrel-runtime" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+log = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+resvg = { version = "0.45", default-features = false }
+material-colors = { version = "0.5", features = ["quantize"] }
+# `ClockFormat` and `Units` are read from config.toml and described in its schema.
+serde = { version = "1", features = ["derive"] }
+schemars = "1.2"

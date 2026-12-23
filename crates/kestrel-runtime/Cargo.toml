@@ -15,3 +15,6 @@ calloop-wayland-source = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 futures = "0.3"
 log = "0.4"
+# CLOCK_MONOTONIC, to read the compositor's time on a key or a button (`last_press`): the
+# version kestrel-scene already uses.
+rustix = { version = "1", features = ["time"] }

@@ -61,9 +61,12 @@ impl App {
         Task::none()
     }
 
-    /// The bar surface has the keyboard exactly while the bar is being used from it and no
-    /// panel is open (one opened from it took the keyboard and ended this, as did a panel
-    /// opened any other way, or the screen going).
+    /// Each bar surface's input and keyboard (docs/design/CHROME-2026-12-16.md): holding a
+    /// panel hung from the bar, the whole surface (a click outside the sheet closes it) and the
+    /// panel's keyboard (`panel_keyboard_mode`); over a fullscreen window nothing; else the
+    /// bar's strip, with the keyboard exactly while the bar is being used from it (a panel
+    /// opened from it took the keyboard and ended this, as did one opened any other way, or
+    /// the screen going).
     pub(crate) fn sync_bar_keyboard(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         if self.bar_keys.is_some() && self.panel.as_ref().is_some_and(|p| p.open) {
@@ -76,20 +79,101 @@ impl App {
             self.bar_keys = None;
         }
         let want = self.bar_keys;
-        for o in &mut self.outputs {
-            let on = want == Some(o.id);
-            if o.bar_keyboard != on {
-                o.bar_keyboard = on;
+        let mode = self.panel_keyboard_mode();
+        let plans: Vec<(crate::app::OutputId, BarInput, u8)> = self
+            .outputs
+            .iter()
+            .map(|o| {
+                let holds = self.chrome_panel(o.id).is_some();
+                let sheets: Vec<(i32, i32, i32, i32)> = self
+                    .chrome_sheets(o.id)
+                    .into_iter()
+                    .map(|(_, h)| crate::shell::hang::input(&h, 0.0, 0.0))
+                    .collect();
+                let input = if holds {
+                    BarInput::Whole
+                } else if self.hypr.fullscreen.contains(&o.name) {
+                    // Over a fullscreen window: the island's pop-up's pill alone, or nothing.
+                    match self.chrome_pop_up(o.id) {
+                        Some(pill) => BarInput::Only(vec![pill]),
+                        None => BarInput::None,
+                    }
+                } else if sheets.is_empty() {
+                    BarInput::Strip
+                } else {
+                    BarInput::StripAnd(sheets)
+                };
+                let keys = if holds {
+                    mode
+                } else if want == Some(o.id) {
+                    2
+                } else {
+                    0
+                };
+                (o.id, input, keys)
+            })
+            .collect();
+        for (id, input, keys) in plans {
+            let Some(o) = self.outputs.iter_mut().find(|o| o.id == id) else {
+                continue;
+            };
+            let old = o.bar_plan.replace((input.clone(), keys));
+            if old.as_ref().map(|p| &p.0) != Some(&input) {
+                let strip = super::surfaces::bar_rect(o.size.width);
+                tasks.push(set_input_region(
+                    o.bar,
+                    match input {
+                        BarInput::Whole => None,
+                        BarInput::None => Some(Vec::new()),
+                        BarInput::Strip => Some(vec![strip]),
+                        BarInput::Only(rects) => Some(
+                            rects
+                                .into_iter()
+                                .map(|(x, y, width, height)| InputRegionRect {
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                })
+                                .collect(),
+                        ),
+                        BarInput::StripAnd(rects) => Some(
+                            std::iter::once(strip)
+                                .chain(rects.into_iter().map(|(x, y, width, height)| {
+                                    InputRegionRect {
+                                        x,
+                                        y,
+                                        width,
+                                        height,
+                                    }
+                                }))
+                                .collect(),
+                        ),
+                    },
+                ));
+            }
+            if old.map(|p| p.1) != Some(keys) {
                 tasks.push(set_keyboard_interactivity(
                     o.bar,
-                    if on {
-                        KeyboardInteractivity::Exclusive
-                    } else {
-                        KeyboardInteractivity::None
-                    },
+                    super::surfaces::keyboard(keys),
                 ));
             }
         }
         Task::batch(tasks)
     }
+}
+
+/// What a bar surface takes the pointer on (`App::sync_bar_keyboard`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BarInput {
+    /// The bar's strip.
+    Strip,
+    /// The strip and what hangs from the island (their sheets, in the surface's coordinates).
+    StripAnd(Vec<(i32, i32, i32, i32)>),
+    /// These boxes alone (over a fullscreen window: the island's pop-up's pill).
+    Only(Vec<(i32, i32, i32, i32)>),
+    /// The whole surface: it holds a panel.
+    Whole,
+    /// Nothing: a fullscreen window is over the bar.
+    None,
 }

@@ -68,7 +68,7 @@ impl FrameClock for Fast {
 }
 
 /// Moves its layer 10 px a frame for `moves` frames, then waits there for `waits` frames still
-/// saying it moves (an animation between visible steps), then rests; `news` makes it move once
+/// saying it moves (a driver between visible steps), then rests; `news` makes it move once
 /// more.
 struct Mover {
     step: Mutex<(u32, u32)>,
@@ -112,8 +112,8 @@ fn a_driven_layer_moves_each_frame_rests_without_spinning_and_wakes_for_news() {
     });
     let mut tx = Transaction::new();
     let dot: LayerId = client.create(&mut tx, None, Content::Rect);
-    tx.frame(dot, Rect::new(0.0, 10.0, 20.0, 20.0), None)
-        .color(dot, [1.0, 1.0, 1.0, 1.0], None)
+    tx.frame(dot, Rect::new(0.0, 10.0, 20.0, 20.0))
+        .color(dot, [1.0, 1.0, 1.0, 1.0])
         .drive(dot, mover.clone());
     client.commit(tx);
     let frames = presented(&rec, 5);
@@ -150,8 +150,8 @@ fn a_change_made_while_waiting_for_the_frame_is_in_that_frame() {
 
     let mut tx = Transaction::new();
     let dot: LayerId = client.create(&mut tx, None, Content::Rect);
-    tx.frame(dot, Rect::new(0.0, 10.0, 20.0, 20.0), None)
-        .color(dot, [1.0, 1.0, 1.0, 1.0], None);
+    tx.frame(dot, Rect::new(0.0, 10.0, 20.0, 20.0))
+        .color(dot, [1.0, 1.0, 1.0, 1.0]);
     client.commit(tx);
     // The thread woke for it and waits for the compositor's go-ahead.
     waiting
@@ -159,7 +159,7 @@ fn a_change_made_while_waiting_for_the_frame_is_in_that_frame() {
         .expect("waits for its frame");
     // Meanwhile the dot moves (the pointer went somewhere during the wait).
     let mut tx = Transaction::new();
-    tx.frame(dot, Rect::new(100.0, 10.0, 20.0, 20.0), None);
+    tx.frame(dot, Rect::new(100.0, 10.0, 20.0, 20.0));
     client.commit(tx);
     let shown_at = Instant::now() + Duration::from_millis(16);
     go.send(shown_at).expect("go");

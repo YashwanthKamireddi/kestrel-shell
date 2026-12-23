@@ -18,7 +18,12 @@ struct WindowView {
 /// shows or its own view state changed, and routes its pointer and keys (`ui_input`). Also
 /// counts the views it committed.
 #[derive(Default)]
-pub struct Windows(HashMap<SurfaceId, WindowView>, u64);
+pub struct Windows(
+    HashMap<SurfaceId, WindowView>,
+    u64,
+    /// Windows whose start failed (tried again within `may_restart`'s limit).
+    Starts,
+);
 
 impl Windows {
     /// Every window drawn again (see `Bars::redraw_all`).
@@ -60,13 +65,16 @@ impl Windows {
                 w._thread.release(trim);
             }
         }
+        self.2.keep(|id| live.contains(&id));
         for &id in live {
             let win = match self.0.entry(id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => match WindowView::start(id) {
-                    Some(w) => e.insert(w),
-                    None => continue,
-                },
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    match self.2.start("Settings", id, || WindowView::start(id)) {
+                        Some(w) => e.insert(w),
+                        None => continue,
+                    }
+                }
             };
             if let Some(size) = kestrel_runtime::configured_size(id)
                 && size != win.size
@@ -110,7 +118,7 @@ impl Windows {
         for id in live {
             if let Some(w) = self.0.get_mut(id).filter(|w| !w.ui.placed().is_empty()) {
                 let (x, y) = (w.size.0 as f32 - 20.0, w.size.1 as f32 / 2.0);
-                w.ui.scroll_view(x, y, f32::MAX / 4.0, true);
+                w.ui.scroll_view(x, y, f32::MAX / 4.0);
                 w.marked = true;
                 done = true;
             }
@@ -139,6 +147,15 @@ impl Windows {
         self.0.contains_key(&id)
     }
 
+    /// Text pasted into the field with the keyboard in window `id` (`Panels::type_into`).
+    pub fn type_into(&mut self, id: SurfaceId, text: &str) -> Vec<crate::app::Message> {
+        let Some(w) = self.0.get_mut(&id) else {
+            return Vec::new();
+        };
+        w.marked = true;
+        super::input::typed(&mut w.ui, text)
+    }
+
     /// A pointer or key event on window `id`.
     pub fn input(
         &mut self,
@@ -154,12 +171,45 @@ impl Windows {
             kestrel_runtime::Event::Window(kestrel_runtime::window::Event::CloseRequested) => {
                 return vec![crate::app::Message::WindowClosed(id)];
             }
-            // Escape belongs to the window's own keys (a panel's closes it; a window stays).
             kestrel_runtime::Event::Keyboard(kestrel_runtime::keyboard::Event::KeyPressed {
-                key:
-                    kestrel_runtime::keyboard::Key::Named(kestrel_runtime::keyboard::key::Named::Escape),
+                key,
+                modifiers,
                 ..
-            }) => return Vec::new(),
+            }) => {
+                use kestrel_runtime::keyboard::Key;
+                use kestrel_runtime::keyboard::key::Named as N;
+                let plain = !modifiers.control() && !modifiers.alt() && !modifiers.logo();
+                match key {
+                    // Escape backs out one level (a list open, a name being typed, the search):
+                    // the window's own; a panel's closes it, a window stays (DESIGN-v2 §4).
+                    Key::Named(N::Escape) => {
+                        w.marked = true;
+                        return vec![crate::app::Message::Panel(
+                            crate::panels::Message::Settings(
+                                crate::panels::settings::Message::Back,
+                            ),
+                        )];
+                    }
+                    // Tab, Shift+Tab or Down in the search: the keyboard leaves it for the
+                    // controls (the search kept the keyboard for good, and its Tab went
+                    // nowhere: nothing in Settings could be reached from the keys).
+                    // Tab in a form's field goes to its next field first.
+                    Key::Named(N::Tab | N::ArrowDown) if plain && w.ui.field_focused() => {
+                        let tab = *key == Key::Named(N::Tab);
+                        if !(tab && w.ui.field_tab(!modifiers.shift())) {
+                            w.ui.field_leave();
+                            let _ = if tab {
+                                w.ui.focus_tab(!modifiers.shift())
+                            } else {
+                                w.ui.focus_move(0, 1)
+                            };
+                        }
+                        w.marked = true;
+                        return Vec::new();
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
         let (x, y) = at.map_or((-1.0, -1.0), |p| (p.x, p.y));
@@ -170,26 +220,15 @@ impl Windows {
 }
 
 impl WindowView {
-    fn start(id: SurfaceId) -> Option<WindowView> {
-        fonts();
-        let h = kestrel_runtime::hand_over(id)?;
-        let (w, ht) = h.size;
-        let target = Target::new(&h.conn, h.surface, w, ht)
-            .map(|t| t.leased(h.lease))
-            .inspect_err(|e| log::warn!("core window: not taken over: {e}"))
-            .ok()?
-            .with_blur();
-        let (clock, sink) = target.split();
-        let (client, thread) = kestrel_scene::spawn(w, ht, clock, sink)
-            .inspect_err(|e| log::warn!("core window: render thread not started: {e}"))
-            .ok()?;
-        kestrel_runtime::set_committer(id, client.committer());
-        log::info!("core window: {w}x{ht} on the render thread");
-        Some(WindowView {
+    fn start(id: SurfaceId) -> Result<WindowView, NotStarted> {
+        let (client, thread, size) = take_over("Settings window", id)?;
+        log::info!("core window: {}x{} on the render thread", size.0, size.1);
+        let ui = kestrel_ui::Ui::new();
+        Ok(WindowView {
             client,
             _thread: thread,
-            size: h.size,
-            ui: kestrel_ui::Ui::new(),
+            size,
+            ui,
             marked: true,
         })
     }

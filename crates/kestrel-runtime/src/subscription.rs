@@ -113,6 +113,27 @@ pub mod time {
             }),
         }])
     }
+
+    /// The time once, at `when`, known by `key`: while the same key is asked for, the one
+    /// asked first stands (its deadline is not moved); a new key is a new wait. For a wake at
+    /// a moment that is known (the next lyric line), where a period would be late or wasteful.
+    #[must_use]
+    pub fn once_at(key: impl Hash, when: Instant) -> Subscription<Instant> {
+        let id = identity(|h| {
+            "once_at".hash(h);
+            key.hash(h);
+        });
+        Subscription(vec![Recipe {
+            id,
+            start: Box::new(move || {
+                futures::stream::once(async move {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(when)).await;
+                    Instant::now()
+                })
+                .boxed()
+            }),
+        }])
+    }
 }
 
 pub mod stream {

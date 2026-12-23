@@ -28,6 +28,69 @@ pub async fn hotspot() -> Option<Hotspot> {
     Some(Hotspot { name, password })
 }
 
+/// A saved Wi-Fi connection (its settings path) as a QR code a phone's camera joins with
+/// (`WIFI:T:WPA;S:…;P:…;;`), and the network's name. The password comes from NetworkManager's
+/// `GetSecrets` (polkit asks, as for the hotspot's) and is gone once the code is made: only
+/// the modules leave here, nothing is written anywhere.
+pub async fn share_code(path: String) -> Result<(String, crate::qr::Code), String> {
+    use crate::qr::{Security, Wifi};
+    let words = |e: zbus::Error| match e {
+        zbus::Error::MethodError(_, Some(m), _) => m,
+        e => e.to_string(),
+    };
+    let c = dbus::connect(dbus::Bus::System)
+        .await
+        .map_err(|e| e.to_string())?;
+    let proxy = dbus::proxy(&c, NM, &path, CONN).await.map_err(words)?;
+    let settings: HashMap<String, HashMap<String, OwnedValue>> =
+        proxy.call("GetSettings", &()).await.map_err(words)?;
+    let wifi = settings
+        .get("802-11-wireless")
+        .ok_or("Not a Wi-Fi network")?;
+    let ssid = prop::<Vec<u8>>(wifi, "ssid")
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .ok_or("The network has no name")?;
+    let hidden = prop::<bool>(wifi, "hidden").unwrap_or(false);
+    let key_mgmt = settings
+        .get("802-11-wireless-security")
+        .and_then(|s| prop::<String>(s, "key-mgmt"));
+    let (security, secret) = match key_mgmt.as_deref() {
+        None => (Security::Open, None),
+        Some("wpa-psk") => (Security::Wpa, Some("psk")),
+        Some("sae") => (Security::Sae, Some("psk")),
+        Some("none") => (Security::Wep, Some("wep-key0")),
+        // WPA-Enterprise (a user name and certificates), OWE: nothing a code can carry.
+        Some(_) => {
+            return Err(
+                "This network signs in with an account: it can't be shared as a code".into(),
+            );
+        }
+    };
+    let password = match secret {
+        None => None,
+        Some(key) => {
+            let secrets: HashMap<String, HashMap<String, OwnedValue>> = proxy
+                .call("GetSecrets", &("802-11-wireless-security",))
+                .await
+                .map_err(words)?;
+            let p = secrets
+                .get("802-11-wireless-security")
+                .and_then(|s| prop::<String>(s, key))
+                .filter(|p| !p.is_empty())
+                .ok_or("NetworkManager has no password saved for it")?;
+            Some(p)
+        }
+    };
+    let payload = crate::qr::wifi_payload(&Wifi {
+        ssid: ssid.clone(),
+        security,
+        password,
+        hidden,
+    });
+    let code = crate::qr::make(&payload).ok_or("The name and password are too long for a code")?;
+    Ok((ssid, code))
+}
+
 /// The connection the machine is online through: its settings path, its name, its IPv4
 /// settings. None when offline (or only the hotspot runs).
 pub async fn primary() -> Option<(String, String, IpSettings)> {
