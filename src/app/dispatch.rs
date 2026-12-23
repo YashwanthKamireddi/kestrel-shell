@@ -93,7 +93,7 @@ pub(crate) fn update_inner(app: &mut App, msg: Message) -> Task<Message> {
         | Message::NotificationReady { .. }
         | Message::PictureSaved { .. }
         | Message::VolumeStep { .. }
-        | Message::Level { .. }) => services::handle(app, m),
+        | Message::Level) => services::handle(app, m),
         m @ (Message::Polkit { .. }
         | Message::WifiAsk { .. }
         | Message::BtAsk { .. }

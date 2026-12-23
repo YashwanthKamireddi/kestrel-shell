@@ -16,13 +16,7 @@ memtrace = []
 [dependencies]
 kestrel-config = { path = "../kestrel-config" }
 kestrel-icons = { path = "../kestrel-icons" }
-kestrel-services = { path = "../kestrel-services" }
-base64 = "0.23.1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-futures = "0.3"
-jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 libc = "0.2"
-log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "time", "process", "sync"] }

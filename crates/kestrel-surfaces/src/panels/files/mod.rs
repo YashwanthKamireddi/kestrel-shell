@@ -613,9 +613,7 @@ type Act = super::action::Action<Message>;
 /// A folder read: its items, or why it could not be read.
 pub type Read = Result<Vec<Item>, String>;
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
-}
+use crate::services::xdg::home;
 
 /// A new request: start where the app asked, else where that app last used the picker, else
 /// home. Its

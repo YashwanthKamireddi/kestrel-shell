@@ -9,14 +9,19 @@
 
 use std::path::PathBuf;
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+/// The home folder, `/` when `HOME` is unset or empty (never a relative path: the one
+/// fallback every place's path is built on).
+pub fn home() -> PathBuf {
+    var_dir("HOME", || PathBuf::from("/"))
 }
 
+/// A base directory variable's path, or `default` when it is unset, empty or relative (the
+/// base directory spec: a relative path in one is invalid and ignored).
 fn var_dir(name: &str, default: impl FnOnce() -> PathBuf) -> PathBuf {
     std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map_or_else(default, PathBuf::from)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(default)
 }
 
 fn var_list(name: &str, default: &str) -> Vec<PathBuf> {

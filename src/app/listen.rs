@@ -237,7 +237,7 @@ pub(crate) fn subscription(app: &App) -> Subscription<Message> {
     // move on the bars' render threads, woken by each reading (`render::Visualiser`): nothing
     // on this thread ticks for them (a 33 ms timer here stepped them, and 120 ms while silent).
     if app.vis_shown() {
-        subs.push(crate::subs::level().map(Message::Level));
+        subs.push(crate::subs::level().map(|()| Message::Level));
     }
     // Live levels, only while the Desk's Sound page is open: the output, the microphone and
     // every app stream playing (each measured on its own output, wherever it plays). Settings

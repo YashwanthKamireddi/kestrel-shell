@@ -13,7 +13,7 @@ pub(crate) fn wallpaper_cache_path(path: &std::path::Path) -> Option<std::path::
     path.hash(&mut h);
     meta.len().hash(&mut h);
     meta.modified().ok()?.hash(&mut h);
-    Some(wallpaper_cache_dir()?.join(format!("wallpaper-{:016x}.rgba", h.finish())))
+    Some(wallpaper_cache_dir().join(format!("wallpaper-{:016x}.rgba", h.finish())))
 }
 
 /// The cached copy: "KWP2", width, height, the colour seed (three f32 and the source colour as
@@ -33,7 +33,7 @@ pub(crate) fn wallpaper_cache_last(
     except: Option<&std::path::Path>,
 ) -> Option<(image::DynamicImage, crate::theme::Seed)> {
     let own = except.and_then(wallpaper_cache_path);
-    cache_file_read(&newest_cache(&wallpaper_cache_dir()?, own.as_deref())?)
+    cache_file_read(&newest_cache(&wallpaper_cache_dir(), own.as_deref())?)
 }
 
 /// The newest wallpaper copy in `dir` other than `own`.
@@ -54,11 +54,8 @@ fn newest_cache(
         .map(|(_, p)| p)
 }
 
-fn wallpaper_cache_dir() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".cache")))?;
-    Some(base.join("kestrel"))
+fn wallpaper_cache_dir() -> std::path::PathBuf {
+    crate::services::xdg::cache_home().join("kestrel")
 }
 
 fn cache_file_read(file: &std::path::Path) -> Option<(image::DynamicImage, crate::theme::Seed)> {

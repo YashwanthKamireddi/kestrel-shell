@@ -414,6 +414,8 @@ mod live_updates {
         for u in &repo {
             println!("R {} {} -> {}", u.name, u.from, u.to);
         }
+        // The shell's provider (src/main.rs says why ring, deprecated by rustls 0.23.49).
+        #[expect(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let aur = super::aur_updates(&foreign).await.unwrap();
         // A package pretended ancient is offered; one pretended from the future is not.

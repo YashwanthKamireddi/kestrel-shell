@@ -421,7 +421,7 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
             Task::none()
         }
         // The level stream yields nothing now (its readings are read each frame).
-        Message::Level(_) => {
+        Message::Level => {
             app.touched = Touched::NONE;
             Task::none()
         }

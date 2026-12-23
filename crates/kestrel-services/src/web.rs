@@ -28,22 +28,21 @@ async fn get(url: &str) -> Option<Value> {
 
 /// Where the last weather is kept, so the bar shows it on its first frame after a start (it
 /// popped in seconds later, when the network answered, and pushed the bar's items aside).
-fn weather_file() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".cache")))?;
-    Some(base.join("kestrel").join("weather.json"))
+fn weather_file() -> std::path::PathBuf {
+    crate::xdg::cache_home()
+        .join("kestrel")
+        .join("weather.json")
 }
 
 /// The last weather read, if any.
 pub fn cached_weather() -> Option<Weather> {
-    serde_json::from_slice(&std::fs::read(weather_file()?).ok()?).ok()
+    serde_json::from_slice(&std::fs::read(weather_file()).ok()?).ok()
 }
 
 /// Keeps `w` for the next start. Blocking (file I/O): the shell runs it on its disk writer, so
 /// two readings land in the order they came.
 pub fn keep_weather(w: &Weather) {
-    let (Some(f), Ok(bytes)) = (weather_file(), serde_json::to_vec(w)) else {
+    let (f, Ok(bytes)) = (weather_file(), serde_json::to_vec(w)) else {
         return;
     };
     if let Err(e) = crate::files::write_atomic(&f, &bytes) {

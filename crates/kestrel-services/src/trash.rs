@@ -24,14 +24,7 @@ pub struct Trashed {
     pub info: PathBuf,
 }
 
-fn data_home() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
-        })
-}
+use crate::xdg::data_home;
 
 /// The top of the filesystem `p` is on: the last folder up from it on the same device.
 fn top_of(p: &Path, dev: u64) -> PathBuf {

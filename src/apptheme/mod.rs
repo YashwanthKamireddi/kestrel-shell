@@ -7,6 +7,7 @@
 
 mod apps;
 
+use crate::services::xdg::home;
 use crate::theme::Color;
 use crate::theme::Scheme;
 use crate::theme::color::{Oklch, mix};
@@ -36,24 +37,6 @@ fn rgba(c: Color, a: f32) -> String {
 fn hypr(c: Color, a: u8) -> String {
     let [r, g, b, _] = c.into_rgba8();
     format!("rgba({r:02x}{g:02x}{b:02x}{a:02x})")
-}
-
-fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-}
-
-fn config() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".config"))
-}
-
-fn data() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".local/share"))
 }
 
 fn state() -> PathBuf {
@@ -613,7 +596,7 @@ struct Written {
 fn write_files(r: &Request) -> Written {
     let s = r.scheme;
     let wallpaper = r.wallpaper.as_deref();
-    let cfg = config();
+    let cfg = crate::services::xdg::config_home();
     // Thunar gets kestrel's design through a theme of its own ("kestrel", adw-gtk3-dark with
     // Thunar's rules on top): a running GTK 3 app reloads its theme when the theme name changes,
     // but never re-reads ~/.config/gtk-3.0/gtk.css. GTK 4 / libadwaita apps are left to their own
@@ -630,8 +613,13 @@ fn write_files(r: &Request) -> Written {
     let active = gtk_theme();
     let in_use = (active == GTK_THEME || active == GTK_THEME_B).then_some(active.as_str());
     let same = in_use.is_some_and(|t| {
-        std::fs::read_to_string(data().join("themes").join(t).join("gtk-3.0/gtk.css"))
-            .is_ok_and(|old| old == theme_css)
+        std::fs::read_to_string(
+            crate::services::xdg::data_home()
+                .join("themes")
+                .join(t)
+                .join("gtk-3.0/gtk.css"),
+        )
+        .is_ok_and(|old| old == theme_css)
     });
     // GTK 4 apps keep their own look: kestrel's old colours there are taken out.
     let _ = write(
@@ -646,7 +634,9 @@ fn write_files(r: &Request) -> Written {
         } else {
             GTK_THEME
         };
-        let dir = data().join("themes").join(target);
+        let dir = crate::services::xdg::data_home()
+            .join("themes")
+            .join(target);
         let _ = write(
             &dir.join("index.theme"),
             &format!(
@@ -735,7 +725,7 @@ const GTK_THEME_B: &str = "kestrel-b";
 
 /// The GTK theme in use (`gtk-theme-name` in gtk-3.0/settings.ini).
 fn gtk_theme() -> String {
-    std::fs::read_to_string(config().join("gtk-3.0/settings.ini"))
+    std::fs::read_to_string(crate::services::xdg::config_home().join("gtk-3.0/settings.ini"))
         .ok()
         .and_then(|t| {
             t.lines()
@@ -777,7 +767,7 @@ fn settle_gtk() {
             if gtk_theme() != GTK_THEME_B {
                 return false;
             }
-            let themes = data().join("themes");
+            let themes = crate::services::xdg::data_home().join("themes");
             let Ok(css) = std::fs::read_to_string(themes.join(GTK_THEME_B).join("gtk-3.0/gtk.css"))
             else {
                 return false;
@@ -790,7 +780,10 @@ fn settle_gtk() {
                 ),
             );
             write(&dir.join("gtk-3.0/gtk.css"), &css);
-            set_gtk_theme(&config().join("gtk-3.0/settings.ini"), GTK_THEME);
+            set_gtk_theme(
+                &crate::services::xdg::config_home().join("gtk-3.0/settings.ini"),
+                GTK_THEME,
+            );
             true
         },
         || interface("gtk-theme", GTK_THEME),
@@ -805,7 +798,7 @@ fn settle_icons() {
             if gtk_icon_theme().as_deref() != Some(ICON_THEME_B) {
                 return false;
             }
-            let icons = data().join("icons");
+            let icons = crate::services::xdg::data_home().join("icons");
             let (from, to) = (icons.join(ICON_THEME_B), icons.join(ICON_THEME));
             let Ok(index) = std::fs::read_to_string(from.join("index.theme")) else {
                 return false;
@@ -950,7 +943,7 @@ fn placeholders(s: &Scheme, wallpaper: Option<&str>) -> Vec<(String, String)> {
 /// runs when the output really changed (the hooks are handed back, to run once every file is
 /// written).
 fn templates(s: &Scheme, wallpaper: Option<&str>) -> Vec<String> {
-    let dir = config().join("kestrel/templates");
+    let dir = crate::services::xdg::config_home().join("kestrel/templates");
     let mut hooks = Vec::new();
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return hooks;
@@ -1134,7 +1127,7 @@ pub fn is_own_icons(name: &str) -> bool {
 
 fn icon_dirs() -> [PathBuf; 3] {
     [
-        data().join("icons"),
+        crate::services::xdg::data_home().join("icons"),
         home().join(".icons"),
         PathBuf::from("/usr/share/icons"),
     ]
@@ -1147,7 +1140,7 @@ pub fn kestrel_icons_in_use() -> bool {
 
 /// The icon theme GTK apps are set to now (`gtk-icon-theme-name` in gtk-3.0/settings.ini).
 fn gtk_icon_theme() -> Option<String> {
-    std::fs::read_to_string(config().join("gtk-3.0/settings.ini"))
+    std::fs::read_to_string(crate::services::xdg::config_home().join("gtk-3.0/settings.ini"))
         .ok()?
         .lines()
         .find_map(|l| l.trim().strip_prefix("gtk-icon-theme-name="))
@@ -1164,16 +1157,21 @@ pub fn icon_base(chosen: Option<&str>) -> String {
     if let Some(now) = gtk_icon_theme().filter(|t| !is_own_icons(t)) {
         return now;
     }
-    std::fs::read_to_string(data().join("icons").join(ICON_THEME).join("index.theme"))
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find_map(|l| l.strip_prefix("Inherits="))
-                .and_then(|v| v.split(',').next())
-                .map(|v| v.trim().to_string())
-        })
-        .filter(|v| !v.is_empty() && !is_own_icons(v))
-        .unwrap_or_else(|| "Adwaita".into())
+    std::fs::read_to_string(
+        crate::services::xdg::data_home()
+            .join("icons")
+            .join(ICON_THEME)
+            .join("index.theme"),
+    )
+    .ok()
+    .and_then(|t| {
+        t.lines()
+            .find_map(|l| l.strip_prefix("Inherits="))
+            .and_then(|v| v.split(',').next())
+            .map(|v| v.trim().to_string())
+    })
+    .filter(|v| !v.is_empty() && !is_own_icons(v))
+    .unwrap_or_else(|| "Adwaita".into())
 }
 
 /// Whether an icon is a folder (the places that are folders; not the trash, not network).
@@ -1290,7 +1288,7 @@ fn folders(s: &Scheme, base: &str) -> Option<&'static str> {
     // The copy in use already holds exactly these: nothing to write, nothing to switch.
     let in_use = gtk_icon_theme().filter(|t| is_own_icons(t));
     if let Some(t) = &in_use {
-        let dir = data().join("icons").join(t);
+        let dir = crate::services::xdg::data_home().join("icons").join(t);
         let places = dir.join("scalable/places");
         let files = std::fs::read_dir(&places)
             .map(|rd| rd.flatten().count())
@@ -1310,7 +1308,7 @@ fn folders(s: &Scheme, base: &str) -> Option<&'static str> {
     } else {
         ICON_THEME
     };
-    let dir = data().join("icons").join(target);
+    let dir = crate::services::xdg::data_home().join("icons").join(target);
     write(&dir.join("index.theme"), &index(target));
     copy_places(&dir.join("scalable/places"), &want);
     Some(target)

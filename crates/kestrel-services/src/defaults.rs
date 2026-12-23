@@ -156,11 +156,7 @@ pub fn command_of(id: &str, arg: &str) -> Option<String> {
 // kestrel opens its own terminal commands (updates, password) in it as well.
 
 fn terminals_list() -> std::path::PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".config")))
-        .unwrap_or_default();
-    base.join("xdg-terminals.list")
+    crate::xdg::config_home().join("xdg-terminals.list")
 }
 
 /// Installed terminal apps (desktop entries in the TerminalEmulator category, shown ones):
