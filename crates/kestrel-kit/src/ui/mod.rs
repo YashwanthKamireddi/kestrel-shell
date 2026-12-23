@@ -13,12 +13,10 @@ mod weather;
 
 use crate::theme::Color;
 
-// The typed kit (DESIGN-SYSTEM §16), in use as surfaces move onto it (waves 2-4).
-#[allow(unused_imports)]
+// The typed kit (DESIGN-SYSTEM §16).
 pub use crate::theme::{Height, Ink, Machine, Mark, Role, Space, Surface, Width};
 pub use controls::{Seg, button, button_at, cancel, foot, glyph_button, primary, segments};
 pub use icon::Icon;
-#[allow(unused_imports)]
 pub use kit::{
     Column, Figure, Kit, Lead, Shape, Well, chip, cover, dot, empty, field_box, figures,
     figures_held, icon, machine, machine_cut, machine_paragraph, mark, paragraph, row, section,

@@ -74,7 +74,7 @@ Bar module ids: `workspaces app island clock media weather airpods tray system u
 privacy network bluetooth volume battery notifications power` (docs/BAR.md says what each
 does). An older `status` is read as `network bluetooth volume battery` plus the bell.
 
-Older keys are read in today's terms by migrations (`src/config/migrate.rs`, dated, oldest
+Older keys are read in today's terms by migrations (`crates/kestrel-config/src/config/migrate.rs`, dated, oldest
 first): `material = "glass"` is `"frosted"`, the bar's `status` is its separate buttons, and
 `[motion]` goes. They run in memory on every read; the file itself takes today's form the next
 time Settings writes it, never by a rewrite of its own.
@@ -95,7 +95,8 @@ radius = 1.0     # every corner radius token times this: 0.5 half as round, 0 sq
   whenever config.toml is saved.
 - kestrel has no motion to tune (a call 2026-12-14: every change is drawn at once); an old
   `[motion]` section is dropped (a migration, below). Apps are told
-  "reduced motion: no preference" through kestrel's portal (`org.freedesktop.appearance`).
+  "reduced motion: reduce" through kestrel's portal (`org.freedesktop.appearance`), so GTK 4,
+  libadwaita and browsers draw without motion too.
 
 ### Snippets and the Desk's tiles
 
@@ -473,7 +474,7 @@ kestrel.on("wallpaper", function(e)
   if e.state == "failed" then kestrel.notify("Wallpaper", e.reason) end
 end)
 ```
-- Icons: a name from kestrel's set (`crates/kestrel-kit/src/ui/icon.rs`), an icon theme name, or a file path.
+- Icons: a name from kestrel's set (`crates/kestrel-icons`), an icon theme name, or a file path.
 
 ```lua
 -- A widget pushed from what kestrel already knows: no process, no polling.
@@ -653,7 +654,7 @@ each level is saved in `tests/api/level_N.json`, and the build fails if a comman
 word, field (at its position) or event of a saved level goes or changes type. New things are
 only added.
 
-Every command is read in one place (`src/api`) before anything acts on it. The answer is `ok`
+Every command is read in one place (`crates/kestrel-api`) before anything acts on it. The answer is `ok`
 (printed as nothing) once the shell has the command, or `error: <why> (one of …)` on standard
 error with exit status 1 for an unknown command, panel, Settings page or argument
 (`error: unknown panel "launchr" (one of launcher, overview, …)`); exit status 2 when kestrel is

@@ -1,22 +1,15 @@
 //! kestrel's tokens: colour roles, type, spacing and shape (see docs/DESIGN.md).
 
 pub mod color;
-// The kit's types land before the surfaces that use them (wave 1B); each surface's move
-// (waves 2-4) uses them.
-#[allow(dead_code)]
 mod ink;
 pub mod material;
-#[allow(dead_code)]
 mod scale;
 mod seed;
 
 pub use color::Color;
 use color::Oklch;
-#[allow(unused_imports)] // as `ink` and `scale`
 pub use ink::{Ink, Mark};
-#[allow(unused_imports)]
 pub use scale::{Height, Space, Surface, Width};
-#[allow(unused_imports)]
 pub use text::{Machine, Role};
 
 pub use seed::seed_from_image;
@@ -445,7 +438,6 @@ pub mod text {
 
     /// The faces the roles are set in (DESIGN-SYSTEM §1.1, decision D1): the one place the
     /// theme names them.
-    #[allow(dead_code)] // as `Role`
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Face {
         /// Inter (`TEXT_FAMILY`, the family registered as every run's default): the
@@ -471,7 +463,6 @@ pub mod text {
     /// Every line of the shell's text is one of these roles, never a size (DESIGN-SYSTEM §1.3):
     /// each carries its size, its line box, its wrapped leading, weight, tracking, figures and
     /// face. Three sizes and one display size per surface at most (§1.9).
-    #[allow(dead_code)] // in use as surfaces move onto the kit (waves 2-4)
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Role {
         /// 11/14, wraps at 16: a row's second line, a time beside a title, a unit, a count.
@@ -584,7 +575,6 @@ pub mod text {
     /// Machine text in `[look] mono` (§1.1: hashes, paths, commands, keys, addresses; never
     /// numbers in general, labels, dates or temperatures): at a caption's or a body's size and
     /// line, untracked, always tabular.
-    #[allow(dead_code)] // as `Role`
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Machine {
         Caption,
@@ -605,7 +595,6 @@ pub mod text {
 pub use kestrel_config::format::{FONT_NAME, MONO_NAME};
 
 /// The design kit's tokens (docs/DESIGN.md). Panels use these names, never numbers.
-#[allow(dead_code)] // the whole scale, in use as panels move onto it
 #[allow(non_snake_case)] // the radii keep their token names (R_CARD) though they are functions
 pub mod tok {
     use std::time::Duration;

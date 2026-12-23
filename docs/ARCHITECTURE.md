@@ -308,7 +308,7 @@ Nothing is installed that fails it. GUI changes are tested in the rig (`tools/ri
 | `surfaces.rs` | each output's surfaces, input regions and keyboard, the panel's own surface |
 | `panel_flow.rs` | opening, switching and closing panels and Settings |
 | `alerts.rs` | notifications, kestrel's own entries, the island card, OSD, flashes, expiry |
-| `clocks.rs` | the timer, stopwatch, alarms and focus session: asked for, kept, rung (their arithmetic is `src/clocks.rs`) |
+| `clocks.rs` | the timer, stopwatch, alarms and focus session: asked for, kept, rung (their arithmetic is `crates/kestrel-config/src/clocks.rs`) |
 | `markup.rs` | the screenshot editor: a picture opened in it, its pointer (a move while drawing only appends a point to its `kestrel_scene::ink::Ink`) and keys, its export |
 | `wallpaper.rs` | reading, caching and handing back the wallpaper |
 | `frames.rs` | whether the visualiser shows and dances (its bars move on the render thread: `render::vis`) |
@@ -319,7 +319,7 @@ Nothing is installed that fails it. GUI changes are tested in the rig (`tools/ri
 | `listen.rs` | the subscriptions (every service under `stream::forever`) |
 | `dispatch.rs` + `dispatch/` | every message routed to its domain: services, agents, outputs, panels, config (the router's match has no wildcard, so the compiler catches an unrouted message) |
 
-Geometry that is both drawn and clicked has one source (e.g. `shell::bar::card_rect`).
+Geometry that is both drawn and clicked has one source.
 
 Commands have one reader: `crates/kestrel-api` (`api::parse`) turns a line from the socket, a `kestrel:`
 mouse action (checked when config.toml is read) or one of the shell's own buttons into a typed

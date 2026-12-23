@@ -59,27 +59,13 @@ pub(crate) mod wallpaper;
 pub(crate) mod watch;
 pub(crate) use crate::clocks::unix_now;
 use crate::panels::action::Change;
-#[allow(unused_imports)]
-use alerts::*;
 pub use back::Back;
-#[allow(unused_imports)]
 pub(crate) use commands::*;
-#[allow(unused_imports)]
 use dispatch::*;
-#[allow(unused_imports)]
-use frames::*;
-#[allow(unused_imports)]
 pub(crate) use listen::*;
-#[allow(unused_imports)]
 use panel_flow::*;
-#[allow(unused_imports)]
 use reload::*;
 pub(crate) use say::{Notice, Ring, Said};
-#[allow(unused_imports)]
-use surfaces::*;
-#[allow(unused_imports)]
-use system::*;
-#[allow(unused_imports)]
 use wallpaper::*;
 
 /// A panel surface's size and margins (top, right, bottom, left).

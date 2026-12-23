@@ -1469,6 +1469,44 @@ mod tests {
         assert_eq!(read_tail("not json\n"), Tail::default());
     }
 
+    /// A growing transcript is read on from where it was left: its new lines change what it
+    /// says, a line still being written waits for the next read, a file cut shorter is read anew.
+    #[test]
+    fn a_transcript_is_followed_by_its_new_lines() {
+        use std::io::Write;
+        let path =
+            std::env::temp_dir().join(format!("kestrel-follow-{}.jsonl", std::process::id()));
+        std::fs::write(&path, TRANSCRIPT).unwrap();
+        let (mut kept, mut read) = (Seen::default(), Seen::default());
+        let next = |kept: &mut Seen, read: &mut Seen| {
+            *kept = std::mem::take(read);
+            followed(&path, kept, read)
+        };
+        let t = next(&mut kept, &mut read);
+        assert_eq!(t, read_tail(TRANSCRIPT));
+        assert!(!t.ended);
+        let end = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}"#;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        // Half a line: nothing new yet.
+        f.write_all(&end.as_bytes()[..20]).unwrap();
+        assert!(!next(&mut kept, &mut read).ended);
+        f.write_all(format!("{}\n", &end[20..]).as_bytes()).unwrap();
+        let t = next(&mut kept, &mut read);
+        assert!(t.ended);
+        assert_eq!(t.titles.newest().as_deref(), Some("My name"));
+        assert_eq!(
+            t.activity.map(|a| a.detail).as_deref(),
+            Some("make install")
+        );
+        std::fs::write(&path, "{\"type\":\"user\"}\n").unwrap();
+        let t = next(&mut kept, &mut read);
+        assert_eq!(t, read_tail("{\"type\":\"user\"}\n"));
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn a_title_stays_once_it_scrolls_out_of_the_tail() {
         // Seen once (its ends at first sight), then tails without any title line.

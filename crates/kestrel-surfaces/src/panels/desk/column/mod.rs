@@ -20,7 +20,6 @@ pub mod today;
 pub use agents::ci_failed;
 #[cfg(any(test, feature = "testing"))]
 pub use agents::for_shots;
-#[allow(unused_imports)]
 pub use sections::{
     LEVEL_W, Transport, VALUE_W, button, choice, cover, door, end_slot, field, field_look,
     lead_glyph, lead_slot, level_mark, level_row, line, page_link, square, transport, transport_of,

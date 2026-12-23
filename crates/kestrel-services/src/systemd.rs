@@ -27,15 +27,10 @@ async fn manager(c: &zbus::Connection) -> zbus::Result<zbus::Proxy<'static>> {
 }
 
 /// Runs `argv` as a user service of its own (`name`, e.g. `kestrel-prompt.service`), as
-/// `systemd-run --user` does: systemd starts it again if it fails, it stops with the graphical
-/// session, and it is gone once it ends. Not part of kestrel's service, so a shell restart or
-/// crash leaves it running.
-pub async fn run_service(name: &str, description: &str, argv: &[&str]) -> zbus::Result<()> {
-    run_unit(name, description, argv, "on-failure", &[]).await
-}
-
-/// `run_service` with its own restart policy (`"no"`, `"on-failure"`) and environment
-/// (`["WAYLAND_DISPLAY=wayland-1"]`, on top of the user manager's). Fails with
+/// `systemd-run --user` does: it stops with the graphical session and is gone once it ends;
+/// not part of kestrel's service, so a shell restart or crash leaves it running. With its own
+/// restart policy (`"no"`, `"on-failure"`) and environment (`["WAYLAND_DISPLAY=wayland-1"]`,
+/// on top of the user manager's). Fails with
 /// `org.freedesktop.systemd1.UnitExists` while a unit of that name is still there (`unit_exists`).
 pub async fn run_unit(
     name: &str,
@@ -73,7 +68,7 @@ pub async fn run_watched_unit(
     start(name, description, argv, "on-abnormal", env, extra).await
 }
 
-/// `run_service` for a service that is ready once it owns `bus_name` on the session bus
+/// `run_unit` for a service that is ready once it owns `bus_name` on the session bus
 /// (`Type=dbus`: the start job ends then), with `env` on top of the user manager's. An exit
 /// with status `no_restart` is not restarted (the service found it can't run: another one
 /// holds what it needs). Back 100 ms after a failure, slowing to 5 s if it keeps failing, as
@@ -307,10 +302,12 @@ mod live_run {
     #[tokio::test]
     #[ignore]
     async fn runs_a_service() {
-        super::run_service(
+        super::run_unit(
             "kestrel-test-sleep.service",
             "kestrel test",
             &["/usr/bin/sleep", "30"],
+            "on-failure",
+            &[],
         )
         .await
         .unwrap();

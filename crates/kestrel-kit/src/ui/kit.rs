@@ -3,8 +3,6 @@
 //! cannot be written. Nothing here takes a px size. The older calls in `ui::core` stay beside
 //! it while surfaces move onto it (docs/DESIGN.md, "The kit").
 
-// The types land before the surfaces that use them (wave 1B); each surface's move uses them.
-#![allow(dead_code)]
 // The kit is where the core's own measures and runs are made (clippy.toml).
 #![allow(clippy::disallowed_methods)]
 

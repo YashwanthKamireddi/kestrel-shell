@@ -23,9 +23,6 @@
 //! and the last folder and file: `~/src/…/kestrel/docs/DESIGN.md` (AppKit's
 //! `byTruncatingMiddle`, Pango's `PANGO_ELLIPSIZE_MIDDLE`).
 
-// Surfaces move onto it wave by wave (docs/MASTER-PLAN-2026-12-14.md §3).
-#![allow(dead_code)]
-
 use std::time::{Duration, SystemTime};
 
 use chrono::Timelike;

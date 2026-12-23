@@ -523,14 +523,9 @@ impl Client {
     }
 
     /// Asks the render thread to commit its surface (state set on it elsewhere waits for a
-    /// commit). Done with the next frame, or on its own if nothing is drawn.
-    pub fn commit_surface(&self) {
-        lock(&self.shared.inbox).commit = true;
-        wake(&self.shared);
-    }
-
-    /// [`Client::commit_surface`] as a function of its own, for whoever changes the surface's
-    /// state elsewhere to call the moment it does (no round trip through the logic side).
+    /// commit; done with the next frame, or on its own if nothing is drawn), as a function for
+    /// whoever changes the surface's state elsewhere to call the moment it does (no round trip
+    /// through the logic side).
     pub fn committer(&self) -> impl Fn() + Send + Sync + 'static {
         let shared = self.shared.clone();
         move || {

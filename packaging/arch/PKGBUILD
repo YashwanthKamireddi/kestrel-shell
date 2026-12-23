@@ -15,7 +15,8 @@ optdepends=('wf-recorder: screen recording'
             'hyprlock: fallback lock if kestrel lock stops'
             'intel-media-driver: live wallpaper video decoding on Intel GPUs (VA-API)')
 conflicts=('kestrel')
-makedepends=('cargo' 'clang')
+# mold: the linker the build uses (.cargo/config.toml).
+makedepends=('cargo' 'clang' 'mold')
 options=('!lto' '!debug')
 # The text reader's models (`kestrel pick text`, services/ocr.rs): ocrs' own, by its author
 # (github.com/robertknight/ocrs, MIT OR Apache-2.0), pinned; its docs ask shippers to bundle

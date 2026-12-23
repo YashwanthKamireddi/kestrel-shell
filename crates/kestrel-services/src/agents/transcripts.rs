@@ -58,6 +58,57 @@ pub(super) fn transcript_dirs(s: &Session, config: &Path) -> Vec<(PathBuf, inoti
 pub(super) struct Seen {
     titles: HashMap<SessionId, Titles>,
     agents: HashMap<PathBuf, AgentRead>,
+    follows: HashMap<PathBuf, Followed>,
+}
+
+/// A transcript as read so far: to which byte (the end of its last whole line), and what its
+/// end said. A snapshot reads only the lines added since (a working session's transcript grows
+/// every second; reading its last `TAIL` each time was a tenth of the shell's samples,
+/// measured 2026-12-23 with three sessions).
+#[derive(Clone)]
+pub(super) struct Followed {
+    upto: u64,
+    tail: Tail,
+}
+
+/// Transcript `path`'s end, read on from where `kept` left it (all of its last `TAIL` the
+/// first time, or when it got shorter), and kept in `read` for the next snapshot.
+pub(super) fn followed(path: &Path, kept: &mut Seen, read: &mut Seen) -> Tail {
+    use std::io::{Read, Seek, SeekFrom};
+    let before = kept.follows.remove(path);
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Tail::default();
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let before = before.filter(|b| b.upto <= len);
+    let from = before
+        .as_ref()
+        .map_or(0, |b| b.upto)
+        .max(len.saturating_sub(TAIL));
+    let mut now = before.unwrap_or(Followed {
+        upto: from,
+        tail: Tail::default(),
+    });
+    if len > now.upto {
+        let mut b = Vec::new();
+        let _ = f.seek(SeekFrom::Start(from));
+        let _ = f.take(len - from).read_to_end(&mut b);
+        // Only whole lines: one still being written is read with the next snapshot.
+        if let Some(end) = b.iter().rposition(|&c| c == b'\n') {
+            let (newer, message) = scan(&String::from_utf8_lossy(&b[..=end]));
+            now.tail.titles.update(newer.titles);
+            if newer.activity.is_some() {
+                now.tail.activity = newer.activity;
+            }
+            if message {
+                now.tail.ended = newer.ended;
+            }
+            now.upto = from + end as u64 + 1;
+        }
+    }
+    let t = now.tail.clone();
+    read.follows.insert(path.to_path_buf(), now);
+    t
 }
 
 /// A background agent's transcript as read: its size and time then, and the agent (None:
@@ -83,7 +134,7 @@ pub(super) fn read_transcripts(
         return;
     };
     let path = project.join(format!("{}.jsonl", s.id));
-    let t = read_tail(&tail(&path, TAIL));
+    let t = followed(&path, kept, read);
     let mut titles = kept
         .titles
         .remove(&s.id)
@@ -117,8 +168,13 @@ fn sub_agents(dir: &Path, now: SystemTime, kept: &mut Seen, read: &mut Seen) -> 
                 return None;
             }
             let agent = match kept.agents.remove(&p) {
-                Some(r) if r.len == len && r.modified == written => r.agent,
-                _ => sub_agent(dir, &p, id, written),
+                Some(r) if r.len == len && r.modified == written => {
+                    if let Some(f) = kept.follows.remove(&p) {
+                        read.follows.insert(p.clone(), f);
+                    }
+                    r.agent
+                }
+                _ => sub_agent(dir, &p, id, written, kept, read),
             };
             read.agents.insert(
                 p,
@@ -137,8 +193,15 @@ fn sub_agents(dir: &Path, now: SystemTime, kept: &mut Seen, read: &mut Seen) -> 
 
 /// Background agent `id`, from its transcript `path` (written at `written`) and the meta file
 /// beside it; None once its turn ended.
-fn sub_agent(dir: &Path, path: &Path, id: String, written: SystemTime) -> Option<SubAgent> {
-    let t = read_tail(&tail(path, TAIL));
+fn sub_agent(
+    dir: &Path,
+    path: &Path,
+    id: String,
+    written: SystemTime,
+    kept: &mut Seen,
+    read: &mut Seen,
+) -> Option<SubAgent> {
+    let t = followed(path, kept, read);
     if t.ended {
         return None;
     }
@@ -255,6 +318,12 @@ pub struct Tail {
 /// whether its last turn ended. Lines are JSON objects; one cut at the start of the tail, or
 /// not JSON, is passed over.
 pub fn read_tail(text: &str) -> Tail {
+    scan(text).0
+}
+
+/// `read_tail`, and whether `text` held a message at all (else what it says of the last turn
+/// is nothing).
+fn scan(text: &str) -> (Tail, bool) {
     let mut t = Tail::default();
     // Whether the last message (the model's, or a tool's answer to it) has been seen.
     let mut last_seen = false;
@@ -310,7 +379,7 @@ pub fn read_tail(text: &str) -> Tail {
             break;
         }
     }
-    t
+    (t, last_seen)
 }
 
 /// What a tool call was given, in a few words: a command's first line, a file's name, a

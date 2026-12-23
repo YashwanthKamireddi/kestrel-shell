@@ -19,7 +19,6 @@ fn light(app: &App) -> Light {
 
 /// The panels' states (writable) and the context (read-only), from the same shell (for the
 /// panels' updates as they move onto it).
-#[allow(dead_code)]
 pub(crate) fn split(app: &mut App) -> (&mut crate::panels::State, Cx<'_>) {
     let screen = screen(app);
     let light = light(app);

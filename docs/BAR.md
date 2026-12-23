@@ -11,7 +11,7 @@ merge network, sound and battery into one button; kestrel does not: one function
 1. **One function, one button.** Network, Bluetooth, sound, battery and notifications are
    separate modules. Each opens its own page of the Desk (or its own panel), so a
    click goes straight to what was clicked.
-2. **Every module is the same kind of thing.** A module is a file in `src/modules/` with one
+2. **Every module is the same kind of thing.** A module is a file in `crates/kestrel-surfaces/src/modules/` with one
    entry in the registry (`modules::MODULES`): its id, its name in Settings, its icon, its
    default section, its options, its view, and where a click on it leads (`opens`, a
    `panels::registry::Route`: its one press is `kit::opens`; a key opening that route hangs it

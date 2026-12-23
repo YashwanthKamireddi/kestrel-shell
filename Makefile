@@ -47,6 +47,9 @@ install:
 	# The package is kept (the newest two, in KEPT) so a build that can't stay up is rolled back
 	# to the one before it (below), as serpantinum does (LINUX-SHELLS-DEEP §8): a build that
 	# panicked at start crash-looped 76 times on 2026-11-15 before anyone saw.
+	# The text reader's models (PKGBUILD's sources) fetched and checked when missing: --noextract
+	# below would leave a fresh clone without them (hashing them each time cost 2.2 s).
+	cd packaging/arch && { test -f text-detection.onnx && test -f text-recognition.onnx || makepkg --verifysource --noconfirm >/dev/null; }
 	cd packaging/arch && KESTREL_PROFILE=$(PROFILE) $(SCOPE) makepkg -f --noconfirm --nocheck --noextract >/dev/null && mkdir -p "$(KEPT)" && mv kestrel-shell-*.pkg.tar.zst "$(KEPT)/" && sudo pacman -U --noconfirm "$$(ls -t "$(KEPT)"/kestrel-shell-*.pkg.tar.zst | head -1)" >/dev/null && rm -rf pkg src
 	ls -t "$(KEPT)"/kestrel-shell-*.pkg.tar.zst | tail -n +3 | xargs -r rm -f --
 	# rustc keeps the last session of every crate build it made, and never removes those a crate
