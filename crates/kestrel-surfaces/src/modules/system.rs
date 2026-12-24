@@ -25,8 +25,11 @@ pub const OPENS: Route = Route::Desk(desk::DeskPage::System);
 const SLOTS: usize = 10;
 /// A column's width (a hair between).
 const COLUMN: f32 = tok::XS - tok::HAIR;
-/// The columns' height: most of the button's, so a low reading still reads as a level.
-const CHART_H: f32 = tok::XXL;
+/// The columns' height: the glyph's own drawn height (the icon font's cpu and memory marks
+/// span 21 units inside Material's 20-unit live area of a 16 px box: 12 px, measured in the
+/// rig), so glyph and chart share their top, foot and middle (the user's review 2026-12-24: they sat
+/// unaligned).
+const CHART_H: f32 = tok::L;
 
 pub fn level(_bar: &Model<'_>, _o: &Screen<'_>) -> Level {
     Level::Ambient

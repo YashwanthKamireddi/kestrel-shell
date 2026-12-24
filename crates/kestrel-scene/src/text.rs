@@ -366,7 +366,7 @@ impl TextRun {
         }
         // A run that is not wrapped is one line, whatever it was handed: a line break in it
         // (a browser's title that is a whole post, a window title, a device's name) is a space,
-        // so it never spills out of its row over what is above and below it (a screenshot
+        // so it never spills out of its row over what is above and below it (the user's screenshot
         // 2026-12-17). Each break is one byte, as its space is: a cut's positions still match.
         if self.wrap.is_none() && self.text.contains(['\n', '\r', '\t']) {
             let one = self.text.replace(['\n', '\r', '\t'], " ");
@@ -856,8 +856,9 @@ mod tests {
         fonts();
         wait_for_system_fonts();
         for weight in [300, 400, 500, 600, 700] {
-            // Thermometer, CPU, memory stick (crates/kestrel-kit/src/ui/icon.rs).
-            let mut icons = TextRun::new("\u{f076}\u{e322}\u{f7a3}", 16.0, weight);
+            // Thermometer, and the CPU and memory marks kestrel draws itself in the private-use area,
+            // where Nerd Fonts have glyphs of their own (crates/kestrel-icons, tools/icons).
+            let mut icons = TextRun::new("\u{f076}\u{f8fa}\u{f8f9}", 16.0, weight);
             icons.family = Some("kestrel Icons".into());
             let by = drawn_by(&icons);
             assert!(
@@ -984,7 +985,7 @@ mod timing {
                         [400, 500, 600][i % 3],
                     );
                     if i % 10 == 0 {
-                        r = TextRun::new("\u{f076}\u{e322}", 16.0, 400);
+                        r = TextRun::new("\u{f076}\u{f8fa}", 16.0, 400);
                         r.family = Some("kestrel Icons".into());
                     }
                     Arc::new(r)

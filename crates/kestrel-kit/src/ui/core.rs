@@ -610,13 +610,13 @@ pub fn sheet_head<M: 'static>(s: Scheme, name: &str, aside: Option<View<M>>) -> 
 // --- The Desk (kestrel 2, DESIGN-v2 §2.2): readings and levels in the hairline look ---------
 
 /// A reading's recent history as columns, oldest at the left (`values`, 0 to 1, at most
-/// `slots`, the newest last): `slots` columns `col` wide a hair apart and `h` tall, each a faint
-/// full-height track (the meter's shape, steady at any load, as a level's track) filled from
-/// its foot as high as its reading, rounded ends; the newest in `now` ink and the rest dimmer
-/// (`tok::CHART`, the screen-time chart's two inks); a slot not read yet its track alone. Live
-/// data, never moved: each new reading is drawn at once. The bar's system monitor and the
-/// System page draw it (Stats' bar chart widget, Windows' Task Manager graphs, in the hours
-/// chart's look).
+/// `slots`, the newest last): `slots` columns `col` wide a hair apart, rising from one foot as
+/// high as their readings within `h`, rounded ends; the newest in `now` ink and the rest dimmer
+/// (`tok::CHART`, the screen-time chart's two inks). A low reading, and a slot not read yet, is
+/// a dot (`col` tall) on the foot, so the chart keeps its width and its line. No track behind
+/// each column: a full-height track per column read as a barcode beside the glyph (the user's review
+/// 2026-12-24). Live data, never moved: each new reading is drawn at once. The bar's system
+/// monitor and the System page draw it (Stats' bar chart widget, Windows' Task Manager graphs).
 pub fn columns<M: 'static>(
     s: Scheme,
     values: impl ExactSizeIterator<Item = f32>,
@@ -628,33 +628,24 @@ pub fn columns<M: 'static>(
     use crate::theme::tok;
     let empty = slots.saturating_sub(values.len());
     let n = values.len();
-    let track = |i: usize| {
+    let dim = s.ink_dim.scale_alpha(tok::CHART);
+    let column = |i: usize, height: f32, ink: crate::theme::Color| {
         kestrel_ui::el()
             .key(format!("c{i}"))
-            .size(col, h)
-            .end()
+            .size(col, height)
             .radius(tok::FULL)
-            .fill(rgba(s.ink.scale_alpha(tok::FILL_STRONG)))
+            .fill(rgba(ink))
     };
     let drawn = values.enumerate().map(|(i, v)| {
         let v = v.clamp(0.0, 1.0);
-        let ink = if i + 1 == n {
-            now
-        } else {
-            s.ink_dim.scale_alpha(tok::CHART)
-        };
-        track(empty + i).child(
-            kestrel_ui::el()
-                .size(col, (h * v).round().max(col.min(h)))
-                .radius(tok::FULL)
-                .fill(rgba(ink)),
-        )
+        let ink = if i + 1 == n { now } else { dim };
+        column(empty + i, (h * v).round().max(col.min(h)), ink)
     });
     kestrel_ui::row()
         .size(slots as f32 * (col + tok::HAIR) - tok::HAIR, h)
         .gap(tok::HAIR)
         .end_cross()
-        .children((0..empty).map(track))
+        .children((0..empty).map(|i| column(i, col.min(h), dim.scale_alpha(tok::CHART))))
         .children(drawn.take(slots))
 }
 

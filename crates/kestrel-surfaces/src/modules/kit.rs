@@ -17,7 +17,7 @@ pub const PILL_H: f32 = tok::BAR - 6.0;
 
 /// The bar's button states (`Control::bar`): none at all, frosted or black (no film, no boxes,
 /// design call 2026-11-13). On black the items sat dimmed to 84 % until aimed at: every figure
-/// and glyph read dull (a report 2026-12-03, "I don't want any dullness"); now they are at
+/// and glyph read dull (the user's report 2026-12-03, "I don't want any dullness"); now they are at
 /// full strength always, and how strong each reads is its attention level's ink (`Level`).
 /// Every bar button takes the pointer up to the screen's top edge (`El::reach_top`, U11) and
 /// the whole band's height, and halfway across the `Tight` gap to its neighbours
@@ -36,8 +36,9 @@ pub enum Level {
     /// Normal, nothing to know: not drawn (Bluetooth on with nothing connected, no updates,
     /// no port open, no container up).
     Hidden,
-    /// Always useful at a glance, read without being looked for: `ink_dim` (the network, the
-    /// battery, the volume, the workspaces' numbers).
+    /// Always useful at a glance, read without being looked for: full `ink` (the network, the
+    /// battery, the volume, the power button), as macOS's and Windows' status icons are; it was
+    /// `ink_dim` until the user's review 2026-12-24 ("why do these look dull?").
     Ambient,
     /// Changed and worth knowing: full `ink` (a device connected, a dev server up, the
     /// network gone, the sound muted).
@@ -49,11 +50,12 @@ pub enum Level {
 
 impl Level {
     /// The ink a module's words, figures and plain glyphs are drawn in at this level
-    /// (`ui::text`, `ui::figures`, `ui::icon`): ambient `Secondary`, notable and above `Primary`.
+    /// (`ui::text`, `ui::figures`, `ui::icon`): `Primary` for everything drawn. A change still
+    /// shows by its own glyph (muted, disconnected, a battery running out) and in the island.
     pub fn text(self) -> crate::theme::Ink {
         match self {
-            Level::Hidden | Level::Ambient => crate::theme::Ink::Secondary,
-            Level::Notable | Level::NeedsYou => crate::theme::Ink::Primary,
+            Level::Hidden => crate::theme::Ink::Secondary,
+            Level::Ambient | Level::Notable | Level::NeedsYou => crate::theme::Ink::Primary,
         }
     }
 }
