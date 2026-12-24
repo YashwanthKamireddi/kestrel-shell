@@ -28,7 +28,9 @@
 //! removed is handed to the camera, screen-share and settings picture as well
 //! (`crate::pipewire::Model`), which is ready with the same two round trips and ends with it.
 
-use super::{Card, Command, Device, Msg, State, group_apps, mix, params, play, record, volume};
+use super::{
+    Card, Command, Device, Msg, Port, State, group_apps, mix, params, play, record, volume,
+};
 use pipewire as pw;
 use pw::device::{Device as PwDevice, DeviceListener};
 use pw::metadata::{Metadata, MetadataListener};
@@ -189,6 +191,9 @@ struct Model {
     seq: i32,
     ready: bool,
     sent: Option<State>,
+    /// A port of another profile chosen (`Command::Port`): its card is switching, and the
+    /// output or microphone it brings is made the default once it is there.
+    wanted: Option<Port>,
     playing: HashMap<u64, play::Playing>,
     sounds: u64,
     recording: Option<record::Recording>,
@@ -220,6 +225,7 @@ impl Model {
         if !self.ready {
             return;
         }
+        self.finish_switch();
         let s = self.snapshot();
         if self.sent.as_ref() != Some(&s) {
             self.sent = Some(s.clone());
@@ -274,6 +280,102 @@ impl Model {
             return Some(first);
         }
         Some(ports.find(|p| Some(p.index) == active).unwrap_or(first))
+    }
+
+    /// Card `d`'s ports that only another of its profiles has (`State::ports`): available (or
+    /// not known to be unplugged), each with the profile that brings it. None for a Bluetooth
+    /// card (its profiles are its modes, offered as such) or one switched off.
+    fn other_ports(&self, index: u32, d: &DeviceObj) -> Vec<Port> {
+        if d.name.starts_with("bluez_") {
+            return Vec::new();
+        }
+        let Some(active) = d
+            .params
+            .pods(ParamType::Profile)
+            .find_map(params::active_profile)
+        else {
+            return Vec::new();
+        };
+        let profiles: Vec<params::Profile> = d
+            .params
+            .pods(ParamType::EnumProfile)
+            .filter_map(params::profile)
+            .filter(|p| p.available != UNAVAILABLE && p.name != "off" && p.name != "pro-audio")
+            .collect();
+        let ports: Vec<params::Port> = d
+            .params
+            .pods(ParamType::EnumRoute)
+            .filter_map(params::port)
+            .collect();
+        let output = pw::spa::sys::SPA_DIRECTION_OUTPUT;
+        ports
+            .iter()
+            .filter(|p| p.available != UNAVAILABLE && !p.profiles.contains(&active))
+            .filter_map(|p| {
+                // Of the profiles with it, the one keeping most of the active profile's ports
+                // the other way, then the card's ranking (GNOME keeps the other direction's
+                // profile part too: gvc_mixer_ui_device_get_best_profile).
+                let kept = |f: i32| {
+                    ports
+                        .iter()
+                        .filter(|q| q.direction != p.direction)
+                        .filter(|q| q.profiles.contains(&active) && q.profiles.contains(&f))
+                        .count()
+                };
+                let best = profiles
+                    .iter()
+                    .filter(|f| p.profiles.contains(&f.index))
+                    .max_by_key(|f| (kept(f.index), f.priority))?;
+                let name = p.name.to_lowercase();
+                Some(Port {
+                    card: index,
+                    name: p.name.clone(),
+                    description: if p.description.is_empty() {
+                        p.name.clone()
+                    } else {
+                        p.description.clone()
+                    },
+                    output: p.direction == output,
+                    headphones: p.direction == output && name.contains("headphone"),
+                    profile: best.name.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// The switch `Command::Port` started, finished: once a node of the chosen card plays (or
+    /// records) through the chosen port, it is made the default (WirePlumber would otherwise
+    /// pick by its own ranking, which may be another output), as GNOME does once the profile's
+    /// sink appears.
+    fn finish_switch(&mut self) {
+        let Some(want) = self.wanted.as_ref() else {
+            return;
+        };
+        let found = self
+            .nodes
+            .values()
+            .filter(|n| {
+                if want.output {
+                    is_sink(&n.class)
+                } else {
+                    is_source(&n.class)
+                }
+            })
+            .filter(|n| n.prop("device.id").parse::<u32>().ok() == Some(want.card))
+            .find(|n| {
+                self.port(n, want.output)
+                    .is_some_and(|p| p.name == want.name)
+            })
+            .map(|n| n.prop("node.name").to_string());
+        if let Some(name) = found {
+            let key = if want.output {
+                "default.configured.audio.sink"
+            } else {
+                "default.configured.audio.source"
+            };
+            self.set_default(key, &name);
+            self.wanted = None;
+        }
     }
 
     /// A device node's volume, mute and channel map: its route's when it has one, else its own.
@@ -358,6 +460,7 @@ impl Model {
                     .map(|p| (p.name.clone(), p.description.clone()))
                     .collect(),
             });
+            st.ports.extend(self.other_ports(index, d));
         }
         let mut sink_names = Vec::new();
         let mut source_names = Vec::new();
@@ -571,8 +674,31 @@ impl Model {
                     self.set_volume(id, None, Some(m));
                 }
             }
-            Command::DefaultSink(n) => self.set_default("default.configured.audio.sink", &n),
-            Command::DefaultSource(n) => self.set_default("default.configured.audio.source", &n),
+            Command::DefaultSink(n) => {
+                self.wanted = None;
+                self.set_default("default.configured.audio.sink", &n);
+            }
+            Command::DefaultSource(n) => {
+                self.wanted = None;
+                self.set_default("default.configured.audio.source", &n);
+            }
+            Command::Port(p) => {
+                let Some(d) = self.devices.get(&p.card) else {
+                    return;
+                };
+                let index = d
+                    .params
+                    .pods(ParamType::EnumProfile)
+                    .filter_map(params::profile)
+                    .find(|f| f.name == p.profile)
+                    .map(|f| f.index);
+                if let Some(b) = index.and_then(params::profile_pod)
+                    && let Some(pod) = Pod::from_bytes(&b)
+                {
+                    d.proxy.set_param(ParamType::Profile, 0, pod);
+                    self.wanted = Some(p);
+                }
+            }
             Command::AppVolume(ids, ch, v) | Command::RecorderVolume(ids, ch, v) => {
                 let gains = volume::gains(ch, v);
                 for id in ids {
@@ -895,6 +1021,7 @@ pub(super) fn run(
         seq: 0,
         ready: false,
         sent: None,
+        wanted: None,
         playing: HashMap::new(),
         sounds: 0,
         recording: None,
@@ -979,7 +1106,7 @@ pub(super) fn run(
                 // A request PipeWire refused, the connection kept (a volume set on a stream
                 // that ended a moment before: "unknown resource"). It was taken as the
                 // connection lost: kestrel connected again, and a change made meanwhile was
-                // refused as "not connected" (a journal, 2026-12-18 19:20).
+                // refused as "not connected" (the user's journal, 2026-12-18 19:20).
                 log::warn!("audio: PipeWire refused a request ({res}): {message}");
             } else {
                 log::warn!("audio: object {id}: error {res}: {message}");

@@ -56,6 +56,10 @@ pub(super) struct Port {
     /// `SPA_DIRECTION_*` of the sound's flow: an output's ports are `OUTPUT`.
     pub(super) direction: u32,
     pub(super) name: String,
+    /// What it is called to a person ("Speaker", "Headphones").
+    pub(super) description: String,
+    /// The card's ranking of it (higher first).
+    pub(super) priority: u32,
     /// `SPA_PARAM_AVAILABILITY_*`.
     pub(super) available: u32,
     /// The card's devices it serves (nodes' `card.profile.device`).
@@ -70,6 +74,8 @@ pub(super) struct Profile {
     pub(super) index: i32,
     pub(super) name: String,
     pub(super) description: String,
+    /// The card's ranking of it (higher first).
+    pub(super) priority: u32,
     /// `SPA_PARAM_AVAILABILITY_*`.
     pub(super) available: u32,
 }
@@ -160,6 +166,14 @@ pub(super) fn port(pod: &Pod) -> Option<Port> {
             spa::SPA_PARAM_ROUTE_index => r.index = v.get_int().ok()?,
             spa::SPA_PARAM_ROUTE_direction => r.direction = v.get_id().ok()?.0,
             spa::SPA_PARAM_ROUTE_name => r.name = string(v)?,
+            spa::SPA_PARAM_ROUTE_description => r.description = string(v).unwrap_or_default(),
+            spa::SPA_PARAM_ROUTE_priority => {
+                r.priority = v
+                    .get_int()
+                    .ok()
+                    .and_then(|p| u32::try_from(p).ok())
+                    .unwrap_or(0);
+            }
             spa::SPA_PARAM_ROUTE_available => r.available = v.get_id().map(|i| i.0).unwrap_or(0),
             spa::SPA_PARAM_ROUTE_devices => r.devices = ints(v),
             spa::SPA_PARAM_ROUTE_profiles => r.profiles = ints(v),
@@ -182,6 +196,13 @@ pub(super) fn profile(pod: &Pod) -> Option<Profile> {
             spa::SPA_PARAM_PROFILE_index => f.index = v.get_int().ok()?,
             spa::SPA_PARAM_PROFILE_name => f.name = string(v)?,
             spa::SPA_PARAM_PROFILE_description => f.description = string(v).unwrap_or_default(),
+            spa::SPA_PARAM_PROFILE_priority => {
+                f.priority = v
+                    .get_int()
+                    .ok()
+                    .and_then(|p| u32::try_from(p).ok())
+                    .unwrap_or(0);
+            }
             spa::SPA_PARAM_PROFILE_available => {
                 f.available = v.get_id().map(|i| i.0).unwrap_or(0);
             }

@@ -438,6 +438,10 @@ pub struct App {
     pub mru: Vec<String>,
     /// The window focused now and since when (`note_focus`).
     pub focus_since: Option<(String, std::time::Instant)>,
+    /// A window kestrel was asked to focus (Alt+Tab let go, a click in the overview, a Command
+    /// result): chosen, it counts as used the moment it has the focus, with no dwell
+    /// (`note_focus`).
+    pub focus_chosen: Option<String>,
     /// The agent triage run under way (`attention::Run`: Super+Enter walking every waiting
     /// agent), none at rest.
     pub(crate) run: Option<attention::Run>,
@@ -458,7 +462,7 @@ pub struct App {
     pub mode_switch: Option<(u32, String, Instant)>,
     /// A level set here last (a slider dragged, a key): the device, the level and when. The
     /// sound server's readings of the steps before it come back behind it; until it has
-    /// settled they are not shown, or the slider jumped back and forth under the pointer (a
+    /// settled they are not shown, or the slider jumped back and forth under the pointer (the user's
     /// report 2026-11-26). `App::audio_changed`.
     pub level_set: Option<(String, f32, Instant)>,
     /// Players' web cover addresses that could not be fetched: not asked again this session.
@@ -898,6 +902,9 @@ pub enum Message {
     ),
     /// What runs, read whole for Command to open on it (`command::running::read_all`).
     RunningRead(Box<crate::panels::command::running::Read>),
+    /// The machine, read for the Desk to open on its System page under that button
+    /// (`desk::system::ask`).
+    MachineRead(Box<crate::services::system::Detail>, OutputId, Rectangle),
     /// `kestrel paste queue` with no entry named: the newest one, found off the UI thread
     /// (none: the history is empty).
     PasteQueue(Option<u64>),
@@ -990,7 +997,7 @@ pub enum Message {
     KeysTick,
 }
 
-/// The config in effect in game mode: nothing but what is needed, drawn plainly (a call
+/// The config in effect in game mode: nothing but what is needed, drawn plainly (the user's call
 /// 2026-11-25): the whole bar (no pills or bubbles floating over the game), the black look (no
 /// frost), square corners (`[look] radius` 0; `compositor::set_square` squares the pills and
 /// circles too) and no visualiser. Out of game mode, the file's config as it is.
@@ -1162,6 +1169,7 @@ pub fn boot() -> (App, Task<Message>) {
         jump: None,
         mru: Vec::new(),
         focus_since: None,
+        focus_chosen: None,
         run: None,
         sleep_told: None,
         away: attention::Away::default(),
@@ -1723,12 +1731,12 @@ fn sync_pass(app: &mut App, touched: Touched) -> (Task<Message>, bool) {
     };
     app.panel_host = host;
     // The panel that took another's place shows now: the one it replaced goes, in the same
-    // update (kept longer, the two showed together, the overview under the launcher: a
+    // update (kept longer, the two showed together, the overview under the launcher: the user's
     // recording 2026-11-26).
     // Except under a picker drawn on a picture taken with the panel open (a screenshot over a
     // panel): that panel is in the picture, so it stays beneath until the handover's end,
     // while the picker's first frame (a whole screen) is still being drawn. Let go at once,
-    // the screen showed a frame without it before the picture came (a recording).
+    // the screen showed a frame without it before the picture came (the user's recording).
     let frozen_picker = app
         .panel_surface
         .is_some_and(|(_, k, _)| k == PanelKind::Picker)

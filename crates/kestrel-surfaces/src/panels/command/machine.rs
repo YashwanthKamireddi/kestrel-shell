@@ -3,7 +3,7 @@
 //! something does (`services::system::Stall`), memory, swap and graphics as `Label` names over
 //! their figures and levels, and every core one short level in a strip. Live every 1.5 s while
 //! the scope shows (`app::route::subscription`), nothing otherwise. It was the system pop-up's
-//! top half; the pop-up's process table is the scope's Processes section (a yes 2026-12-17,
+//! top half; the pop-up's process table is the scope's Processes section (the user's yes 2026-12-17,
 //! AUDIT-SURFACES §3 #9).
 #![deny(clippy::disallowed_methods)]
 
@@ -14,7 +14,7 @@ use crate::ui::{self, Icon, fmt};
 use kestrel_ui::el;
 
 /// Why the desktop is slow, in words, under the name of what slows it.
-fn why_slow(why: Why) -> String {
+pub(crate) fn why_slow(why: Why) -> String {
     let ms = |v: u32| fmt::amount(v as f32, 0, "ms").as_str().to_string();
     match why {
         Why::Cpu(v) => format!(

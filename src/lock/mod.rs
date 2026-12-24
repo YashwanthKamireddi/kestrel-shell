@@ -18,13 +18,13 @@
 //! seconds after a wrong password), the wallpaper is read on another,
 //! and Esc gives up on a check that never answers.
 //!
-//! What it shows, in one centred column and nothing in the corners (as macOS's and iOS's lock
-//! screens; a pick B from a picture, 2026-11-28): the date over a large light clock; the
-//! weather last read, Wi-Fi and the battery under it; the music; the password field near the
-//! bottom. No account picture, keyboard layout or power buttons (one user, one
-//! layout; the machine sleeps by its lid and keys). The readers behind it (UPower,
-//! NetworkManager, MPRIS) run in the background and may fail or go away: none of them is on
-//! the password's path, which is the compositor and PAM alone.
+//! What it shows (the user's pick B1, 2026-12-24, from pictures of three faces and three clocks;
+//! `face`): the date over a clock a quarter of the screen tall, and under it a row of widget
+//! cards, the music (with the line being sung), the weather and the battery; at a key or a
+//! click the user's name and the field under the cards. No account picture, keyboard layout or power
+//! buttons (one user, one layout; the machine sleeps by its lid and keys). The readers behind
+//! it (UPower, NetworkManager, MPRIS, LRCLIB) run in the background and may fail or go away:
+//! none of them is on the password's path, which is the compositor and PAM alone.
 //!
 //! Standby (`kestrel lock --standby`, kestrel-lockd.service): the same process kept running
 //! and ready, connected, its GPU and fonts up and the wallpaper decoded, locking nothing until
@@ -39,16 +39,18 @@
 // corners by the kit's types (clippy.toml).
 #![deny(clippy::disallowed_methods)]
 
+mod face;
 mod live;
 mod pam;
 mod secret;
+mod song;
 mod state;
 
-use crate::theme::{Height, Ink, Role, Scheme, Space, Surface, Width, text, tok};
+use crate::theme::{Height, Ink, Role, Scheme, Space, Width, text, tok};
 use crate::ui::control::Kind;
 use crate::ui::core::{View, kind, rgba, send};
 use crate::ui::icon::Icon;
-use crate::ui::{self, Kit, Shape, Well, fmt};
+use crate::ui::{self, Kit, Shape, fmt};
 use kestrel_runtime::{LockEvent, OutputEvent, OutputId, Subscription, SurfaceId, Task};
 use kestrel_scene::tiny_skia::Pixmap;
 use kestrel_ui::el;
@@ -59,37 +61,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The wallpaper is shown sharp, as macOS and iOS show it behind their lock screens: the
 /// shell's screen-sized copy as it is, or a picture file brought to at most this width. A
-/// blurred 480-pixel copy under a flat veil of the base colour read as a grey wash (a
+/// blurred 480-pixel copy under a flat veil of the base colour read as a grey wash (the user's
 /// report 2026-12-01).
 const MAX_WIDTH: u32 = 3840;
 /// The shade over the picture, top to bottom as (part of the height, strength): strong behind
-/// the date and clock, gone through the middle, back under the field, on eased curves (a pick
+/// the date and clock, gone through the middle, back under the field, on eased curves (the user's pick
 /// A, 2026-12-03). Two straight gradients made a visible band where they met (audit).
 /// The dim over the frosted picture (lock v2, docs/design/LOCK-REDESIGN-2026-12-19.md), by the user's
 /// look (`theme::glass`): frost lets the picture's colour through (GNOME 49 dims its lock's to
 /// 0.65, Plasma 6 to 0.7, Apple's HIG a 35 % layer over bright content); black lies far down
 /// under solid panes, as the shell's black bar. An earlier blurred lock under a flat veil read
-/// as a grey wash (a report 2026-12-01): the blurred copy keeps its colour (`frosted`'s
+/// as a grey wash (the user's report 2026-12-01): the blurred copy keeps its colour (`frosted`'s
 /// saturation, as Plasma's 1.5), and the veil is lighter.
 const DIM_FROST: f32 = 0.30;
 const DIM_BLACK: f32 = 0.72;
-/// Where the column begins, as a part of the height: the clock about a third down (GNOME).
-const TOP: f32 = 0.20;
 /// How long the prompt stays with nothing typed after the last key or pointer (Plasma: 10 s).
 const AWAKE: std::time::Duration = std::time::Duration::from_secs(10);
-/// The password field's height (a pick A: a 48 px field, the 34 px one read as cheap beside
+/// The password field's height (the user's pick A: a 48 px field, the 34 px one read as cheap beside
 /// the clock), and a typed dot's size: the field's text is `Body`, whose line is 16; a dot is
 /// half of it, on the 4 px grid.
 const FIELD_H: Height = Height::Row2;
 const DOT: f32 = 8.0;
-/// The clock's AM or PM: the date's role, on the digits' baseline (as Windows' lock sets it),
-/// so the lock keeps its three text sizes and its one display figure (DESIGN-SYSTEM §1.9).
-const PERIOD: Role = Role::TitleL;
-/// Inter's ascent less its descent, in ems (both cuts alike: hhea 1984 and −494 of 2048,
-/// read with fontTools), which is also its cap height. A line's box centres the font's
-/// ascent-to-descent span (cosmic-text's `LayoutRun::line_y`), so its baseline is half the
-/// line plus half this span below the box's top.
-const INTER_SPAN: f32 = (1984.0 - 494.0) / 2048.0;
 /// At most this many notifications on the lock (then how many more).
 const NOTES: usize = 3;
 /// The first frame waits for the wallpaper at most this long (a slow or broken file never
@@ -149,6 +141,9 @@ pub struct App {
     /// The wallpaper frosted (`frosted`): what the screens show behind the words, the same at
     /// rest and while typing (no compositor blur reaches a lock surface).
     backdrop: Option<Arc<Pixmap>>,
+    /// The wallpaper's lightest region (`material::backdrop`): how far the veil over the
+    /// frosted picture must dim it for the words on it to read (`material::veil`).
+    lightest: Option<crate::theme::material::Backdrop>,
     /// The screens may be drawn: the wallpaper is in, or there is none, or `HOLD` has passed.
     /// Until then nothing is drawn, so the first frame is the whole lock screen (it drew plain
     /// colour first and the wallpaper a moment later: a flash at every lock, a report
@@ -169,6 +164,8 @@ pub struct App {
     media: crate::services::mpris::State,
     /// Counts the music's updates (`Message::MediaReady` applies only the latest).
     media_seen: u64,
+    /// Where the music's song is and its synced lyrics (the music card's line and place).
+    song: song::Song,
     /// How many characters were sent to be checked: their dots stay, dimmed, while the check
     /// runs (the field went empty at Enter until the answer came).
     sent: usize,
@@ -224,7 +221,7 @@ pub enum Message {
     Verdict(u64, pam::Verdict),
     /// The wallpaper's still and its frosted copy (`frosted`), or why there is none (the path
     /// and the reason).
-    Wallpaper(Result<(Arc<Pixmap>, Option<Arc<Pixmap>>), String>),
+    Wallpaper(Result<Wallpaper, String>),
     /// `HOLD` has passed: draw, wallpaper or not.
     Ready,
     Tick,
@@ -243,6 +240,10 @@ pub enum Message {
     Media(crate::services::mpris::State),
     /// The music, its covers decoded.
     MediaReady(u64, crate::services::mpris::State),
+    /// Where the song ("artist\ttitle") is, as its player said (µs).
+    Position(String, Option<i64>),
+    /// The song's synced lyrics, as LRCLIB answered.
+    Lyrics(String, Option<crate::services::lyrics::Lines>),
     /// The live wallpaper opened (none: it cannot play here; the still shows).
     LiveOpened(live::Opened),
     /// A live picture is on the screens (false: it failed; the still shows).
@@ -262,6 +263,14 @@ pub enum Message {
     /// systemd's watchdog: the loop is alive (`watchdog::alive`).
     Alive,
 }
+
+/// The wallpaper's still, its frosted copy (`frosted`) and its lightest region
+/// (`material::backdrop`).
+type Wallpaper = (
+    Arc<Pixmap>,
+    Option<Arc<Pixmap>>,
+    Option<crate::theme::material::Backdrop>,
+);
 
 #[cfg(feature = "devtools")]
 fn preview_on() -> bool {
@@ -285,6 +294,7 @@ fn boot(user: String, name: String, standby: bool) -> (App, Task<Message>) {
         host: crate::render::Bars::named("lock"),
         wallpaper: None,
         backdrop: None,
+        lightest: None,
         ready: config.wallpaper.is_none(),
         started: std::time::Instant::now(),
         now: chrono::Local::now(),
@@ -295,6 +305,7 @@ fn boot(user: String, name: String, standby: bool) -> (App, Task<Message>) {
         net: None,
         media: crate::services::mpris::State::default(),
         media_seen: 0,
+        song: song::Song::default(),
         sent: 0,
         woke: None,
         weather: crate::services::web::cached_weather(),
@@ -393,10 +404,12 @@ fn load_wallpaper(path: Option<String>) -> Task<Message> {
                 let rgba = img.into_rgba8();
                 let (w, h) = rgba.dimensions();
                 let frost = frosted(&rgba);
+                let lightest =
+                    crate::theme::material::backdrop(rgba.as_raw(), w as usize, h as usize);
                 let still = crate::ui::picture_rgba(w, h, rgba.into_raw()).ok_or_else(|| {
                     format!("{}: a picture of {w}x{h} can't be made", path.display())
                 })?;
-                Ok((still, frost))
+                Ok((still, frost, lightest))
             })
             .await
             .map_err(|e| e.to_string())
@@ -458,6 +471,7 @@ fn arm(app: &mut App) -> Task<Message> {
         app.wallpaper_stamp = stamp;
         app.wallpaper = None;
         app.backdrop = None;
+        app.lightest = None;
         tasks.push(load_wallpaper(config.wallpaper.clone()));
         config.wallpaper.is_none()
     };
@@ -849,12 +863,13 @@ fn handle(app: &mut App, m: Message) -> Task<Message> {
                     app.started.elapsed().as_millis()
                 );
             }
-            let (still, frost) = match w {
-                Ok((still, frost)) => (Some(still), frost),
-                Err(_) => (None, None),
+            let (still, frost, lightest) = match w {
+                Ok((still, frost, lightest)) => (Some(still), frost, lightest),
+                Err(_) => (None, None, None),
             };
             app.wallpaper = still;
             app.backdrop = frost;
+            app.lightest = lightest;
             // A live wallpaper's first frame waits for its first picture instead (`LiveOn`).
             if !app.live.expected || !app.live.on.is_empty() {
                 app.ready = true;
@@ -1005,7 +1020,7 @@ fn handle(app: &mut App, m: Message) -> Task<Message> {
                 .collect();
             if cold.is_empty() {
                 app.media = m;
-                return Task::none();
+                return app.song.follow(app.media.main());
             }
             Task::perform(
                 async move {
@@ -1022,7 +1037,16 @@ fn handle(app: &mut App, m: Message) -> Task<Message> {
         Message::MediaReady(seen, m) => {
             if seen == app.media_seen {
                 app.media = m;
+                return app.song.follow(app.media.main());
             }
+            Task::none()
+        }
+        Message::Position(k, at) => {
+            app.song.placed(&k, at);
+            Task::none()
+        }
+        Message::Lyrics(k, lines) => {
+            app.song.lines(&k, lines);
             Task::none()
         }
     }
@@ -1110,43 +1134,6 @@ fn prompting(app: &App) -> bool {
         || app.woke.is_some_and(|t| t.elapsed() < AWAKE)
 }
 
-/// The prompt (lock v2): a small clock, the user's initial in the accent, the user's name, the field and its
-/// line, in the clock's place (one slot: nothing jumps).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the initial's circle is twice the kit's large well"
-)]
-fn prompt(app: &App) -> View {
-    let s = app.scheme;
-    let time = fmt::time(&app.now, app.clock);
-    let initial: String = app
-        .name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_default();
-    let d = 2.0 * Well::Large.px();
-    let (said, said_ink) = status_line(app);
-    ui::stack(Space::Related)
-        .center_cross()
-        .child(ui::figures(s, &time, Role::DisplayL, Ink::Primary).key("time"))
-        .child(el().h(Space::Section.px()))
-        .child(
-            el().key("initial")
-                .size(d, d)
-                .shaped(Shape::Pill)
-                .fill(rgba(s.accent))
-                .center()
-                .child(ui::text(s, initial, Role::DisplayL, Ink::OnAccent)),
-        )
-        .child(ui::text(s, app.name.as_str(), Role::Title, Ink::Primary).key("name"))
-        .child(field(app))
-        .child(
-            el().tall(Height::Small)
-                .child(ui::text(s, said, Role::Body, said_ink)),
-        )
-}
-
 /// The password field: the kit's field (`ui::core::input`: a tonal box with a control's
 /// corners, never a pill) on the lock's glass, with the typed dots (or the field's name) and
 /// Enter as a tonal button at its end. A wrong password turns its edge `bad`.
@@ -1165,7 +1152,7 @@ fn field(app: &App) -> View {
     };
     // The placeholder and the dots are two layers in one place, so nothing moves when the
     // first key is typed or the field is cleared after a wrong password (they took each
-    // other's place in the row: a jump at every Enter, a report).
+    // other's place in the row: a jump at every Enter, the user's report).
     let placeholder = el()
         .layer()
         .key("placeholder")
@@ -1246,55 +1233,6 @@ fn field(app: &App) -> View {
         .key("field")
 }
 
-/// The music playing (or paused), under the clock: one quiet pill in the lock's own glass, as
-/// the password field is, with the cover, the title over the artist, and previous, play/pause
-/// and next as the kit's ghost buttons (a fill only under the pointer). No accent block and no wash
-/// of the cover's colour: on a lock screen the music is a footnote to the clock, as iOS's
-/// compact player (a report 2026-11-28: the big tinted card read loud and out of place).
-fn music(app: &App) -> Option<View> {
-    let s = app.scheme;
-    let p = app.media.main().filter(|p| !p.title.is_empty())?;
-    // The cover in a mark's well, its corners concentric with the card it sits on; with no
-    // cover, the music glyph's well in the same place with the same corners.
-    let px = Well::Large.px();
-    let cover = Shape::On(Surface::Card);
-    let art = crate::ui::cover(
-        s,
-        crate::panels::media::art_pixmap(p, px, cover.radius()),
-        px,
-        cover.radius(),
-    );
-    // A row's title over its second line, each cut at the room the buttons leave.
-    let words = ui::stack(Space::None)
-        .grow()
-        .child(ui::text_cut(s, p.title.as_str(), Role::Body, Ink::Primary))
-        .children(
-            (!p.artist.is_empty())
-                .then(|| ui::text_cut(s, p.artist.as_str(), Role::Caption, Ink::Secondary)),
-        );
-    let body = ui::row(Space::Inset)
-        .wide(Width::Panel)
-        .inset(Surface::Card.inset(), Surface::Card.inset())
-        .center_cross()
-        .child(art)
-        .child(words)
-        // The Desk's transport, pressed as the lock's `media` commands.
-        .child({
-            use crate::panels::desk::column::{Transport, transport_of};
-            transport_of(s, p, p.playing, |t| {
-                crate::panels::Message::Ipc(
-                    match t {
-                        Transport::Previous => "media previous",
-                        Transport::PlayPause => "media play-pause",
-                        Transport::Next => "media next",
-                    }
-                    .into(),
-                )
-            })
-        });
-    Some(glass(s, body, Shape::Of(Surface::Card)).key("music"))
-}
-
 /// The notification history read again when the shell has saved it since (it saves on every
 /// change; a stat a second while locked), off the UI thread, its icons made there too. The
 /// file is sealed (`services::vault`): its key is asked of the keyring first if this process
@@ -1337,7 +1275,7 @@ fn read_notes(app: &mut App) -> Task<Message> {
 }
 
 /// What came in while locked, under the music: how many (lock v2; the cards with each title
-/// and a line of it, a pick A of 2026-12-04, showed them to anyone at the screen).
+/// and a line of it, the user's pick A of 2026-12-04, showed them to anyone at the screen).
 fn notes(app: &App) -> Option<View> {
     // How many came in, never what they say: a locked screen is seen by anyone (GNOME shows
     // titles only, DankMaterialShell and iOS's default a count).
@@ -1353,24 +1291,6 @@ fn notes(app: &App) -> Option<View> {
     Some(ui::text(app.scheme, words, Role::Body, Ink::Secondary).key("notes"))
 }
 
-/// The date: the long form, "Tuesday, 15 December" (DESIGN-SYSTEM §1.8: `title-l`).
-fn date_line(app: &App) -> View {
-    ui::text(
-        app.scheme,
-        fmt::date_long(&app.now),
-        Role::TitleL,
-        Ink::Primary,
-    )
-}
-
-/// The baseline of a line set in `role`, under the top of its box (`INTER_SPAN`).
-fn baseline(role: Role) -> f32 {
-    (role.line() + INTER_SPAN * role.size()) / 2.0
-}
-
-/// `Role::Hero`'s share of the screen's height (DESIGN-SYSTEM §1.3: × 0.155).
-const HERO_SHARE: f32 = 0.155;
-
 /// How wide `words` are set in `role` (its size, weight, tracking and face, tabular), as
 /// `ui::figures` draws them. 0 before the fonts are read.
 fn width(words: &str, role: Role) -> f32 {
@@ -1381,54 +1301,28 @@ fn width(words: &str, role: Role) -> f32 {
     kestrel_scene::text::measure(&run).0
 }
 
-/// The clock's role on a `w` × `h` screen: a sixth of its height (`Role::Hero`), or smaller
-/// where the widest time (tabular "00:00", with its AM or PM) would not fit its width less a
-/// section's margin each side (a narrow portrait screen); never under the display size, so
-/// its size is never 0 and its leading never undefined.
-fn hero(app: &App, w: f32, h: f32) -> Role {
-    let by_height = Role::Hero {
-        screen: h.max(0.0).round() as u32,
-    };
-    let period = if app.clock == crate::ui::fmt::ClockFormat::H12 {
-        width("AM", PERIOD).max(width("PM", PERIOD)) + Space::Related.px()
-    } else {
-        0.0
-    };
-    let room = w - 2.0 * Space::Section.px() - period;
+/// The clock's role (`Role::Clock`, sized by a screen's height), or the same smaller where
+/// the widest time (tabular "00:00") would not fit the width `w` less a section's margin each
+/// side (a narrow portrait screen); never under the display size, so its size is never 0 and
+/// its leading never undefined.
+fn fit(by_height: Role, w: f32) -> Role {
+    let room = w - 2.0 * Space::Section.px();
     let needed = width("00:00", by_height);
-    let size = if needed > room && needed > 0.0 {
-        by_height.size() * room.max(0.0) / needed
-    } else {
-        by_height.size()
+    let Role::Clock { screen } = by_height else {
+        return by_height;
     };
-    Role::Hero {
-        screen: (size.max(Role::Display.size()) / HERO_SHARE).floor() as u32,
+    if needed <= room || needed <= 0.0 {
+        return by_height;
+    }
+    let size = (by_height.size() * room.max(0.0) / needed).max(Role::Display.size());
+    // The screen height that gives that size, at the role's own share.
+    Role::Clock {
+        screen: (size * screen.max(1) as f32 / by_height.size()).floor() as u32,
     }
 }
 
-/// The clock: Inter Display SemiBold (lock v2) (`Role::Hero`, sized by `hero`), its digits all one width,
-/// in the user's clock's format. In 12 h its AM or PM follows at the date's size on the digits'
-/// baseline, as Windows' lock screen sets it: at the digits' size it outweighed them (the
-/// lead's check of wave 1C's shot, 2026-12-15).
-fn clock(app: &App, w: f32, h: f32) -> View {
-    let s = app.scheme;
-    let hero = hero(app, w, h);
-    let (digits, period) = fmt::time_parts(&app.now, app.clock);
-    let digits = ui::figures(s, &digits, hero, Ink::Primary);
-    match period {
-        // Top-aligned, the period's box lowered by the difference of the two baselines.
-        Some(period) => ui::row(Space::Related).start_cross().child(digits).child(
-            el().at(0.0, (baseline(hero) - baseline(PERIOD)).round())
-                .child(ui::figures(s, &period, PERIOD, Ink::Primary)),
-        ),
-        None => digits,
-    }
-}
-
-/// One screen, `w` × `h` (lock v2, docs/design/LOCK-REDESIGN-2026-12-19.md): the wallpaper
-/// frosted and dimmed in the user's look; at rest the date over a large clock, the weather, Wi-Fi and
-/// the battery, the music and a count of the notifications; at a key or the pointer the prompt
-/// in their place. One centred column, nothing in the corners.
+/// One screen, `w` × `h`: the wallpaper frosted and dimmed in the user's look (`material::veil`),
+/// and the face over it (`face`).
 #[expect(
     clippy::disallowed_methods,
     reason = "the screen's own size and the picture covering it"
@@ -1471,8 +1365,11 @@ fn screen(app: &App, output: OutputId, w: f32, h: f32) -> View {
     }
     if pictured {
         // The user's look's dim over the whole picture, one flat layer (`DIM_FROST`, `DIM_BLACK`).
+        // Frosted, dimmed as far as the words on it need over this picture's lightest
+        // region (`material::veil`), from `DIM_FROST` up; the still's measure, so a live
+        // wallpaper or the desktop's frame keeps the least.
         let dim = if crate::theme::glass() {
-            DIM_FROST
+            crate::theme::material::veil(&s, app.lightest, DIM_FROST)
         } else {
             DIM_BLACK
         };
@@ -1482,71 +1379,9 @@ fn screen(app: &App, output: OutputId, w: f32, h: f32) -> View {
         // it may show while it locks).
         root = root.child(el().key("plain").layer().fill(rgba(s.base)));
     }
-    // One slot, at a third of the height (GNOME's unlock dialog): at rest the date over the
-    // clock, the machine's state, the music and how many notifications came; at a key or the
-    // pointer the prompt in its place, at once (lock v2). The prompt is on the first screen;
-    // the others keep the clock.
+    // The face (`face`); the prompt on the first screen, the others keep the clock.
     let first = app.outputs.first().is_none_or(|o| *o == output);
-    let column = if first && prompting(app) {
-        prompt(app).key("prompt")
-    } else {
-        // Each part has its own slot, always there and empty while the part is absent, so the
-        // column's tree keeps its shape: music coming or going never makes the others new.
-        let slot = |key: &'static str, gap: Space, part: Option<View>| {
-            el().key(key)
-                .children(part.map(|p| el().at(0.0, gap.px()).child(p)))
-        };
-        ui::stack(Space::None)
-            .center_cross()
-            .child(date_line(app))
-            .child(clock(app, w, h))
-            .child(slot("status-slot", Space::Related, quiet_status(app)))
-            .child(slot("music-slot", Space::Section, music(app)))
-            .child(slot("notes-slot", Space::Inset, notes(app)))
-            .key("rest")
-    };
-    root.child(
-        el().key("face").layer().child(
-            el().layer()
-                .at(0.0, (h * TOP).round())
-                .child(el().w(w).center().child(column)),
-        ),
-    )
-}
-
-/// The weather, Wi-Fi and the battery, quiet (no pill) under the clock: what a locked machine
-/// may want to know at a glance: readings in `body`, each icon with its own number.
-fn quiet_status(app: &App) -> Option<View> {
-    let s = app.scheme;
-    const ROLE: Role = Role::Body;
-    const INK: Ink = Ink::Secondary;
-    let reading = |mark: View, value: &ui::Figure| {
-        ui::row(Space::Tight)
-            .center_cross()
-            .child(mark)
-            .child(ui::figures(s, value, ROLE, INK))
-    };
-    let mut parts = Vec::new();
-    if let Some(wx) = &app.weather {
-        // The bar's glyph, as everywhere the weather shows (one picture of the sky).
-        let pic = ui::icon(s, ui::weather_icon(wx), ROLE, INK);
-        parts.push(reading(pic, &fmt::temperature(wx.temp, app.units)));
-    }
-    if let Some(n) = app.net.as_ref().filter(|n| n.available) {
-        parts.push(ui::icon(s, crate::panels::desk::wifi_icon(n), ROLE, INK));
-    }
-    if let Some(p) = app.power.as_ref().filter(|p| p.has_battery) {
-        // Low, its mark in the bad colour as the bar's and the Desk's (one rule,
-        // `modules::battery::low`); the figure stays in its ink.
-        let glyph = crate::panels::desk::battery_icon(p);
-        let mark = if crate::modules::battery::low(p) {
-            crate::ui::core::icon(glyph, ROLE.icon(), crate::theme::Mark::Bad.color(s))
-        } else {
-            ui::icon(s, glyph, ROLE, INK)
-        };
-        parts.push(reading(mark, &fmt::percent(p.percent)));
-    }
-    (!parts.is_empty()).then(|| ui::row(Space::Inset).center_cross().children(parts))
+    root.child(el().key("face").layer().child(face::face(app, w, h, first)))
 }
 
 /// A key as the lock screen understands it (`None`: not for it).
@@ -1638,6 +1473,9 @@ pub fn run(standby: bool) -> anyhow::Result<()> {
         anyhow::bail!("kestrel lock: cannot tell which user this is; not locking");
     };
     let name = full.unwrap_or_else(|| user.clone());
+    // devtools: a stand-in name for pictures of the lock (never the user's on a shot).
+    #[cfg(feature = "devtools")]
+    let name = std::env::var("KESTREL_LOCK_NAME").unwrap_or(name);
     kestrel_runtime::application(move || boot(user, name, standby), update)
         .subscription(subscription)
         .on_lock(Message::Session)
@@ -1712,6 +1550,7 @@ pub(crate) fn shot_view(w: f32, h: f32) -> View {
         host: crate::render::Bars::named("lock"),
         wallpaper: None,
         backdrop: None,
+        lightest: None,
         ready: true,
         started: std::time::Instant::now(),
         now: chrono::Local
@@ -1740,6 +1579,7 @@ pub(crate) fn shot_view(w: f32, h: f32) -> View {
             }],
         },
         media_seen: 0,
+        song: song::Song::default(),
         sent: 0,
         woke: None,
         weather: None,

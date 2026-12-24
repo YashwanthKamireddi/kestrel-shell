@@ -276,30 +276,27 @@ mod tests {
             save("bar-agents", draw(app, &view, 1920.0, Some(h)));
             (app.coding.sessions, app.config.bar) = saved;
         }
-        // A build on every core, hot (nothing to show), and an app holding a core on its own.
-        for (name, stall) in [
-            ("bar-system", None),
-            (
-                "bar-system-stall",
-                Some(crate::services::system::Stall {
-                    pid: 4242,
-                    name: "chromium".into(),
-                    why: crate::services::system::Why::Holds(90),
-                }),
-            ),
-        ] {
+        // The system monitor: a build ramping every core up over its half-minute, memory
+        // steady (`modules::system`'s columns).
+        {
             let saved = (app.system.clone(), app.config.bar.clone());
+            let mut history = crate::services::system::History::default();
+            for i in 0..12u8 {
+                history.cpu.push_back(10 + i * 8);
+                history.mem.push_back(58 + i % 3);
+            }
             app.system = crate::services::system::State {
-                cpu: 100,
-                mem: 91,
-                temp: Some(96),
-                stall,
+                cpu: 98,
+                mem: 60,
+                temp: Some(92),
+                history,
+                ..Default::default()
             };
             app.config.bar.style = crate::config::BarStyle::Bubbles;
             app.config.bar.left.push("system".into());
             let h = crate::theme::tok::BAR + crate::theme::tok::XL;
             let view = app.bar_view(&o, 1920.0, h, &mut Default::default());
-            save(name, draw(app, &view, 1920.0, Some(h)));
+            save("bar-system", draw(app, &view, 1920.0, Some(h)));
             (app.system, app.config.bar) = saved;
         }
         save(
@@ -757,6 +754,7 @@ mod tests {
                         busy: 37,
                         mhz: Some(1050),
                     }),
+                    ..Detail::default()
                 }),
             );
             shoot(app, PanelKind::Command, "launcher-running");
@@ -772,7 +770,7 @@ mod tests {
         launcher(
             app,
             L::Query(
-                "/usr/share/icons/hicolor/scalable/apps/io.github.anexampledeveloper.Sky.svg"
+                "/usr/share/icons/hicolor/scalable/apps/org.freedesktop.ExampleViewer.svg"
                     .into(),
             ),
         );
@@ -1756,7 +1754,7 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
-    // --- Alignment and rhythm (a report 2026-12-15: "alignment, spacing and hierarchy are
+    // --- Alignment and rhythm (the user's report 2026-12-15: "alignment, spacing and hierarchy are
     // really random"). Every surface's blocks start at its column's edges (`ui::Column`) and
     // its rows stand on the 4 px grid, measured on the laid-out view as the screen pictures
     // lay it out, so a block that picks its own inset fails here, not on the user's screen.
@@ -2347,7 +2345,7 @@ mod tests {
         app.ports = vec![port(3000, false, "node"), port(8080, true, "python3")];
         app.containers_running = 2;
         // WARP connected, a tailnet disconnected and EasyEffects running with its presets: the
-        // third-party pages, never drawn with anything to show before (a report 2026-12-18:
+        // third-party pages, never drawn with anything to show before (the user's report 2026-12-18:
         // they were buggy, and no picture had shown it).
         app.vpn = crate::services::vpn::State {
             warp: Some(true),

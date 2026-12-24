@@ -39,14 +39,16 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
             // an app or opening a link is no jump: it kept the window it was asked from as the
             // way back, and so lost an `agent next` return (a link opened from the agent's
             // window, its tab in a browser that never took the focus).
-            if matches!(a, crate::services::compositor::Action::FocusWindow(_)) {
+            if let crate::services::compositor::Action::FocusWindow(w) = &a {
                 app.jumped();
+                app.focus_chosen = Some(w.clone());
             }
             dispatch(a)
         }
         // Alt+Tab is its own way back: no jump kept, so the island grows no Back at every
-        // switch (app/back.rs).
+        // switch (app/back.rs). The window chosen counts as used at once (`note_focus`).
         Message::Switched(address) => {
+            app.focus_chosen = Some(address.clone());
             dispatch(crate::services::compositor::Action::FocusWindow(address))
         }
         Message::WorkspaceScroll(lines) => app.workspace_scroll(lines),
@@ -182,6 +184,12 @@ pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
             }
             app.open_command(None, Some(crate::panels::command::Scope::Running))
         }
+        Message::MachineRead(d, output, at) => {
+            if !panels::desk::system::arrived(&mut app.panels.desk, *d) {
+                return Task::none();
+            }
+            control_at(app, panels::desk::DeskPage::System, output, at)
+        }
         Message::Selected(Err(why), _) => {
             Task::done(Message::Failed("Selection not read".into(), why))
         }
@@ -302,6 +310,19 @@ pub(crate) fn control_at(
         .is_some_and(|p| p.open && p.kind == PanelKind::Desk && p.output == output);
     if open_here && app.panels.desk.page() == page {
         return app.close();
+    }
+    // The System page opens once the machine is read (Command's Running scope does the same:
+    // opened first, its first frame had nothing and its readings came a frame later).
+    if page == panels::desk::DeskPage::System {
+        if panels::desk::system::ask(&mut app.panels.desk) {
+            return Task::perform(crate::services::system::detail_now(None), move |d| {
+                Message::MachineRead(Box::new(d), output, button)
+            });
+        }
+        // Asked again while it reads: opened once, when it is in.
+        if panels::desk::system::waiting(&app.panels.desk) {
+            return Task::none();
+        }
     }
     let shown = if open_here {
         // Open from another item (the time's, now the weather's): it moves under this one,

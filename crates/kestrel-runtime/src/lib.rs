@@ -33,4 +33,4 @@ pub use settings::{
 };
 pub use subscription::{Subscription, stream, time};
 pub use task::Task;
-pub use wayland::{last_press, modifiers};
+pub use wayland::{last_press, layer_holds_keyboard, modifiers};

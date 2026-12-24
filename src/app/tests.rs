@@ -1802,7 +1802,7 @@ fn an_app_starting_on_a_muted_microphone_is_told_with_unmute() {
     audio(&mut app, st(false, &["Zoom", "OBS"]));
     assert!(told(&app).is_empty(), "unmuted: the notice goes");
     audio(&mut app, st(true, &["Zoom", "OBS"]));
-    assert!(told(&app).is_empty(), "muted in the call: their own doing");
+    assert!(told(&app).is_empty(), "muted in the call: the user's own doing");
 }
 
 /// Bluetooth switched off: BlueZ's reports on the way (a device disconnecting while the adapter
@@ -1877,4 +1877,35 @@ fn a_message_is_answered_in_place() {
     send(&mut app, N::ReplySend);
     assert!(ids(&app).is_empty(), "sent: gone from the list");
     assert!(app.panels.notifications.replying.is_none());
+}
+
+/// A window Alt+Tab chose counts as used the moment it has the focus: Alt+Tab to it and
+/// straight back, and the next Alt+Tab goes to it again (with the dwell alone, a window left
+/// within 750 ms kept its old place, and the third Alt+Tab went elsewhere: rig 2026-12-24).
+#[test]
+fn a_window_switched_to_counts_as_used_at_once() {
+    let mut app = app();
+    let win = |a: &str| hyprland::Window {
+        address: a.into(),
+        workspace: 1,
+        ..Default::default()
+    };
+    app.hypr.windows = vec![win("a"), win("b"), win("c")];
+    app.mru = vec!["c".into(), "b".into()];
+    app.hypr.window_address = "a".into();
+    let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(5);
+    app.focus_since = Some(("a".into(), long_ago));
+    let switch_to = |app: &mut App, a: &str| {
+        let _ = crate::app::update(app, Message::Switched(a.into()));
+        app.hypr.window_address = a.into();
+        app.note_focus();
+    };
+    switch_to(&mut app, "b");
+    assert_eq!(app.hypr.recent, ["b", "a", "c"]);
+    switch_to(&mut app, "a");
+    assert_eq!(
+        app.hypr.recent,
+        ["a", "b", "c"],
+        "b, left at once, still counted"
+    );
 }

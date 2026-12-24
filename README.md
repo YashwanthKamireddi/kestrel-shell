@@ -1,65 +1,102 @@
 <h1 align="center">kestrel</h1>
 
+<p align="center">A desktop shell for Hyprland, written from the ground up in Rust and drawn on the GPU.</p>
+
 <p align="center">
-  My desktop shell for Hyprland: one Rust program, no toolkit, drawn on the GPU.
+  <img alt="Rust 1.98" src="https://img.shields.io/badge/Rust-1.98-F2A07B?style=for-the-badge&logo=rust&logoColor=F2A07B&labelColor=1B1F24">
+  <img alt="Hyprland 0.57+" src="https://img.shields.io/badge/Hyprland-0.57%2B-7DD3E8?style=for-the-badge&logo=hyprland&logoColor=7DD3E8&labelColor=1B1F24">
+  <img alt="Wayland native" src="https://img.shields.io/badge/Wayland-native-F5C26B?style=for-the-badge&logo=wayland&logoColor=F5C26B&labelColor=1B1F24">
+  <img alt="GPU: OpenGL ES 3" src="https://img.shields.io/badge/GPU-OpenGL_ES_3-9BD6A4?style=for-the-badge&labelColor=1B1F24">
 </p>
 
 <p align="center">
-  <img alt="Rust" src="https://img.shields.io/badge/Rust-1.98-F74C00?style=flat-square&logo=rust&logoColor=white&labelColor=161B22">
-  <img alt="Hyprland 0.57+" src="https://img.shields.io/badge/Hyprland-0.57%2B-58E1FF?style=flat-square&logo=hyprland&logoColor=white&labelColor=161B22">
-  <img alt="Wayland" src="https://img.shields.io/badge/Wayland-native-FFBC00?style=flat-square&logo=wayland&logoColor=white&labelColor=161B22">
-  <img alt="No toolkit, OpenGL ES 3" src="https://img.shields.io/badge/toolkit-none_%C2%B7_OpenGL_ES_3-C04BF2?style=flat-square&logo=opengl&logoColor=white&labelColor=161B22">
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/YashwanthKamireddi/kestrel-shell?style=flat-square&color=2EA043&labelColor=161B22"></a>
-  <a href="https://github.com/YashwanthKamireddi/kestrel-shell/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/YashwanthKamireddi/kestrel-shell?style=flat-square&color=E5397A&labelColor=161B22"></a>
-  <a href="https://github.com/YashwanthKamireddi/kestrel-shell/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/YashwanthKamireddi/kestrel-shell?style=flat-square&color=F2C94C&labelColor=161B22"></a>
-</p>
-
-<p align="center">
+  <a href="#features">Features</a> ·
   <a href="#install">Install</a> ·
   <a href="#make-it-yours">Make it yours</a> ·
   <a href="#how-its-built">How it's built</a> ·
-  <a href="docs/ARCHITECTURE.md">Architecture</a>
+  <a href="docs/CUSTOMIZE.md">Docs</a>
 </p>
 
-<img src="docs/showcase/command.webp" alt="Command, the launcher, open over the desktop with the bubbles bar above" width="100%">
+<img src="docs/showcase/tour.webp" alt="kestrel in use: the Agents page and an agent's tool call allowed from its card over tiled windows in the Black material, Command finding a project, then Frosted over a live video wallpaper with the media player's synced lyrics, a notification, a 4K aerial wallpaper, and back to Black over a neon city" width="100%">
 
-kestrel is the part of the desktop you touch: the bar, the launcher, notifications, the control
-centre, the overview, the lock screen, the system's password prompts, the file picker, Settings
-and the wallpaper. I wanted them to behave as one thing, so they are one program, with its own
-Wayland runtime, its own UI core and its own renderer. No GTK, no Qt, no QML.
+## About
 
-It's the shell I use every day. It's here in case any of it is useful to you.
+kestrel is the whole shell: the bar, the launcher, the control centre, notifications, the
+overview and Alt+Tab, the lock screen, the system's password prompts, the file picker, Settings
+and live wallpapers. It is one Rust program with its own Wayland runtime, its own UI core and its
+own GPU renderer. No GTK, no Qt, no QML, no web views.
 
-## What's in it
+Every change is drawn whole on the frame it happens, so nothing is ever animating, loading or
+out of date. Panels are on screen within 50 ms, the shell idles at 0.4 % of one core, and a new
+wallpaper recolours the shell and every themed app in the same frame.
 
-<img src="docs/showcase/bars.webp" alt="The bar in its two styles: bubbles above, full with its frame below" width="100%">
+## Features
 
-| | |
-|---|---|
-| **Bar** | Two styles: `full`, one band joined to a thin frame round the screen, or `bubbles`, one floating bubble per module with neighbours grouped. One function, one button: network, Bluetooth, sound and battery each open their own page. A module with nothing to say is not drawn, so a quiet machine has a quiet bar. |
-| **Island** | The bar's centre. The time, with what is live beside it: music, a timer, a recording, the weather. Volume and brightness pop up in it. It is the one place for what needs you: a coding agent waiting, a timer about to end, a battery running out. |
-| **Command** | The launcher, on Super. Apps, windows, clipboard history, files, emoji, running dev servers and containers, Settings pages. Sums, unit and time-zone conversions answered inline, snippets with placeholders, quicklinks. Ctrl+K lists any row's actions. |
-| **Desk** | The control centre, on Super+A. Quick tiles, sound, Wi-Fi, Bluetooth, power, notifications, what's playing, the calendar and weather, AirPods, coding agents. |
-| **Notifications** | Banners and a history grouped by app, inline reply where the app offers one, Do not disturb and focus sessions. The history is encrypted at rest with a key kept in your keyring. |
-| **Overview** | Every window on every workspace as its live picture. The same surface is the Alt+Tab switcher. |
-| **Capture** | Screenshots and recordings of a region, a window or the screen; scrolling captures; an editor to mark them up; text and QR codes read off the screen on this computer; a colour picker with a loupe. |
-| **Lock and idle** | The lock screen is its own process on `ext-session-lock-v1` with PAM: if it dies, the session stays locked. The idle manager replaces hypridle and honours apps' inhibitors. |
-| **System prompts** | polkit, Wi-Fi secrets, Bluetooth pairing and keyring unlocks, asked in kestrel's own window, from a process of their own. |
-| **Portals** | The file picker (with Quick Look on Space), the app chooser, screenshots and the screen-share picker. |
-| **Settings** | One app for kestrel and Hyprland's everyday options. Everything it sets lands in one `config.toml`. |
-| **Live wallpaper** | Videos, GIFs and Shadertoy shaders. Decoded by the GPU through VA-API into DMA-BUFs that are drawn without a copy; HDR10 and HLG tone mapped on the GPU. Wallpaper Engine and Lively libraries show up in the picker. |
-| **Colours** | A Material You scheme from the wallpaper, written into GTK, Qt, kitty, Neovim, Zed, btop, Spotify, Discord, lazygit, fzf, cava and more. Each app is told the way it reloads fastest, so the whole desktop changes together. |
+- **Bar and island.** Two styles: one band joined to a thin frame round the screen, or a
+  floating bubble per module. Its centre, the island, holds the time and whatever is live:
+  music, a timer, a recording, volume and brightness, and anything that needs you.
+- **Command**, the launcher. Apps, windows, clipboard history, files, emoji, dev servers and
+  containers, Settings pages; sums, currencies at the day's ECB rate, units and time zones
+  answered as you type; snippets and quicklinks. Ctrl+K opens every action of any result.
+- **Desk**, the control centre: quick tiles, sound, Wi-Fi, Bluetooth, power, notifications,
+  the calendar and weather.
+- **System monitor** always in the bar, CPU and memory as their last 30 seconds; a click opens
+  CPU, memory, graphics and heat with their history, disks, network, temperatures, and the
+  busiest apps by name, each one a click from ending.
+- **Coding agents.** Every Claude Code session with its state, the tool it is running, its
+  background agents, its context and your plan's limits. A session waiting for you shows in
+  the island; its tool calls are allowed or denied on a card drawn by a separate process that
+  no window can cover, and every answer is logged. Command starts or resumes any project's
+  sessions, and `kestrel mcp` lets agents read and drive the desktop, asking first for anything
+  consequential.
+- **Media player** for anything on MPRIS: artwork, controls and synced lyrics line by line,
+  with a visualiser in the bar.
+- **Notifications** grouped by app with inline reply, Do not disturb and focus sessions; the
+  history is encrypted at rest with a key in your keyring.
+- **Overview and Alt+Tab**: every window on every workspace as its live picture, in its own
+  shape, most recently used first.
+- **Live wallpapers**: videos, GIFs and Shadertoy shaders, decoded by the GPU through VA-API
+  straight into textures, never copied by the CPU; 4K and 10-bit clips, HDR10 and HLG tone
+  mapped. Wallpaper Engine and Lively libraries show up in the picker.
+- **Two materials**: Black, solid and quiet, and Frosted, glass over a blurred wallpaper that
+  keeps its text readable over any picture.
+- **Colours from the wallpaper**, written into GTK, Qt, kitty, Neovim, Zed, btop, Spotify,
+  Discord and more, each told the way it reloads fastest.
+- **Capture**: screenshots and recordings of a region, window or screen, scrolling captures, a
+  markup editor, text and QR codes read on this computer, a colour picker.
+- **Lock screen** with a large clock over widget cards: the song and the line being sung, the
+  weather for the next hours, the battery. Its own process on `ext-session-lock-v1` with PAM: if
+  it dies, the session stays locked. An idle manager that honours apps' inhibitors.
+- **System prompts** for polkit, Wi-Fi secrets, Bluetooth pairing and keyring unlocks, and
+  **portals** for the file picker, app chooser and screen sharing, each from a process of its own.
+- **Settings** for kestrel and Hyprland's everyday options, all of it in one `config.toml`, with
+  Lua, plugins and a full command line for the rest.
+
+<img src="docs/showcase/hero.webp" alt="Neovim, yazi and lazygit tiled under a bright sky in the Frosted material, the Agents page open: three Claude Code sessions, one waiting for permission, one working with two background agents, one done" width="100%">
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/showcase/desk.webp" alt="The Desk: quick tiles, sliders, what's playing, today"></td>
-    <td width="50%"><img src="docs/showcase/notification.webp" alt="A notification under the full bar, music in the island"></td>
+    <td width="50%"><img src="docs/showcase/approve.webp" alt="Black material over tiled windows: an agent's tool call waiting on its card under the island, Allow Bash? sqlx migrate run, Deny or Allow once"></td>
+    <td width="50%"><img src="docs/showcase/command.webp" alt="Command over a live video wallpaper of a mountain valley at dawn, finding a project's Claude sessions"></td>
   </tr>
   <tr>
-    <td><img src="docs/showcase/settings.webp" alt="Settings, on its Appearance page"></td>
-    <td><img src="docs/showcase/lock.webp" alt="The lock screen at rest: date, clock, status and music over the frosted wallpaper"></td>
+    <td><img src="docs/showcase/media.webp" alt="Black material over a live neon city: the media player with Midnight City by M83 and its synced lyrics, The night city grows"></td>
+    <td><img src="docs/showcase/actions.webp" alt="Command over a painted desert road: apps and open windows for kitty, its actions open with Ctrl+K"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/showcase/notification.webp" alt="Black material over a live black hole: a notification under the island"></td>
+    <td><img src="docs/showcase/settings.webp" alt="Settings tiled beside Neovim over a turquoise lagoon, on its Appearance page with Black and Frosted"></td>
   </tr>
 </table>
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/showcase/lock.webp" alt="The lock screen in Frosted: the date over a large clock, over widget cards: Midnight City with the line being sung, the weather with the next four hours, the battery"></td>
+    <td width="50%"><img src="docs/showcase/system.webp" alt="The System page open from the bar's monitor over tiled windows: CPU, memory, graphics and heat with their history, disks, network, temperatures, and the busiest apps by name with End"></td>
+  </tr>
+</table>
+
+<img src="docs/showcase/desk.webp" alt="The Desk in Frosted over a live 4K aerial of Patagonia: quick tiles, sliders, what's playing, focus, agent sessions, today" width="100%">
 
 ## How it's built
 
@@ -68,8 +105,9 @@ lock surfaces, input, outputs) and runs the update loop. `kestrel-ui` is the UI 
 plain functions of state, laid out with taffy and committed into a retained scene.
 `kestrel-scene` gives each surface a render thread of its own that draws with OpenGL ES 3.
 
-**Nothing animates.** Every change is drawn whole on the next frame, and a panel is complete on
-its first. A render thread draws only when something it shows has changed, so an idle desktop
+**Fast where it counts.** A panel is complete on its first frame. Measured over 33 openings in
+daily use, it was on screen in 33 ms at the median and 50 ms at worst; idle, the whole shell uses
+0.4 % of one core. A render thread draws only when something it shows has changed, so an idle desktop
 wakes for nothing. What follows a live source or your hand (the visualiser, a dragged slider)
 follows it.
 
@@ -86,27 +124,30 @@ panics is switched off and says why; the rest of the shell carries on.
 fails on a literal radius, padding or colour outside it.
 
 <details>
-<summary>The crates, top to bottom</summary>
+<summary>The crates</summary>
 
 <br>
 
-Each depends only on the ones below it.
+Each crate depends only on the ones below it.
 
-| Crate | |
-|---|---|
-| `kestrel` (`src/`) | The shell: state and update, IPC, MCP, the lock, idle, prompts |
-| `kestrel-surfaces` | The panels, the bar's modules, the bar and frame |
-| `kestrel-kit` | The theme's tokens and the widgets every surface is made of |
-| `kestrel-lua` | `init.lua` and plugins, on a thread of their own |
-| `kestrel-api` | Commands, reads and events: every way into the shell goes through it |
-| `kestrel-config` | `config.toml` read, checked and written; state |
-| `kestrel-guard` | Fault isolation: a part that panics is switched off and reported once |
-| `kestrel-icons` | The icon font and its names |
-| `kestrel-services` | System integration. No UI |
-| `kestrel-ui` | Element tree, layout, input |
-| `kestrel-scene` | The retained scene and the render threads |
-| `kestrel-runtime` | The Wayland loop |
-| `kestrel-video` | Containers read in Rust, pictures decoded through VA-API |
+```mermaid
+graph TD
+  kestrel["kestrel · the shell"] --> surfaces["kestrel-surfaces · panels, bar"]
+  surfaces --> kit["kestrel-kit · tokens, widgets"]
+  surfaces --> lua["kestrel-lua · init.lua, plugins"]
+  lua --> api["kestrel-api · commands, reads, events"]
+  kit --> ui["kestrel-ui · elements, layout, input"]
+  kit --> runtime["kestrel-runtime · the Wayland loop"]
+  kit --> config
+  kit --> icons
+  api --> config["kestrel-config · config, state"]
+  api --> icons["kestrel-icons"]
+  config --> guard["kestrel-guard · fault isolation"]
+  guard --> services["kestrel-services · D-Bus, Hyprland, PipeWire"]
+  ui --> scene["kestrel-scene · scene, render threads"]
+  scene --> services
+  scene --> video["kestrel-video · VA-API decoding"]
+```
 
 </details>
 
@@ -150,11 +191,9 @@ end)
 **Plugins** are folders with a `plugin.toml` and a script; their settings get rows in Settings.
 **Templates** fill any app's theme file with kestrel's colours.
 
-**Scripts and agents.** Everything is a command (`kestrel --help`). `kestrel q windows` prints
-desktop state, `kestrel subscribe windows --json` streams it, and `kestrel mcp` is an MCP server
-for AI agents: reads and reversible actions, anything consequential asked on an approval card
-first, and nothing at all while the session is locked or the screen is shared. Once released,
-a command, read or event is never removed or changed: a test holds every saved API level.
+**Scripts.** Everything is a command (`kestrel --help`). `kestrel q windows` prints desktop
+state and `kestrel subscribe windows --json` streams it. Once released, a command, read or event
+is never removed or changed: a test holds every saved API level.
 
 ## Install
 

@@ -56,6 +56,7 @@ pub(crate) fn open_settings(app: &mut App) -> Task<AppMessage> {
 /// another panel opened meanwhile).
 pub(crate) fn cancel(app: &mut App) {
     command::running::cancel(&mut app.panels.command);
+    desk::system::cancel(&mut app.panels.desk);
 }
 
 /// A panel was just opened: reset its transient state and load what it needs.
@@ -69,7 +70,7 @@ pub(crate) fn opened(app: &mut App, kind: PanelKind) -> Task<AppMessage> {
             return power::read_choices().map(|m| AppMessage::Panel(Message::Power(m)));
         }
         PanelKind::Desk => {
-            app.panels.desk = desk::State::default();
+            app.panels.desk = desk::opening(&mut app.panels.desk);
             app.panels.notifications.opened();
             app.panels.calendar = Default::default();
             app.brightness = crate::services::power::brightness();
@@ -467,6 +468,18 @@ pub(crate) fn subscription(app: &App) -> Subscription<Message> {
             .map(|d| Message::Command(command::Message::Machine(d))),
         );
     }
+    // The machine read every 1.5 s while the Desk shows its System page (its readings, disks,
+    // traffic and apps), nothing otherwise.
+    if open == Some(PanelKind::Desk) && app.panels.desk.page() == desk::DeskPage::System {
+        subs.push(
+            kestrel_runtime::Subscription::run(|| {
+                crate::services::stream::forever("machine", || {
+                    crate::services::system::detail(None)
+                })
+            })
+            .map(|d| Message::Desk(desk::Message::Machine(d))),
+        );
+    }
     // A package transaction starting or ending while the power menu is open (read once as it
     // opens: `power::State::opened`).
     if open == Some(PanelKind::Power) {
@@ -588,6 +601,8 @@ pub(crate) fn closed(app: &mut App, kind: PanelKind) {
         PanelKind::Auth => app.panels.auth.closed(),
         PanelKind::Desk => {
             desk::closed(&mut app.panels.desk);
+            // The machine read for this opening is not kept for the next (stale by then).
+            desk::system::left(&mut app.panels.desk);
             media::closed(&mut app.panels.media);
             app.panels.notifications.searching = false;
             // An answer half typed goes with it, as a search does (its field and the keyboard

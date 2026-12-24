@@ -28,7 +28,7 @@ mod convert;
 mod detail;
 mod dev;
 mod emoji;
-mod machine;
+pub(crate) mod machine;
 mod many;
 mod pane;
 /// What a piece of text is (a place, a commit, a link…) and what to do with it: one table for
@@ -210,7 +210,7 @@ pub struct State {
     /// It shows (opened, not closed since): what its rows' detail and pictures need is made
     /// only then (`update::prepared`). Closed, its messages (the clipboard's thumbnails at
     /// start, the apps read again) searched the whole list for rows no one saw, 8-19 ms on the
-    /// UI thread each (a log 2026-12-16).
+    /// UI thread each (the user's log 2026-12-16).
     pub shown: bool,
     /// Which opening this is (an answer for an earlier one is dropped).
     opening: u64,
@@ -1103,7 +1103,7 @@ mod search_tests {
     }
 
     /// Nothing typed and nothing done here but opening apps: the apps opened most, by use,
-    /// never the unused ones (it was an empty box: a report 2026-12-19).
+    /// never the unused ones (it was an empty box: the user's report 2026-12-19).
     #[test]
     fn nothing_typed_offers_the_apps_used_most() {
         let mut st = with_apps();
@@ -2075,20 +2075,19 @@ mod search_tests {
         }
     }
 
-    /// A panel of its own (the system monitor, the shortcuts) is one of its scopes: chosen
-    /// from the results, it shows here, what was typed to find it gone, never closed and
-    /// opened again.
+    /// A panel of its own (the shortcuts) is one of its scopes: chosen from the results, it
+    /// shows here, what was typed to find it gone, never closed and opened again.
     #[test]
     fn its_own_scopes_open_in_place() {
         let mut st = with_apps();
         let live = Live::default();
-        query(&mut st, "system monitor");
+        query(&mut st, "shortcuts");
         let i = entries(&st, &live)
             .iter()
             .position(|e| matches!(e, Entry::Command(Command::Open(_))))
-            .expect("the monitor is found");
+            .expect("the shortcuts are found");
         let a = update(&mut st, Message::Launch(i), &live);
-        assert_eq!(scope::current(&st), Scope::Running);
+        assert_eq!(scope::current(&st), Scope::Shortcuts);
         assert!(st.query.is_empty());
         assert!(!matches!(a, Act::Close | Act::CloseThenDo(_)));
     }

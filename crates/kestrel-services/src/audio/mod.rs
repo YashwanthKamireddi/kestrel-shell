@@ -48,6 +48,27 @@ pub struct Card {
     pub profiles: Vec<(String, String)>,
 }
 
+/// An output or microphone a card has only in another of its profiles: a laptop's speakers
+/// while its headphones' profile is on (sound cards driven by UCM, SOF's among them, keep the
+/// two in different profiles, and a plug in the jack, even a microphone's alone, picks the
+/// headphones' one). Listed beside the outputs that exist, as GNOME's sound settings list a
+/// card's every port (gvc-mixer-control.c's UI devices); choosing one switches the card to
+/// `profile` and makes the output it brings the default (`Command::Port`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Port {
+    pub card: u32,
+    /// Its name on the card (`[Out] Speaker`).
+    pub name: String,
+    /// What it is called to a person ("Speaker").
+    pub description: String,
+    pub output: bool,
+    pub headphones: bool,
+    /// The profile that brings it: of the available ones that have it, the one keeping most of
+    /// the card's ports in use the other way (the microphone stays when the output changes),
+    /// then the card's own ranking.
+    pub profile: String,
+}
+
 /// An app playing sound (all its streams together, like a volume mixer's row).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct App {
@@ -90,6 +111,8 @@ pub struct State {
     /// Apps recording (a microphone), grouped the same way; `sink` is the source they record.
     pub recorders: Vec<App>,
     pub cards: Vec<Card>,
+    /// The outputs and microphones another of a card's profiles would bring.
+    pub ports: Vec<Port>,
     pub sinks: Vec<Device>,
     pub sources: Vec<Device>,
     pub default_sink: String,
@@ -180,6 +203,9 @@ pub enum Command {
     SinkBalance(String, f32),
     /// A card's mode (card index, profile name).
     CardProfile(u32, String),
+    /// A port of another profile chosen (`Port`): the card switched to its profile, and the
+    /// output or microphone that brings made the default once it is there.
+    Port(Port),
     /// An event sound, at this level (0..1, as heard).
     Play(Arc<crate::sounds::Pcm>, f32),
     /// Records this many seconds from the default microphone, answered with the sound.

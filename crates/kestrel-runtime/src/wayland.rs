@@ -458,6 +458,17 @@ pub fn modifiers() -> keyboard::Modifiers {
     keyboard::Modifiers::from_bits(MODIFIERS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// One of this process's layer surfaces has the keyboard (`layer_holds_keyboard`).
+static KEYBOARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether one of this process's layer surfaces (a bar, a panel; not a window) has the
+/// keyboard now, between its `wl_keyboard.enter` and `wl_keyboard.leave`: while one holds it,
+/// the compositor focuses no window (Hyprland refuses a window's focus while a layer has the
+/// keyboard exclusively).
+pub fn layer_holds_keyboard() -> bool {
+    KEYBOARD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// When the newest key or button press happened (`last_press`).
 static LAST_PRESS: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
@@ -540,6 +551,11 @@ impl KeyboardHandler for State {
         _: &[Keysym],
     ) {
         self.keyboard_focus = self.id_of(surface);
+        let layer = self
+            .surfaces
+            .get(surface)
+            .is_some_and(|s| matches!(s.role, Role::Layer(_)));
+        KEYBOARD.store(layer, std::sync::atomic::Ordering::Relaxed);
         if let Some(id) = self.keyboard_focus {
             self.push_event(id, Event::Keyboard(keyboard::Event::Entered));
         }
@@ -553,6 +569,7 @@ impl KeyboardHandler for State {
         _: &WlSurface,
         _: u32,
     ) {
+        KEYBOARD.store(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(id) = self.keyboard_focus.take() {
             self.push_event(id, Event::Keyboard(keyboard::Event::Left));
         }

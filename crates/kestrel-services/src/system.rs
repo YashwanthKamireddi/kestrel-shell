@@ -11,7 +11,7 @@
 //! hang tiers (`TIERS`: 100 ms a hitch, 250 a microhang, 500 a hang), counted for `kestrel
 //! health` (`waits`). From the microhang tier the desktop stalls and the culprit is named: the
 //! busiest process (a CPU wait) or the one holding the most memory (a memory or disk wait).
-//! Measured 2026-12-15 on the development machine under a build on every core (load 49): the compositor's
+//! Measured 2026-12-15 on the user's machine under a build on every core (load 49): the compositor's
 //! main thread waited 4.8 ms in 6 s; a stall is far above that.
 //!
 //! A process that keeps a whole core busy on its own for long (`HOLD`) is named too, unless it
@@ -31,8 +31,17 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 mod gpu;
+mod group;
+mod machine;
+
+pub use group::{AppKind, AppUse};
+pub use machine::{Disk, Sensor};
 
 const PERIOD: Duration = Duration::from_secs(3);
+
+/// How many of the last readings the history keeps: two minutes at `PERIOD` (Stats' line
+/// chart keeps 60 points, Windows' Task Manager 60 seconds; the bar draws the newest few).
+pub const HISTORY: usize = 40;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
@@ -41,8 +50,39 @@ pub struct State {
     pub mem: u8,
     /// Degrees C.
     pub temp: Option<u8>,
+    /// The GPU's load, percent (its busiest engine), while one draws for this user.
+    pub gpu: Option<u8>,
+    /// The last `HISTORY` readings, oldest first, one per `PERIOD`: the bar's and the System
+    /// page's charts (a chart drawn from the same readings everywhere).
+    pub history: History,
     /// What holds the desktop up now, if anything.
     pub stall: Option<Stall>,
+}
+
+/// The last readings, oldest first (`HISTORY` at most each): CPU and memory percent, the
+/// GPU's load (0 while none draws) and the CPU's temperature (degrees C, 0 unread).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct History {
+    pub cpu: std::collections::VecDeque<u8>,
+    pub mem: std::collections::VecDeque<u8>,
+    pub gpu: std::collections::VecDeque<u8>,
+    pub temp: std::collections::VecDeque<u8>,
+}
+
+impl History {
+    fn push(&mut self, cpu: u8, mem: u8, gpu: u8, temp: u8) {
+        for (q, v) in [
+            (&mut self.cpu, cpu),
+            (&mut self.mem, mem),
+            (&mut self.gpu, gpu),
+            (&mut self.temp, temp),
+        ] {
+            if q.len() == HISTORY {
+                q.pop_front();
+            }
+            q.push_back(v);
+        }
+    }
 }
 
 /// What holds the desktop up: the process, and why.
@@ -332,6 +372,8 @@ pub fn stream() -> impl Stream<Item = State> {
             return;
         };
         clients = c;
+        let mut gpu_before = clients.times();
+        let mut history = History::default();
         let mut was = waited(&threads);
         let mut at = Instant::now();
         let mut watch = Watch::default();
@@ -347,9 +389,9 @@ pub fn stream() -> impl Stream<Item = State> {
             };
             prev = now;
             let threads2 = threads.clone();
-            let Ok((taken, g, w, c)) = tokio::task::spawn_blocking(move || {
-                let (cores, procs, g) = read(&mut clients);
-                ((cores, procs), g, waited(&threads2), clients)
+            let Ok((taken, g, counted, w, c)) = tokio::task::spawn_blocking(move || {
+                let (cores, procs, g, counted) = read(&mut clients);
+                ((cores, procs), g, counted, waited(&threads2), clients)
             })
             .await
             else {
@@ -363,21 +405,28 @@ pub fn stream() -> impl Stream<Item = State> {
                 WAITS[t].fetch_add(1, Ordering::Relaxed);
             }
             let busiest = busiest(&before, &taken, secs);
+            let gpu = gpu::busy(&gpu_before, &g, secs);
+            gpu_before = g.clone();
             keep(Sample {
                 at,
-                taken: (taken.0.clone(), taken.1.clone(), g),
+                taken: (taken.0.clone(), taken.1.clone(), g, counted),
                 clients: c.clone(),
             });
             clients = c;
             before = taken;
+            let mem = mem().unwrap_or(0);
+            let temp = temp
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .map(|m| (m / 1000).min(255) as u8);
+            history.push(cpu, mem, gpu.unwrap_or(0), temp.unwrap_or(0));
             let s = State {
                 cpu,
-                mem: mem().unwrap_or(0),
-                temp: temp
-                    .as_ref()
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-                    .map(|m| (m / 1000) as u8),
+                mem,
+                temp,
+                gpu,
+                history: history.clone(),
                 stall: watch.stall(cpu_ms, memory_ms, &busiest),
             };
             if last.as_ref() != Some(&s) {
@@ -406,8 +455,8 @@ fn busiest(a: &(Cores, Procs), b: &(Cores, Procs), secs: f32) -> Vec<(u32, Strin
     v
 }
 
-/// The machine as Command's Running scope shows it: each core's load, memory and swap, and its
-/// processes.
+/// The machine as Command's Running scope and the Desk's System page show it: each core's load,
+/// memory and swap, its processes and the apps they make up, its disks, sensors and traffic.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Detail {
     /// Percent per core.
@@ -422,6 +471,20 @@ pub struct Detail {
     pub temp: Option<u8>,
     /// The GPU, when one is drawing for the user's programs.
     pub gpu: Option<Gpu>,
+    /// The processes as the apps they make up, busiest first (`group`): an app's helpers and
+    /// children counted in it, a command run in a terminal on its own.
+    pub apps: Vec<AppUse>,
+    /// The filesystems on the machine's own drives, as full as they are.
+    pub disks: Vec<Disk>,
+    /// Bytes a second read from and written to the drives, and received and sent over the real
+    /// network links, over the reading's span.
+    pub io: (u64, u64),
+    pub net: (u64, u64),
+    /// The temperatures worth naming (the CPU, the graphics, the drive, the Wi-Fi card, the
+    /// battery), as their drivers report them.
+    pub sensors: Vec<Sensor>,
+    /// Seconds since the machine started.
+    pub uptime: u64,
 }
 
 impl Detail {
@@ -481,6 +544,8 @@ struct Read {
     ticks: u64,
     rss: u64,
     own: bool,
+    /// Its parent's pid (0 for the kernel's first ones).
+    ppid: u32,
 }
 
 /// Each process, everyone's.
@@ -510,6 +575,7 @@ fn processes() -> HashMap<u32, Read> {
         let ticks = f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
             + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         let rss = f.get(21).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * page;
+        let ppid = f.get(1).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
         out.insert(
             pid,
             Read {
@@ -517,6 +583,7 @@ fn processes() -> HashMap<u32, Read> {
                 ticks,
                 rss,
                 own,
+                ppid,
             },
         );
     }
@@ -607,6 +674,7 @@ fn between(
         })
         .collect();
     top.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.rss.cmp(&a.rss)));
+    let apps = group::group(&top, p2);
     let mut others = 0;
     top.retain(|p| {
         let busy = !p.own && p.cpu > 0.0 && others < TOP;
@@ -624,6 +692,8 @@ fn between(
         procs: top,
         temp: None,
         gpu: None,
+        apps,
+        ..Detail::default()
     }
 }
 
@@ -637,22 +707,25 @@ fn own(procs: &Procs) -> impl Iterator<Item = u32> + '_ {
     procs.iter().filter(|(_, p)| p.own).map(|(pid, _)| *pid)
 }
 
-/// Everything a reading takes, at one moment: each core's and process's time and the GPU's
-/// clients' engine time (`clients` brought up to date first).
-fn read(clients: &mut gpu::Clients) -> (Cores, Procs, gpu::Times) {
+/// Everything a reading takes, at one moment: each core's and process's time, the GPU's
+/// clients' engine time (`clients` brought up to date first) and the drives' and links' byte
+/// counts.
+fn read(clients: &mut gpu::Clients) -> (Cores, Procs, gpu::Times, machine::Counters) {
     let (cores, procs) = read_cpu();
     clients.update(own(&procs));
     let g = clients.times();
-    (cores, procs, g)
+    (cores, procs, g, machine::Counters::now())
 }
 
 /// `between` (process `keep` listed whatever its share), with the GPU's load over `gpu` (its
-/// two readings and the span between) and the CPU's temperature now.
+/// two readings and the span between), the drives' and links' traffic over `counted`, and the
+/// temperatures, disks and uptime now.
 fn reading(
     a: (&Cores, &Procs),
     b: (&Cores, &Procs),
     secs: f32,
     gpu: (&gpu::Times, &gpu::Times, f32),
+    counted: (&machine::Counters, &machine::Counters),
     keep: Option<u32>,
 ) -> Detail {
     let mut d = between(a.0, a.1, b.0, b.1, secs, keep);
@@ -661,6 +734,10 @@ fn reading(
         busy,
         mhz: gpu::mhz(),
     });
+    (d.io, d.net) = counted.0.rates(counted.1, secs);
+    d.disks = machine::disks();
+    d.sensors = machine::sensors();
+    d.uptime = machine::uptime();
     d
 }
 
@@ -676,7 +753,7 @@ const STEP: Duration = Duration::from_millis(1500);
 #[derive(Clone, Debug)]
 struct Sample {
     at: Instant,
-    taken: (Cores, Procs, gpu::Times),
+    taken: (Cores, Procs, gpu::Times, machine::Counters),
     clients: gpu::Clients,
 }
 
@@ -737,19 +814,21 @@ pub async fn detail_now(keep: Option<u32>) -> Detail {
     }
     let Sample {
         at,
-        taken: (cores, procs, gpu_from),
+        taken: (cores, procs, gpu_from, counted_from),
         clients,
     } = from;
     tokio::task::spawn_blocking(move || {
         // The same clients as the start (a client that came since counts nothing yet).
         let now = read_cpu();
         let gpu_now = clients.times();
+        let counted_now = machine::Counters::now();
         let secs = at.elapsed().as_secs_f32().max(0.001);
         reading(
             (&cores, &procs),
             (&now.0, &now.1),
             secs,
             (&gpu_from, &gpu_now, secs),
+            (&counted_from, &counted_now),
             keep,
         )
     })
@@ -789,6 +868,7 @@ pub fn detail(keep: Option<u32>) -> impl Stream<Item = Detail> {
                 (&now.0, &now.1),
                 secs,
                 (&last.2, &now.2, secs),
+                (&last.3, &now.3),
                 keep,
             );
             last = now;
@@ -886,6 +966,7 @@ mod tests {
             ticks,
             rss,
             own: true,
+            ppid: 1,
         }
     }
 

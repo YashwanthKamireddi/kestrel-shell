@@ -111,6 +111,9 @@ pub enum Surface {
     Sheet,
     /// 12 round, 8 in: a card on a panel.
     Card,
+    /// 24 round, 16 in: a widget card standing alone (the lock's cards; iOS's widgets are
+    /// about 22 round with 16 in).
+    Widget,
 }
 
 impl Surface {
@@ -118,6 +121,7 @@ impl Surface {
     pub fn inset(self) -> Space {
         match self {
             Surface::Panel => Space::Inset,
+            Surface::Widget => Space::Group,
             Surface::Sheet | Surface::Card => Space::Related,
         }
     }
@@ -135,7 +139,7 @@ impl Surface {
 
     fn design_radius(self) -> f32 {
         match self {
-            Surface::Panel => 24.0,
+            Surface::Panel | Surface::Widget => 24.0,
             Surface::Sheet => 16.0,
             Surface::Card => 12.0,
         }

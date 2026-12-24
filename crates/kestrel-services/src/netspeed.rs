@@ -5,7 +5,7 @@
 //! twice.
 
 /// Received and sent bytes so far over the real links.
-fn totals(text: &str) -> (u64, u64) {
+pub(crate) fn totals(text: &str) -> (u64, u64) {
     let mut rx = 0;
     let mut tx = 0;
     for line in text.lines().skip(2) {

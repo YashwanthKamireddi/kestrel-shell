@@ -353,6 +353,11 @@ impl App {
                 self.audio.default_sink = name.clone();
                 sound(audio::command(audio::Command::DefaultSink(name)))
             }
+            Change::Port(p) => {
+                // As choosing an output: the user's choice ends any mode switch's hold.
+                self.mode_switch = None;
+                sound(audio::command(audio::Command::Port(p)))
+            }
             Change::Source(name) => {
                 self.audio.default_source = name.clone();
                 sound(audio::command(audio::Command::DefaultSource(name)))
@@ -666,7 +671,7 @@ const ASKED_HOLD: Duration = Duration::from_secs(5);
 /// switches are shown as asked at once, and the reports their services send on the way (BlueZ
 /// says each device disconnecting while the adapter is still powered, NetworkManager its
 /// devices going down) carry the old value: each was taken as the truth, so the switch flicked
-/// back and forth and the Desk was drawn anew each time (a report 2026-12-19). What was asked
+/// back and forth and the Desk was drawn anew each time (the user's report 2026-12-19). What was asked
 /// stands until a report says it, the change is refused (`App::put_back`), or `ASKED_HOLD`
 /// passes, as GNOME's quick settings and macOS's Control Center hold a switch.
 #[derive(Default)]

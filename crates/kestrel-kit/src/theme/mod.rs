@@ -353,7 +353,7 @@ pub mod in_use {
     /// A microphone: orange.
     pub const MIC: Color = Color::from_rgb8(0xFF, 0x9F, 0x0A);
     /// The screen shared: purple (Apple's dark-mode system purple; indigo was too dark to
-    /// read on a dark bubble, a report 2026-11-27).
+    /// read on a dark bubble, the user's report 2026-11-27).
     pub const SCREEN: Color = Color::from_rgb8(0xBF, 0x5A, 0xF2);
     /// A recording: red.
     pub const RECORDING: Color = Color::from_rgb8(0xFF, 0x45, 0x3A);
@@ -380,7 +380,7 @@ pub mod text {
     pub const DISPLAY: f32 = 32.0;
     /// A reading that is the panel's subject (the weather's temperature).
     pub const LARGE: f32 = 48.0;
-    /// The old hero size; the lock's clock is `Role::Hero` (Inter Display SemiBold).
+    /// The old hero size; the lock's clock is `Role::Clock` (Inter Display SemiBold).
     pub const HERO: f32 = 168.0;
 
     /// Each step's line height in px: Apple's text styles (HIG Typography, macOS built-in
@@ -475,14 +475,16 @@ pub mod text {
         BodyStrong,
         /// 17/22 SemiBold: a surface's or page's heading, a detail's name.
         Title,
-        /// 22/26 SemiBold, tabular: a section's subject reading; the lock's date.
+        /// 22/26 SemiBold, tabular: a section's subject reading.
         TitleL,
-        /// 28/34, the display cut, tabular: a card's subject (the clock card's time).
+        /// 28/34, the display cut, tabular: a card's subject (the clock card's time); the lock's date.
         Display,
         /// 48/56, the display cut, tabular: a panel's subject (the temperature).
         DisplayL,
-        /// The lock's clock: its screen's height × 0.155, set solid, Light.
-        Hero { screen: u32 },
+        /// The lock's clock (iOS's and macOS Tahoe's lock clock; the most-kept hyprlock
+        /// faces set SF Pro Display Bold at 90-180): its screen's height × 0.25, set solid, the
+        /// display cut's SemiBold, tight.
+        Clock { screen: u32 },
     }
 
     impl Role {
@@ -495,12 +497,12 @@ pub mod text {
                 Role::TitleL => 22.0,
                 Role::Display => 28.0,
                 Role::DisplayL => 48.0,
-                Role::Hero { screen } => (screen as f32 * 0.155).round(),
+                Role::Clock { screen } => (screen as f32 * 0.25).round(),
             }
         }
 
         /// The box one line is centred in (Apple's macOS line boxes; above 17 round(1.2 ×
-        /// size); the hero solid).
+        /// size); the lock's clock solid).
         pub fn line(self) -> f32 {
             match self {
                 Role::Caption | Role::Label => 14.0,
@@ -509,7 +511,7 @@ pub mod text {
                 Role::TitleL => 26.0,
                 Role::Display => 34.0,
                 Role::DisplayL => 56.0,
-                Role::Hero { .. } => self.size(),
+                Role::Clock { .. } => self.size(),
             }
         }
 
@@ -527,7 +529,7 @@ pub mod text {
             match self {
                 Role::Caption | Role::Body | Role::Display | Role::DisplayL => super::W1,
                 Role::Label | Role::BodyStrong | Role::Title | Role::TitleL => super::W2,
-                Role::Hero { .. } => super::W2,
+                Role::Clock { .. } => super::W2,
             }
         }
 
@@ -537,7 +539,11 @@ pub mod text {
         pub fn tracking(self) -> f32 {
             match self {
                 Role::Label => 0.02,
-                Role::Display | Role::DisplayL | Role::Hero { .. } => -0.01,
+                Role::Display | Role::DisplayL => -0.01,
+                // Inter's own curve levels at -0.022 em; the display cut at a quarter of the
+                // screen is set tighter still, as Apple sets its lock clock (SF's display
+                // tracking runs negative at large sizes).
+                Role::Clock { .. } => -0.035,
                 _ => tracking(self.size()),
             }
         }
@@ -547,13 +553,13 @@ pub mod text {
         pub fn tabular(self) -> bool {
             matches!(
                 self,
-                Role::TitleL | Role::Display | Role::DisplayL | Role::Hero { .. }
+                Role::TitleL | Role::Display | Role::DisplayL | Role::Clock { .. }
             )
         }
 
         pub fn face(self) -> Face {
             match self {
-                Role::Display | Role::DisplayL | Role::Hero { .. } => Face::Display,
+                Role::Display | Role::DisplayL | Role::Clock { .. } => Face::Display,
                 _ => Face::Text,
             }
         }
@@ -567,7 +573,7 @@ pub mod text {
                 Role::Body | Role::BodyStrong => 16.0,
                 Role::Title => 20.0,
                 Role::TitleL => 24.0,
-                Role::Display | Role::DisplayL | Role::Hero { .. } => 40.0,
+                Role::Display | Role::DisplayL | Role::Clock { .. } => 40.0,
             }
         }
     }
@@ -792,6 +798,9 @@ pub mod tok {
     pub const ICON_XXL: f32 = 28.0;
     /// The one big glyph of an empty or waiting panel's centre.
     pub const ICON_HERO: f32 = 40.0;
+    /// A song's cover on a widget card (the lock's music card; iOS's Now Playing widget sets
+    /// its artwork about a third of the card's height).
+    pub const WIDGET_ART: f32 = 72.0;
 }
 
 /// A font weight (CSS / OpenType numbers: 400 regular, 500 medium, 600 semibold, 700 bold).

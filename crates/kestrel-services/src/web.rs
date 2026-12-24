@@ -66,13 +66,28 @@ pub struct Weather {
     /// Today's sunrise and sunset, "HH:MM".
     pub sunrise: String,
     pub sunset: String,
-    /// The next hours: (hour, temperature, weather code, day or night).
+    /// The hours from the one under way when it was read: (hour, temperature, weather code, day
+    /// or night). Shown through `hours_ahead`, never directly.
     pub hours: Vec<(u32, f32, u32, bool)>,
+    /// When `hours`' first hour began (unix seconds; 0 in a reading kept before it was recorded).
+    pub hours_start: i64,
     /// The coming days: (date "YYYY-MM-DD", weather code, high, low).
     pub days: Vec<(String, u32, f32, f32)>,
 }
 
 impl Weather {
+    /// The hours from the one under way at `now` (unix seconds) on. A reading is 30 minutes old
+    /// at most while the machine is awake, but its wait does not count time asleep, and the lock
+    /// and a fresh start show the kept one: a reading from the morning showed 11 AM to 2 PM as
+    /// "the next hours" at 3:51 PM (rig, 2026-12-24).
+    pub fn hours_ahead(&self, now: i64) -> &[(u32, f32, u32, bool)] {
+        if self.hours_start == 0 {
+            return &self.hours;
+        }
+        let past = usize::try_from((now - self.hours_start).max(0) / 3600).unwrap_or(usize::MAX);
+        self.hours.get(past..).unwrap_or(&[])
+    }
+
     pub fn describe(&self) -> &'static str {
         match self.code {
             0 => "Clear",
@@ -142,7 +157,7 @@ async fn weather_once(lat: f64, lon: f64, place: &str) -> Option<Weather> {
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.3}&longitude={lon:.3}\
          &current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,\
          weather_code,is_day\
-         &hourly=temperature_2m,weather_code,is_day&forecast_hours=12\
+         &hourly=temperature_2m,weather_code,is_day&forecast_hours=24\
          &daily=temperature_2m_max,temperature_2m_min,weather_code,sunrise,sunset\
          &forecast_days=6&timezone=auto"
     ))
@@ -185,6 +200,17 @@ async fn weather_once(lat: f64, lon: f64, place: &str) -> Option<Weather> {
                 .collect()
         })
         .unwrap_or_default();
+    // The first hour's start: its local wall time ("YYYY-MM-DDTHH:MM", `timezone=auto`) less
+    // the place's offset from UTC.
+    let hours_start = h
+        .and_then(|h| h.get("time")?.get(0)?.as_str().map(str::to_string))
+        .and_then(|t| chrono::NaiveDateTime::parse_from_str(&t, "%Y-%m-%dT%H:%M").ok())
+        .map_or(0, |t| {
+            t.and_utc().timestamp()
+                - v.get("utc_offset_seconds")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+        });
     let (dt, dc, dmax, dmin) = (
         list(d, "time"),
         list(d, "weather_code"),
@@ -216,6 +242,7 @@ async fn weather_once(lat: f64, lon: f64, place: &str) -> Option<Weather> {
         sunrise: list(d, "sunrise").first().map(hhmm).unwrap_or_default(),
         sunset: list(d, "sunset").first().map(hhmm).unwrap_or_default(),
         hours,
+        hours_start,
         days,
     })
 }
@@ -250,4 +277,35 @@ pub fn weather_stream(p: &Place) -> impl Stream<Item = Weather> + use<> {
             tokio::time::sleep(Duration::from_secs(wait)).await;
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_reading_shows_only_the_hours_still_ahead() {
+        let w = Weather {
+            hours: (10..14).map(|h| (h, 0.0, 0, true)).collect(),
+            hours_start: 36_000,
+            ..Weather::default()
+        };
+        let first = |now| w.hours_ahead(now).first().map(|h| h.0);
+        assert_eq!(first(36_000), Some(10));
+        assert_eq!(first(36_000 + 3599), Some(10), "the hour under way stays");
+        assert_eq!(first(36_000 + 2 * 3600 + 5), Some(12));
+        assert_eq!(
+            w.hours_ahead(36_000 + 9 * 3600),
+            &[] as &[(u32, f32, u32, bool)]
+        );
+        let kept = Weather {
+            hours_start: 0,
+            ..w.clone()
+        };
+        assert_eq!(
+            kept.hours_ahead(i64::MAX).len(),
+            4,
+            "a kept reading without a start shows as read"
+        );
+    }
 }

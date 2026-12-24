@@ -102,8 +102,8 @@ const OTHER: &[(&str, Route)] = &[
     ("podman", Route::Command(Scope::Running)),
     ("running", Route::Command(Scope::Running)),
     ("processes", Route::Command(Scope::Running)),
-    ("system", Route::Command(Scope::Running)),
-    ("monitor", Route::Command(Scope::Running)),
+    // The machine's monitor is the Desk's System page (its word, `system`, comes first).
+    ("monitor", Route::Desk(DeskPage::System)),
     ("wallpaper", Route::Surface(PanelKind::Wallpaper)),
     // The keyboard shortcuts are Command's scope (the user's Super+/; their sheet until 2026-12-17).
     ("keys", Route::Command(Scope::Shortcuts)),
@@ -182,11 +182,14 @@ pub enum DeskPage {
     AirPods,
     /// What uses the camera, the microphone and the screen, and what did lately.
     Privacy,
+    /// The machine: its CPU, memory, graphics, temperatures, disks and network, and the apps
+    /// using it, each with End.
+    System,
 }
 
 impl DeskPage {
     /// Every page, in the enum's order.
-    pub const ALL: [DeskPage; 21] = [
+    pub const ALL: [DeskPage; 22] = [
         DeskPage::Main,
         DeskPage::Wifi,
         DeskPage::Bluetooth,
@@ -208,6 +211,7 @@ impl DeskPage {
         DeskPage::Agents,
         DeskPage::AirPods,
         DeskPage::Privacy,
+        DeskPage::System,
     ];
 
     /// Its word in `kestrel toggle <word>` and `open desk/<word>`, as a Settings page has its
@@ -236,6 +240,7 @@ impl DeskPage {
             DeskPage::Agents => "agents",
             DeskPage::AirPods => "airpods",
             DeskPage::Privacy => "privacy",
+            DeskPage::System => "system",
             DeskPage::Network | DeskPage::ShareNetwork => return None,
         })
     }
@@ -279,6 +284,7 @@ impl DeskPage {
             DeskPage::Agents => "Agents",
             DeskPage::AirPods => "AirPods",
             DeskPage::Privacy => "Privacy",
+            DeskPage::System => "System",
         }
     }
 
@@ -304,6 +310,7 @@ impl DeskPage {
             DeskPage::Agents => Icon::Claude,
             DeskPage::AirPods => Icon::Earbuds,
             DeskPage::Privacy => Icon::Shield,
+            DeskPage::System => Icon::Gauge,
         }
     }
 

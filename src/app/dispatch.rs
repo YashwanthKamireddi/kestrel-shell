@@ -181,7 +181,8 @@ pub(crate) fn update_inner(app: &mut App, msg: Message) -> Task<Message> {
         | Message::PasteQueue(_)
         | Message::PasteDone(_)
         | Message::Selected(..)
-        | Message::RunningRead(_)) => panels::handle(app, m),
+        | Message::RunningRead(_)
+        | Message::MachineRead(..)) => panels::handle(app, m),
         Message::Say(s) => {
             app.say(*s);
             Task::none()
