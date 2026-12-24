@@ -17,86 +17,51 @@
   <a href="docs/CUSTOMIZE.md">Docs</a>
 </p>
 
-<img src="docs/showcase/tour.webp" alt="kestrel in use: the Agents page and an agent's tool call allowed from its card over tiled windows in the Black material, Command finding a project, then Frosted over a live video wallpaper with the media player's synced lyrics, a notification, a 4K aerial wallpaper, and back to Black over a neon city" width="100%">
+<img src="docs/showcase/tour-v3.webp" alt="kestrel in use: the Agents page, an agent's tool call allowed from its card, Alt+Tab, the System page, Command answering a currency and finding a project, synced lyrics, the wallpaper picker setting a live video and then a still with the whole shell recolouring each time, the overview, and the lock screen" width="100%">
 
-## About
-
-kestrel is the whole shell: the bar, the launcher, the control centre, notifications, the
-overview and Alt+Tab, the lock screen, the system's password prompts, the file picker, Settings
-and live wallpapers. It is one Rust program with its own Wayland runtime, its own UI core and its
-own GPU renderer. No GTK, no Qt, no QML, no web views.
-
-Every change is drawn whole on the frame it happens, so nothing is ever animating, loading or
-out of date. Panels are on screen within 50 ms, the shell idles at 0.4 % of one core, and a new
-wallpaper recolours the shell and every themed app in the same frame.
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/showcase/hero-v3.webp" alt="Neovim, yazi and lazygit tiled in Frosted with the Agents page open"><br><sub><b>Agents</b> · every Claude Code session, its tool, its background agents, its context and plan limits</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/approve-v3.webp" alt="An agent asking to run sqlx migrate run, Deny or Allow once"><br><sub><b>Approval card</b> · an agent's tool call, allowed or denied from a surface no window can cover</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/showcase/lock-v3.webp" alt="The lock screen in Frosted"><br><sub><b>Lock screen</b> · a large clock over the song with its live lyric, the weather ahead, the battery</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/system-v3.webp" alt="The System page over tiled windows"><br><sub><b>System</b> · CPU, memory, graphics and heat with history, disks, network, the busiest apps</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/showcase/command-v3.webp" alt="Command over a live video wallpaper of a dawn valley"><br><sub><b>Command</b> · apps, windows, files, clipboard, agents, conversions, actions on every result</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/media-v3.webp" alt="The media player with Midnight City and its lyrics"><br><sub><b>Media</b> · artwork, controls and synced lyrics, over a live neon city in Black</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/showcase/desk-v3.webp" alt="The Desk over a live aerial of Patagonia"><br><sub><b>Desk</b> · quick tiles, sound, what's playing, agents and the day, over a live 4K aerial</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/settings-v3.webp" alt="Settings tiled beside Neovim over a lagoon"><br><sub><b>Settings</b> · kestrel and Hyprland in one place, Black or Frosted, colours from the wallpaper</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/showcase/actions-v3.webp" alt="Command with its actions open for kitty"><br><sub><b>Ctrl+K</b> · every action of any result, on the keyboard</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/notification-v3.webp" alt="A notification banner in Black"><br><sub><b>Notifications</b> · grouped, with inline reply, encrypted history, over a live black hole</sub></td>
+  </tr>
+</table>
 
 ## Features
 
-- **Bar and island.** Two styles: one band joined to a thin frame round the screen, or a
-  floating bubble per module. Its centre, the island, holds the time and whatever is live:
-  music, a timer, a recording, volume and brightness, and anything that needs you.
-- **Command**, the launcher. Apps, windows, clipboard history, files, emoji, dev servers and
-  containers, Settings pages; sums, currencies at the day's ECB rate, units and time zones
-  answered as you type; snippets and quicklinks. Ctrl+K opens every action of any result.
-- **Desk**, the control centre: quick tiles, sound, Wi-Fi, Bluetooth, power, notifications,
-  the calendar and weather.
-- **System monitor** always in the bar, CPU and memory as their last 30 seconds; a click opens
-  CPU, memory, graphics and heat with their history, disks, network, temperatures, and the
-  busiest apps by name, each one a click from ending.
-- **Coding agents.** Every Claude Code session with its state, the tool it is running, its
-  background agents, its context and your plan's limits. A session waiting for you shows in
-  the island; its tool calls are allowed or denied on a card drawn by a separate process that
-  no window can cover, and every answer is logged. Command starts or resumes any project's
-  sessions, and `kestrel mcp` lets agents read and drive the desktop, asking first for anything
-  consequential.
-- **Media player** for anything on MPRIS: artwork, controls and synced lyrics line by line,
-  with a visualiser in the bar.
-- **Notifications** grouped by app with inline reply, Do not disturb and focus sessions; the
-  history is encrypted at rest with a key in your keyring.
-- **Overview and Alt+Tab**: every window on every workspace as its live picture, in its own
-  shape, most recently used first.
-- **Live wallpapers**: videos, GIFs and Shadertoy shaders, decoded by the GPU through VA-API
-  straight into textures, never copied by the CPU; 4K and 10-bit clips, HDR10 and HLG tone
-  mapped. Wallpaper Engine and Lively libraries show up in the picker.
-- **Two materials**: Black, solid and quiet, and Frosted, glass over a blurred wallpaper that
-  keeps its text readable over any picture.
-- **Colours from the wallpaper**, written into GTK, Qt, kitty, Neovim, Zed, btop, Spotify,
-  Discord and more, each told the way it reloads fastest.
-- **Capture**: screenshots and recordings of a region, window or screen, scrolling captures, a
-  markup editor, text and QR codes read on this computer, a colour picker.
-- **Lock screen** with a large clock over widget cards: the song and the line being sung, the
-  weather for the next hours, the battery. Its own process on `ext-session-lock-v1` with PAM: if
-  it dies, the session stays locked. An idle manager that honours apps' inhibitors.
-- **System prompts** for polkit, Wi-Fi secrets, Bluetooth pairing and keyring unlocks, and
-  **portals** for the file picker, app chooser and screen sharing, each from a process of its own.
-- **Settings** for kestrel and Hyprland's everyday options, all of it in one `config.toml`, with
-  Lua, plugins and a full command line for the rest.
+One Rust program is the whole shell, with its own Wayland runtime, UI core and GPU renderer: no
+GTK, Qt, QML or web views. Every change is drawn whole on the frame it happens. Panels are on
+screen within 50 ms, the shell idles at 0.4 % of one core, and a new wallpaper recolours the
+shell and every themed app in the same frame.
 
-<img src="docs/showcase/hero.webp" alt="Neovim, yazi and lazygit tiled under a bright sky in the Frosted material, the Agents page open: three Claude Code sessions, one waiting for permission, one working with two background agents, one done" width="100%">
-
-<table>
-  <tr>
-    <td width="50%"><img src="docs/showcase/approve.webp" alt="Black material over tiled windows: an agent's tool call waiting on its card under the island, Allow Bash? sqlx migrate run, Deny or Allow once"></td>
-    <td width="50%"><img src="docs/showcase/command.webp" alt="Command over a live video wallpaper of a mountain valley at dawn, finding a project's Claude sessions"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/showcase/media.webp" alt="Black material over a live neon city: the media player with Midnight City by M83 and its synced lyrics, The night city grows"></td>
-    <td><img src="docs/showcase/actions.webp" alt="Command over a painted desert road: apps and open windows for kitty, its actions open with Ctrl+K"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/showcase/notification.webp" alt="Black material over a live black hole: a notification under the island"></td>
-    <td><img src="docs/showcase/settings.webp" alt="Settings tiled beside Neovim over a turquoise lagoon, on its Appearance page with Black and Frosted"></td>
-  </tr>
-</table>
-
-<table>
-  <tr>
-    <td width="50%"><img src="docs/showcase/lock.webp" alt="The lock screen in Frosted: the date over a large clock, over widget cards: Midnight City with the line being sung, the weather with the next four hours, the battery"></td>
-    <td width="50%"><img src="docs/showcase/system.webp" alt="The System page open from the bar's monitor over tiled windows: CPU, memory, graphics and heat with their history, disks, network, temperatures, and the busiest apps by name with End"></td>
-  </tr>
-</table>
-
-<img src="docs/showcase/desk.webp" alt="The Desk in Frosted over a live 4K aerial of Patagonia: quick tiles, sliders, what's playing, focus, agent sessions, today" width="100%">
+| | |
+|---|---|
+| **Bar** | Two styles, a band with a frame or a bubble per module; an island for the time, music, timers, recordings and anything that needs you; a live system monitor |
+| **Command** | Apps, windows, files, clipboard, emoji, dev servers, containers, Settings; sums, currencies, units and time zones as you type; snippets, quicklinks; Ctrl+K actions on every result |
+| **Agents** | Claude Code sessions live, with their tools, background agents, context and plan limits; tool calls approved on a card no window can cover, every answer logged; an MCP server for agents to read and drive the desktop |
+| **Desk** | Quick tiles, sound with per-app levels, Wi-Fi, Bluetooth, power, notifications, calendar, weather, the System page |
+| **Media** | Any MPRIS player: artwork, controls, synced lyrics, a visualiser in the bar |
+| **Windows** | Alt+Tab and the overview as live pictures, most recently used first |
+| **Wallpaper** | Stills, videos, GIFs and Shadertoy shaders, decoded by the GPU through VA-API with no CPU copy; 4K, 10-bit, HDR10 and HLG; Wallpaper Engine and Lively libraries in the picker |
+| **Look** | Black or Frosted; colours from the wallpaper, written into GTK, Qt, kitty, Neovim, Zed, btop, Spotify, Discord and more |
+| **Capture** | Screenshots and recordings of a region, window or screen, scrolling captures, markup, on-device text and QR reading, a colour picker |
+| **Session** | A lock screen in its own process on `ext-session-lock-v1` with PAM; an idle manager that honours inhibitors; polkit, Wi-Fi, Bluetooth and keyring prompts and the portals, each in a process of its own |
+| **Settings** | kestrel and Hyprland's everyday options in one app and one `config.toml`, with Lua, plugins and a full command line |
 
 ## How it's built
 

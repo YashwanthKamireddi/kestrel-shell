@@ -840,7 +840,7 @@ fn picture(given: &str) -> Option<ui::Picture> {
     let file = crate::services::notifications::file_of(given)?;
     // A kept notice's picture may be gone for good (a copied screenshot in the runtime folder,
     // pruned to the newest ten or cleared at boot): no picture then, and no error logged for
-    // each notice at every start (eleven lines in a log, 2026-12-15).
+    // each notice at every start (eleven lines in the user's log, 2026-12-15).
     if !file.exists() {
         return None;
     }
@@ -1013,32 +1013,42 @@ pub fn card(s: Scheme, group: &[&Notification], l: Look) -> View {
             .take(3)
             .collect();
         if !acts.is_empty() && l.replying.is_none() {
-            let room = WORDS_W / acts.len() as f32 - 2.0 * Space::Related.px();
-            words = words.child(
+            // Side by side while every label fits whole at an equal share; else one under
+            // another, each the card's width, so none is cut ("Mark as…", "Remind…", "Remind…"
+            // on Skykeep's reminder: the user's report 2026-12-24).
+            let pad = 2.0 * Space::Related.px();
+            let share = WORDS_W / acts.len() as f32 - pad;
+            let size = Role::Body.size();
+            let side_by_side = acts.iter().all(|(_, t)| ui::fit(t, size, share) == *t);
+            let room = if side_by_side { share } else { WORDS_W - pad };
+            let holder = if side_by_side {
                 ui::row(Space::Tight)
-                    .inset(Space::None, Space::Tight)
-                    .children(acts.into_iter().map(|(key, t)| {
-                        // The kit's button (an app's own action, a one-time code's Copy): tonal
-                        // on the card, as a card's button is.
-                        // Named by its action's key: two cut to the same words ("Remind…",
-                        // "Remind…") were one name, and one of them was not drawn (a
-                        // journal, 2026-12-17).
-                        let name = format!("act-{key}");
-                        ui::button_at(
-                            s,
-                            Height::Small,
-                            &ui::fit(&t, Role::Body.size(), room),
-                            crate::ui::control::Kind::Tonal,
-                            None,
-                            Some(msg(if key == "inline-reply" {
-                                Message::Reply(n.id)
-                            } else {
-                                Message::Action(n.id, key)
-                            })),
-                        )
-                        .key(name)
-                    })),
-            );
+            } else {
+                ui::stack(Space::Tight)
+            };
+            words = words.child(holder.inset(Space::None, Space::Tight).children(
+                acts.into_iter().map(move |(key, t)| {
+                    // The kit's button (an app's own action, a one-time code's Copy): tonal
+                    // on the card, as a card's button is.
+                    // Named by its action's key: two cut to the same words ("Remind…",
+                    // "Remind…") were one name, and one of them was not drawn (the user's
+                    // journal, 2026-12-17).
+                    let name = format!("act-{key}");
+                    ui::button_at(
+                        s,
+                        Height::Small,
+                        &ui::fit(&t, Role::Body.size(), room),
+                        crate::ui::control::Kind::Tonal,
+                        None,
+                        Some(msg(if key == "inline-reply" {
+                            Message::Reply(n.id)
+                        } else {
+                            Message::Action(n.id, key)
+                        })),
+                    )
+                    .key(name)
+                }),
+            ));
         }
     }
     let dismiss = dismissal(group);

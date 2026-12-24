@@ -5,6 +5,7 @@
 //! a module documents it (update checks), and only on demand.
 
 pub mod about;
+pub mod account;
 pub mod activation;
 pub mod agents;
 pub mod airpods;

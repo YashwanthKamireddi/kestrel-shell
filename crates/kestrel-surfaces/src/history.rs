@@ -342,8 +342,9 @@ fn merge(current: &mut Vec<Notification>, s: Kept) {
     *current = list;
 }
 
-/// Saved entries as notifications. An app's keeps its id and buttons in the same boot (its app
-/// still answers), unless a notification shown now has that id (`taken`); kestrel's own, and
+/// Saved entries as notifications. An app's keeps its id in the same boot (its app may still
+/// close or update it by id), unless a notification shown now has that id (`taken`), but not
+/// its buttons (see `actions` below); kestrel's own, and
 /// everything after a reboot, take ids from `RESTORED` up (kestrel's own ids start again from
 /// the top each run) and only kestrel's own buttons.
 fn restore(saved: Vec<Saved>, same_boot: bool, taken: &HashSet<u32>) -> Vec<Notification> {
@@ -365,10 +366,16 @@ fn restore(saved: Vec<Saved>, same_boot: bool, taken: &HashSet<u32>) -> Vec<Noti
                 app_icon: s.app_icon,
                 summary: s.summary,
                 body: s.body,
+                // Only kestrel's own buttons: an app's answer a press through the notification
+                // server that showed it, and a restarted server is another one (a new bus
+                // name). Apps that check who speaks (Skykeep: kestrel's ids restarted once and
+                // a press on another app's notification completed a reminder) drop the old
+                // ones' answers, so their buttons did nothing (the user's report 2026-12-24, "Mark as
+                // completed" on a reminder from before an update).
                 actions: s
                     .actions
                     .into_iter()
-                    .filter(|(key, _)| theirs || key.starts_with("kestrel-"))
+                    .filter(|(key, _)| key.starts_with("kestrel-"))
                     .collect(),
                 // As it was given (a file, a URI or a theme icon's name), read where it is
                 // drawn (`notifications::file_of`).
@@ -497,10 +504,11 @@ mod tests {
         }
     }
 
-    /// The same boot: an app's notification keeps its id and buttons; kestrel's own takes a
-    /// restored id. After a reboot: restored ids, only kestrel's own buttons.
+    /// The same boot: an app's notification keeps its id; kestrel's own takes a restored id.
+    /// After a reboot: restored ids. Either way only kestrel's own buttons: the app answered
+    /// the server that showed it, which is gone.
     #[test]
-    fn ids_and_buttons_are_kept_only_while_their_apps_can_answer() {
+    fn ids_are_kept_while_their_apps_can_close_them_and_only_kestrels_buttons() {
         let none = HashSet::new();
         let same = restore(
             vec![saved(7, "Skykeep"), saved(u32::MAX, "kestrel")],
@@ -508,7 +516,10 @@ mod tests {
             &none,
         );
         assert_eq!(same[0].id, 7);
-        assert_eq!(same[0].actions.len(), 2);
+        assert_eq!(
+            same[0].actions,
+            [("kestrel-open".to_string(), "Open".to_string())]
+        );
         assert_eq!(same[1].id, RESTORED + 1);
         let rebooted = restore(vec![saved(7, "Skykeep")], false, &none);
         assert_eq!(rebooted[0].id, RESTORED);

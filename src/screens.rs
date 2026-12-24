@@ -770,8 +770,7 @@ mod tests {
         launcher(
             app,
             L::Query(
-                "/usr/share/icons/hicolor/scalable/apps/org.freedesktop.ExampleViewer.svg"
-                    .into(),
+                "/usr/share/icons/hicolor/scalable/apps/org.freedesktop.ExampleViewer.svg".into(),
             ),
         );
         let kind = PanelKind::Command;
