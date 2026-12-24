@@ -139,6 +139,9 @@ pub enum Change {
     /// The output and microphone used by default.
     Sink(String),
     Source(String),
+    /// A port only another of its card's profiles has (a laptop's speakers while its
+    /// headphones' profile is on): the card switched, and what it brings made the default.
+    Port(crate::services::audio::Port),
     /// One app's volume and mute (all its streams), and the output it plays to.
     AppVolume(Vec<u32>, f32),
     AppMute(Vec<u32>),

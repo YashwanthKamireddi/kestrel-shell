@@ -191,7 +191,7 @@ pub const MODULES: &[Info] = &[
     Info { id: "weather", name: "Weather", about: "The temperature now", icon: Icon::CloudSun, options: &[], level: weather::level, view: weather::view, opens: Some(weather::OPENS), parts: &[] },
     Info { id: "airpods", name: "AirPods", about: "AirPods battery while they are connected", icon: Icon::Earbuds, options: &[], level: airpods::level, view: airpods::view, opens: Some(airpods::OPENS), parts: &[] },
     Info { id: "tray", name: "Tray icons", about: "Icons of apps running in the background", icon: Icon::Package, options: &[], level: tray::level, view: tray::view, opens: Some(tray::OPENS), parts: &[] },
-    Info { id: "system", name: "Slowdowns", about: "Names the app slowing the desktop down, while one does", icon: Icon::Cpu, options: &[], level: system::level, view: system::view, opens: Some(system::OPENS), parts: &[] },
+    Info { id: "system", name: "System monitor", about: "CPU and memory, with their last half-minute; opens the System page", icon: Icon::Gauge, options: &[], level: system::level, view: system::view, opens: Some(system::OPENS), parts: &[] },
     Info { id: "updates", name: "Updates", about: "How many updates are waiting", icon: Icon::PackageUpdate, options: &[], level: updates::level, view: updates::view, opens: Some(updates::OPENS), parts: &[] },
     Info { id: "running", name: "Running", about: "Your dev servers and containers, while any runs", icon: Icon::Server, options: &[], level: running::level, view: running::view, opens: Some(running::OPENS), parts: &[] },
     Info { id: "agents", name: "Agents", about: "Your coding agents, when one works or waits", icon: Icon::Claude, options: &[], level: agents::level, view: agents::view, opens: Some(agents::OPENS), parts: &[] },

@@ -738,15 +738,22 @@ fn hypr_state(app: &mut App, s: hyprland::State) -> Task<Message> {
         let act = panels::overview::refresh_left(&mut app.panels.overview, &a);
         crate::app::route::perform(app, act, |m| Message::Panel(panels::Message::Overview(m)))
     });
-    // A window chosen as a panel closed, once Hyprland no longer shows its layer.
+    // A window chosen as a panel closed, once Hyprland no longer shows its layer and no
+    // layer of kestrel's has the keyboard: Hyprland refuses a window's focus while a layer
+    // holds it. A panel hung on the bar's own surface (the full style) leaves no panel layer
+    // to wait for: the bar keeps the keyboard until Hyprland has taken it back, and the focus
+    // sent at once was refused (Alt+Tab, Enter or a click in the overview on a window of the
+    // workspace you are on did nothing, rig 2026-12-24). The keyboard's leave reads Hyprland
+    // again (`outputs::handle`), so this runs once it has gone.
     let panel_shown = app.hypr.layers.iter().any(|n| {
         n == crate::app::surfaces::PANEL_NAMESPACE || n == crate::services::hyprland::PRIVATE_LAYER
     });
-    let after = if app.after_close.is_some() && !panel_shown {
-        app.after_close.take().map_or_else(Task::none, Task::done)
-    } else {
-        Task::none()
-    };
+    let after =
+        if app.after_close.is_some() && !panel_shown && !kestrel_runtime::layer_holds_keyboard() {
+            app.after_close.take().map_or_else(Task::none, Task::done)
+        } else {
+            Task::none()
+        };
     let after = Task::batch([after, presented]);
     if moved && overview_open {
         let a = panels::overview::refresh_missing(&app.panels.overview, &app.hypr);
@@ -755,6 +762,7 @@ fn hypr_state(app: &mut App, s: hyprland::State) -> Task<Message> {
         return Task::batch([app.close(), refresh, after, left]);
     }
     if changed {
+        panels::overview::windows_changed(&mut app.panels.overview, &app.hypr);
         let a = panels::overview::refresh_missing(&app.panels.overview, &app.hypr);
         let refresh =
             crate::app::route::perform(app, a, |m| Message::Panel(panels::Message::Overview(m)));

@@ -209,6 +209,25 @@ pub fn running(d: Duration) -> Figure {
     })
 }
 
+/// What is left of a song (a running clock counting down, as Apple Music and Spotify set it):
+/// "−2:40".
+pub fn remaining(d: Duration) -> Figure {
+    Figure::new(format!("\u{2212}{}", running(d).as_str()))
+}
+
+/// An hour of the day as a column of the next hours names it: "1 PM" in 12 h, "13" in 24 h.
+pub fn hour(h: u32, twelve: bool) -> Figure {
+    Figure::new(if twelve {
+        format!(
+            "{}{NNBSP}{}",
+            (h + 11) % 12 + 1,
+            if h % 24 < 12 { "AM" } else { "PM" }
+        )
+    } else {
+        format!("{:02}", h % 24)
+    })
+}
+
 /// The day of `then`, seen at `now`: "Today", "Yesterday", "12 Nov", "12 Nov 2025" (with its
 /// year when not this one). The one form for a day in a list (a file's Modified, Quick Look's,
 /// an age past a day): the file dialog and the ages wrote it twice (CONSISTENCY-2026-12-16 B4).

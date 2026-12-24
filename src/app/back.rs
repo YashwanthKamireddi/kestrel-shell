@@ -40,12 +40,25 @@ impl App {
 
     /// The recent-use order follows the focus, a window counting only once it kept the focus
     /// `DWELL`: when the focus moves on, the window it left goes first if it was held that long
-    /// (a pointer passing over it with `follow_mouse` doesn't count). Closed windows drop out.
+    /// (a pointer passing over it with `follow_mouse` doesn't count). A window chosen (Alt+Tab
+    /// let go on it, a click in the overview, a Command result: `focus_chosen`) counts from the
+    /// moment it has the focus, as niri commits a window at once on a deliberate act: Alt+Tab,
+    /// Alt+Tab again within the dwell left the window just switched to out of the order, and a
+    /// third Alt+Tab went to another window than the one before. Closed windows drop out.
     /// Handed to the switcher and the overview as `hypr.recent`, with the focused window first.
     pub(crate) fn note_focus(&mut self) {
         const DWELL: std::time::Duration = std::time::Duration::from_millis(750);
         let now = std::time::Instant::now();
         let current = self.hypr.window_address.clone();
+        // Since when the window focused now counts as held: a chosen one, already.
+        let held_from = |chosen: &mut Option<String>| {
+            if chosen.as_deref() == Some(current.as_str()) {
+                *chosen = None;
+                now.checked_sub(DWELL).unwrap_or(now)
+            } else {
+                now
+            }
+        };
         match &self.focus_since {
             Some((left, since)) if *left != current => {
                 if now.duration_since(*since) >= DWELL {
@@ -53,9 +66,12 @@ impl App {
                     self.mru.retain(|a| *a != left);
                     self.mru.insert(0, left);
                 }
-                self.focus_since = (!current.is_empty()).then(|| (current.clone(), now));
+                self.focus_since = (!current.is_empty())
+                    .then(|| (current.clone(), held_from(&mut self.focus_chosen)));
             }
-            None if !current.is_empty() => self.focus_since = Some((current.clone(), now)),
+            None if !current.is_empty() => {
+                self.focus_since = Some((current.clone(), held_from(&mut self.focus_chosen)));
+            }
             _ => {}
         }
         let open: std::collections::HashSet<&str> = self

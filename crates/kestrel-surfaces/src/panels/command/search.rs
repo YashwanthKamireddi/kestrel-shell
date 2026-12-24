@@ -82,7 +82,7 @@ pub fn results<'a>(st: &'a State, live: &'a Live, q: &'a str) -> Vec<Entry<'a>> 
     // apps the user opens most, the pinned clips. Every app A-Z after them was a wall of what the user
     // never opens (Bulk Rename, CMake, lstopo: 2026-12-15 audit gap 10; the Apps chip lists
     // them all); with no app at all it was an empty box whenever nothing had been done from
-    // here but opening apps (a report 2026-12-19), which is most of its use. Raycast's
+    // here but opening apps (the user's report 2026-12-19), which is most of its use. Raycast's
     // suggestions and Spotlight's do this: the few used most, by use faded with time.
     let (waiting, recent) = waiting(st, live);
     let recent = super::context::first(st, recent);
@@ -1244,13 +1244,13 @@ pub(super) const PANELS: [(&str, &str, &str, Icon); 13] = [
         "windows workspaces",
         Icon::AppWindow,
     ),
-    // What runs, the machine beside it: the Running scope (the system pop-up until
-    // 2026-12-17).
+    // The machine and the apps using it: the Desk's System page (the bar's system monitor's
+    // door, 2026-12-24; Command's Running scope until then), by its one name and icon.
     (
         "monitor",
-        "System monitor",
-        "cpu memory processes usage running task manager",
-        Icon::Activity,
+        DeskPage::System.name(),
+        "system monitor cpu memory apps processes usage temperature disk task manager",
+        DeskPage::System.icon(),
     ),
     // Its one name and glyph, as the island says a screenshot taken (DESIGN-SYSTEM §10 #17).
     (

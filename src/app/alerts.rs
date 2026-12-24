@@ -405,7 +405,7 @@ impl App {
         // A one-time code's Copy (`panels::notifications::one_time_code`): on the clipboard (its
         // button says what it copies: no pop-up, DESIGN-v2 §12 rule 3). Its own key: under
         // "kestrel-copy:" (a file's Copy) it took every screenshot's and recording's Copy,
-        // putting the digits of its file name on the clipboard as a "code" (a report
+        // putting the digits of its file name on the clipboard as a "code" (the user's report
         // 2026-12-04).
         // A secret: marked so no clipboard history keeps it. Letters kept too ("A9F3K2"): the
         // digits alone were copied, a wrong code.
@@ -882,16 +882,13 @@ impl App {
     /// Heat or memory at its red level (95 °C, 95 % in use): the island says so once, as an
     /// iPhone's Dynamic Island raises a live moment, and a click on it opens the system
     /// monitor; said again only after `SYSTEM_QUIET`. The CPU busy is not a reason (a build
-    /// holds it at 100 %); what slows the desktop down is named in the bar (`modules::system`).
+    /// holds it at 100 %); what slows the desktop down is named on the Desk's System page.
     pub(crate) fn system_alert(&mut self) {
         const SYSTEM_QUIET: Duration = Duration::from_secs(600);
         const HOT: u8 = 95;
         // Memory past the levels' error (`Mark::fullness`: red from 95 %).
         const FULL: u8 = 95;
-        let s = crate::services::system::State {
-            stall: None,
-            ..self.system
-        };
+        let s = &self.system;
         let now = Instant::now();
         let due = |told: Option<Instant>| told.is_none_or(|t| now.duration_since(t) > SYSTEM_QUIET);
         let hot = s.temp.filter(|t| *t >= HOT);
@@ -1065,7 +1062,7 @@ impl App {
     }
 
     /// Something new takes the island: it starts as its pill, any card closed (a screenshot
-    /// arriving over the volume's open card put the two in one card: a screenshot), and a
+    /// arriving over the volume's open card put the two in one card: the user's screenshot), and a
     /// pointer resting on the island since before does not hold it.
     pub(crate) fn new_moment(&mut self) {
         self.expand(false);
@@ -1142,7 +1139,7 @@ impl App {
 
     /// The island's pop-up card's width: the pill's, at least `EXPANDED_MIN` (a "Copied" pill
     /// is far narrower). It lies over the bar under the pill, as a banner does; the island
-    /// itself never widens (its neighbours moving read as a glitch: a recording 2026-11-24).
+    /// itself never widens (its neighbours moving read as a glitch: the user's recording 2026-11-24).
     pub(crate) fn card_width(&self) -> f32 {
         self.focused_output()
             .and_then(|id| self.output(id))

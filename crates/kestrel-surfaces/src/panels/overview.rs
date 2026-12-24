@@ -2,9 +2,11 @@
 //! §2, §13): one surface, one model, one look (docs/research/SWITCHER-2026-12-15.md §4).
 //!
 //! Every window on every workspace (the scratchpad's are not) in the order it was last used
-//! (Hyprland's focus history), each a card: its whole live picture in a box in the screen's
-//! shape, under it its app's icon and its title and, when it is on another workspace, that
-//! workspace's number; every card one size from one rule (`fit`). The list is taken when it
+//! (Hyprland's focus history), each a card (Windows 11's Alt+Tab, AltTab's, niri's recent
+//! windows; the user's pick of three, 2026-12-24): its app's icon and its title and, when it is on
+//! another workspace, that workspace's number, over its whole live picture; every picture one
+//! height from one rule (`row_fit`), each as wide as its window's shape, the cards in rows shared
+//! out evenly and centred. The list is taken when it
 //! opens and never reorders while it is read. Opening waits for the windows' pictures (about a
 //! frame), so it shows whole on its first frame and nothing changes in front of you after it
 //! shows.
@@ -20,7 +22,7 @@
 //!   where they stand (floating over tiled), in one row (the bar's group of workspaces and every
 //!   other one with windows), the one you are on numbered on the accent as the bar numbers it,
 //!   the window the keys are on ringed and named under the row (end-4's overview, GNOME's and
-//!   Mission Control's: a workspace is a screen). A call 2026-12-18: "it should show how it is,
+//!   Mission Control's: a workspace is a screen). The user's call 2026-12-18: "it should show how it is,
 //!   the workspace, not separate apps"; on 12-15 it had become the switcher's cards, sticky.
 //!
 //! The keys: the arrows move in the grid, Home and End to the first and last, Tab and Shift+Tab
@@ -58,12 +60,11 @@ const COLUMN: ui::Column = ui::Column::DESK;
 const CARD_IN: Space = Space::Tight;
 /// Between two switcher cards, across and down: items of one group.
 const CARD_GAP: Space = Space::Related;
-/// A switcher card's line under its picture: its app's icon and its title (and the workspace
+/// A switcher card's line over its picture: its app's icon and its title (and the workspace
 /// when it is another).
 const LINE: Height = Height::Small;
-/// A switcher card's picture box at its largest and its smallest, as a share of the screen it
-/// pictures: a screen at a sixth of its size (five across a 1920 px screen), down to a twelfth
-/// when many windows must fit at once.
+/// A switcher card's picture height (an overview tile's too) at its largest and its smallest,
+/// as a share of the screen's: a sixth, down to a twelfth when many windows must fit at once.
 const LARGEST: f32 = 1.0 / 6.0;
 const SMALLEST: f32 = 1.0 / 12.0;
 /// The width offered before its own is known (`width`).
@@ -425,6 +426,14 @@ fn start(
 
 /// Every window on a workspace (the scratchpad's are not), most recently used first.
 fn recent(hypr: &hyprland::State) -> Vec<String> {
+    by_use(hypr)
+        .into_iter()
+        .map(|w| w.address.clone())
+        .collect()
+}
+
+/// `recent`'s windows.
+fn by_use(hypr: &hyprland::State) -> Vec<&hyprland::Window> {
     let mut v: Vec<&hyprland::Window> = hypr.windows.iter().filter(|w| w.workspace > 0).collect();
     // kestrel's dwell-counted order first (`App::note_focus`), then Hyprland's own focus order
     // for windows it hasn't counted yet.
@@ -435,7 +444,7 @@ fn recent(hypr: &hyprland::State) -> Vec<String> {
             .unwrap_or(usize::MAX)
     };
     v.sort_by_key(|w| (rank(w), w.focus));
-    v.into_iter().map(|w| w.address.clone()).collect()
+    v
 }
 
 /// An opening: its pictures (only what is not kept already: the window you are in, which
@@ -588,6 +597,39 @@ pub fn refresh_missing(st: &State, hypr: &hyprland::State) -> Act {
     Act::Run(Task::batch(tasks))
 }
 
+/// Windows opened or closed (each Hyprland state that changes the list): a chosen window that
+/// closed hands the mark to the card that took its place, the next in the order (else the one
+/// before), as GNOME's switcher does (switcherPopup.js `_itemRemovedHandler`); the overview's
+/// goes back to where you are. A menu of a window gone goes with it. Before, the mark went
+/// from every card and the next Tab started again from the first.
+pub fn windows_changed(st: &mut State, hypr: &hyprland::State) {
+    let alive = |a: &str| hypr.windows.iter().any(|w| w.address == a);
+    st.nav
+        .remove(|r| matches!(r, Route::Menu(m) if !alive(&m.address)));
+    let Some(gone) = st.selected.clone().filter(|a| !alive(a)) else {
+        return;
+    };
+    if st.spaces.is_some() {
+        st.selected = focused_here(hypr);
+        st.space = st.selected.is_none().then(|| here(hypr)).flatten();
+        return;
+    }
+    let query = st.query().to_string();
+    let found = |a: &String| {
+        hypr.windows
+            .iter()
+            .find(|w| w.address == *a)
+            .is_some_and(|w| query.is_empty() || shows(w, &query))
+    };
+    let next = st.recent.iter().position(|a| *a == gone).and_then(|i| {
+        st.recent[i + 1..]
+            .iter()
+            .find(|a| found(a))
+            .or_else(|| st.recent[..i].iter().rev().find(|a| found(a)))
+    });
+    st.selected = next.cloned();
+}
+
 /// A picture's size as the compositor's copy is scaled to: whole pixels.
 fn target((bw, bh): (f32, f32)) -> Target {
     Target {
@@ -621,9 +663,11 @@ fn pictured<'a>(st: &State, hypr: &'a hyprland::State) -> Vec<(&'a hyprland::Win
             .map(|w| (w, mini(w, g, st.room.screen).2))
             .collect();
     }
-    let list = switch_list(st, hypr);
-    let g = switch_grid(st.room, list.len());
-    list.into_iter().map(|w| (w, contained(w, g))).collect()
+    switch_layout(st.room, &switch_list(st, hypr), "")
+        .spots
+        .into_iter()
+        .map(|p| (p.w, p.size))
+        .collect()
 }
 
 /// Every picture it draws, by window.
@@ -637,11 +681,10 @@ fn targets(st: &State, hypr: &hyprland::State) -> Vec<(String, Target)> {
 /// Every picture it would draw now (what the background rounds keep fresh): every window's, as
 /// it would show them if it started now.
 fn all_targets(st: &State, hypr: &hyprland::State) -> Vec<(String, Target)> {
-    let all: Vec<&hyprland::Window> = hypr.windows.iter().filter(|w| w.workspace > 0).collect();
-    let g = switch_grid(st.room, all.len());
-    let mut v: Vec<(String, Target)> = all
-        .iter()
-        .map(|w| (w.address.clone(), target(contained(w, g))))
+    let mut v: Vec<(String, Target)> = switch_layout(st.room, &by_use(hypr), "")
+        .spots
+        .into_iter()
+        .map(|p| (p.w.address.clone(), target(p.size)))
         .collect();
     // And as the overview draws them, so both open with current pictures (one copy serves
     // every size).
@@ -755,10 +798,10 @@ fn shows(w: &hyprland::Window, q: &str) -> bool {
         || ui::find_folded(&apps::name_for_class(&w.class), q, 0).is_some()
 }
 
-// --- The switcher: one rule for every card ------------------------------------------------
+// --- The overview's tiles: one rule for every tile -----------------------------------------
 
-/// The switcher's cards' measures: a picture box in the screen's shape, how many cards stand
-/// across, and the sheet's width.
+/// The overview's tiles' measures: a picture box in the screen's shape, how many tiles stand
+/// across, and the sheet's width; the switcher keeps its picture height in `ph`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Grid {
     pw: f32,
@@ -797,7 +840,7 @@ impl Grid {
 /// One rule for every card (DESIGN-SYSTEM §14, sizes from content and room, never picked): the
 /// largest picture box in the screen's shape, from a sixth of the screen down in 4 px steps to
 /// a twelfth, at which `most` cards fit the room: as many across as the width allows, their
-/// rows under one another (`height`, the switcher's height with those cards). Below a twelfth
+/// rows under one another (`height`, the sheet's height with those cards). Below a twelfth
 /// it stays a twelfth.
 fn fit(room: Room, most: usize, height: impl Fn(Grid) -> f32) -> Grid {
     let (sw, sh) = room.screen;
@@ -833,63 +876,35 @@ fn grid(room: Room, aspect: f32, ph: f32, most: usize) -> Grid {
     }
 }
 
-/// A window's picture in a card's box: the whole window in its own shape, as large as the box
-/// lets it, in whole pixels.
-fn contained(w: &hyprland::Window, g: Grid) -> (f32, f32) {
-    let finite = |v: f32| if v.is_finite() && v > 0.0 { v } else { 1.0 };
-    let (ww, wh) = (finite(w.w), finite(w.h));
-    let k = (g.pw / ww).min(g.ph / wh);
-    (
-        (ww * k).floor().min(g.pw).max(1.0),
-        (wh * k).floor().min(g.ph).max(1.0),
-    )
-}
-
 /// The height of what shows when no window is found (`nothing`).
 fn nothing_h() -> f32 {
     2.0 * Space::Section.px() + Role::TitleL.icon()
 }
 
-/// The switcher's `n` cards in the column, under the letters typed when `query`: the cards'
-/// top, and the whole height. The cards stand as far from its top as from its sides.
-fn switch_stack(n: usize, g: Grid, query: bool) -> (f32, f32) {
-    let side = COLUMN.side();
-    let top = side
-        + if query {
-            Height::Row.px() + tok::HAIR
-        } else {
-            0.0
-        };
-    if n == 0 {
-        return (top, top + nothing_h() + side);
-    }
-    (top + inner(), top + 2.0 * inner() + g.block_h(n) + side)
-}
-
-/// The switcher's grid for `n` windows.
-fn switch_grid(room: Room, n: usize) -> Grid {
-    fit(room, n, |g| switch_stack(n, g, true).1)
-}
-
 // --- Where everything stands ---------------------------------------------------------------
 
-/// A window where it stands in the panel: its card's top-left corner.
+/// A window where it stands in the panel: its card's top-left corner and size, and its
+/// picture's size. In the overview the card is the window itself, scaled.
 struct Spot<'a> {
     w: &'a hyprland::Window,
     x: f32,
     y: f32,
-    /// Its picture's size (the switcher's: its card's box; the overview's: the window scaled).
+    card: (f32, f32),
+    /// Its picture's size: the whole window, in its own shape (the overview's: scaled).
     size: (f32, f32),
 }
 
-/// What it shows and where: its cards' grid, every window found in the keys' order, the
-/// sheet's width and height.
+/// What it shows and where: every window found in the keys' order, the sheet's width and
+/// height.
 struct Layout<'a> {
+    /// The overview's tiles; the switcher's picture height (`ph`).
     grid: Grid,
     spots: Vec<Spot<'a>>,
     /// The overview's workspaces: each one's number and its tile's top-left corner (none in
     /// the switcher).
     tiles: Vec<(i32, f32, f32)>,
+    /// Where the switcher's cards start, under the letters typed.
+    top: f32,
     width: f32,
     height: f32,
 }
@@ -898,32 +913,204 @@ fn layout<'a>(st: &State, hypr: &'a hyprland::State) -> Layout<'a> {
     if st.spaces.is_some() {
         return spaces_layout(st, hypr);
     }
-    let query = !st.query().is_empty();
-    let all = switch_list(st, hypr);
-    let g = switch_grid(st.room, all.len());
-    let shown: Vec<&hyprland::Window> = all
-        .into_iter()
-        .filter(|w| !query || shows(w, st.query()))
-        .collect();
-    let (top, height) = switch_stack(shown.len(), g, query);
-    let spots = shown
-        .into_iter()
-        .enumerate()
-        .map(|(i, w)| {
-            let (x, y) = g.at(i);
-            Spot {
-                w,
-                x: margin() + x,
-                y: top + y,
-                size: contained(w, g),
+    switch_layout(st.room, &switch_list(st, hypr), st.query())
+}
+
+// --- The switcher: a row of windows, each in its own shape ---------------------------------
+
+/// The narrowest picture box of a switcher card, as a share of its height: a portrait window's
+/// (3:4), so every card holds its title.
+const NARROWEST: f32 = 3.0 / 4.0;
+/// A window's shape, width over height (1 when not known).
+fn aspect(w: &hyprland::Window) -> f32 {
+    let finite = |v: f32| if v.is_finite() && v > 0.0 { v } else { 1.0 };
+    finite(w.w) / finite(w.h)
+}
+
+/// The room the letters typed take over the cards, when there are some.
+fn query_h(query: bool) -> f32 {
+    if query {
+        Height::Row.px() + tok::HAIR
+    } else {
+        0.0
+    }
+}
+
+/// The widest the cards' block may be in `room`.
+fn avail(room: Room) -> f32 {
+    room.wide - 2.0 * margin()
+}
+
+/// Items `widths` wide in rows at most `most` wide, `CARD_GAP` apart, as many in a row as
+/// fit (Windows' Alt+Tab fills its rows so): each row's items, by index.
+fn pack(widths: &[f32], most: f32) -> Vec<Vec<usize>> {
+    let gap = CARD_GAP.px();
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut used = 0.0;
+    for (i, w) in widths.iter().enumerate() {
+        match rows.last_mut() {
+            Some(r) if used + gap + w <= most => {
+                r.push(i);
+                used += gap + w;
             }
-        })
+            _ => {
+                rows.push(vec![i]);
+                used = *w;
+            }
+        }
+    }
+    rows
+}
+
+/// `pack`'s rows shared out evenly: as many rows as `most` needs, each as near the same width
+/// as whole items let them (the grid's rule, `grid`: six where five fit stand three and three;
+/// filled greedily, thirteen cards stood seven, five and one). Each row takes items while its
+/// width stays nearer to an even share of what is left than it would with the next; the
+/// greedy rows stand when that does not fit.
+fn balanced(widths: &[f32], most: f32) -> Vec<Vec<usize>> {
+    let rows = pack(widths, most);
+    let n = rows.len();
+    if n <= 1 {
+        return rows;
+    }
+    let gap = CARD_GAP.px();
+    let mut out: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut i = 0;
+    for r in 0..n {
+        let rest: f32 = widths[i..].iter().map(|w| w + gap).sum();
+        let share = rest / (n - r) as f32;
+        let mut row = Vec::new();
+        let mut used = 0.0;
+        while i < widths.len() {
+            let w = widths[i] + gap;
+            let last = r + 1 == n;
+            if !row.is_empty() && (used + w - gap > most || (!last && used + w / 2.0 > share)) {
+                break;
+            }
+            row.push(i);
+            used += w;
+            i += 1;
+        }
+        out.push(row);
+    }
+    let fits = out
+        .iter()
+        .all(|r| !r.is_empty() && row_width(widths, r) <= most);
+    if i == widths.len() && fits { out } else { rows }
+}
+
+/// A row's width: its items and the gaps between them.
+fn row_width(widths: &[f32], row: &[usize]) -> f32 {
+    row.iter().map(|i| widths[*i]).sum::<f32>() + row.len().saturating_sub(1) as f32 * CARD_GAP.px()
+}
+
+/// The switcher's cards for `all` (in the keys' order) in `room`: the windows with the
+/// letters typed placed (`query`), sized from them all, so typing never resizes a card.
+fn switch_layout<'a>(room: Room, all: &[&'a hyprland::Window], query: &str) -> Layout<'a> {
+    let found: Vec<&hyprland::Window> = all
+        .iter()
+        .copied()
+        .filter(|w| query.is_empty() || shows(w, query))
         .collect();
+    let typed = !query.is_empty();
+    row_layout(room, all, &found, typed)
+}
+
+/// A switcher card's picture box for window `w` at height `h`: its own shape, from a portrait
+/// window's (`NARROWEST`) to the screen's (`widest`).
+fn row_box(w: &hyprland::Window, h: f32, widest: f32) -> f32 {
+    (h * aspect(w).clamp(NARROWEST, widest)).round()
+}
+
+/// A row card's height at picture height `h`: its line, its picture, its room.
+fn row_card_h(h: f32) -> f32 {
+    h + 3.0 * CARD_IN.px() + LINE.px()
+}
+
+/// The switcher's picture height: the largest from a sixth of the screen down in 4 px steps
+/// to a twelfth (`fit`'s rule) at which every window's card fits the room.
+fn row_fit(room: Room, all: &[&hyprland::Window]) -> f32 {
+    let (sw, sh) = room.screen;
+    let widest = sw / sh;
+    let step = Space::Tight.px();
+    let low = ((sh * SMALLEST / step).floor() * step).max(step);
+    let mut h = ((sh * LARGEST / step).floor() * step).max(low);
+    loop {
+        let widths: Vec<f32> = all
+            .iter()
+            .map(|w| row_box(w, h, widest) + 2.0 * CARD_IN.px())
+            .collect();
+        let rows = pack(&widths, avail(room)).len().max(1) as f32;
+        let block = rows * row_card_h(h) + (rows - 1.0) * CARD_GAP.px();
+        let tall = COLUMN.side() + query_h(true) + 2.0 * inner() + block + COLUMN.side();
+        if h <= low || tall <= room.tall {
+            return h;
+        }
+        h -= step;
+    }
+}
+
+/// The switcher's cards: every picture `row_fit` tall and its window's shape wide, its line over it,
+/// the cards in as few rows as the room holds, shared out evenly (`balanced`), each centred; the sheet as wide as the
+/// widest row of every window (typing narrows the rows, never the sheet).
+fn row_layout<'a>(
+    room: Room,
+    all: &[&'a hyprland::Window],
+    found: &[&'a hyprland::Window],
+    query: bool,
+) -> Layout<'a> {
+    let h = row_fit(room, all);
+    let widest = room.screen.0 / room.screen.1;
+    let card = |w: &hyprland::Window| row_box(w, h, widest) + 2.0 * CARD_IN.px();
+    let all_w: Vec<f32> = all.iter().map(|w| card(w)).collect();
+    let inner_w = balanced(&all_w, avail(room))
+        .iter()
+        .map(|r| row_width(&all_w, r))
+        .fold(0.0, f32::max);
+    let width = (2.0 * margin() + inner_w).max(Width::Panel.px());
+    let widths: Vec<f32> = found.iter().map(|w| card(w)).collect();
+    let rows = balanced(&widths, avail(room));
+    let top = COLUMN.side() + query_h(query) + inner();
+    let card_h = row_card_h(h);
+    let mut spots = Vec::with_capacity(found.len());
+    for (r, row) in rows.iter().enumerate() {
+        let mut x = ((width - row_width(&widths, row)) / 2.0).round();
+        let y = top + r as f32 * (card_h + CARD_GAP.px());
+        for &i in row {
+            let w = found[i];
+            let bw = widths[i] - 2.0 * CARD_IN.px();
+            let k = (bw / aspect(w)).min(h);
+            let size = (
+                (k * aspect(w)).floor().clamp(1.0, bw),
+                k.floor().clamp(1.0, h),
+            );
+            spots.push(Spot {
+                w,
+                x,
+                y,
+                card: (widths[i], card_h),
+                size,
+            });
+            x += widths[i] + CARD_GAP.px();
+        }
+    }
+    let n = rows.len() as f32;
+    let height = if found.is_empty() {
+        COLUMN.side() + query_h(query) + nothing_h() + COLUMN.side()
+    } else {
+        top + n * card_h + (n - 1.0) * CARD_GAP.px() + inner() + COLUMN.side()
+    };
     Layout {
-        grid: g,
+        grid: Grid {
+            pw: h * widest,
+            ph: h,
+            across: rows.first().map_or(1, Vec::len),
+            width,
+        },
         spots,
         tiles: Vec::new(),
-        width: g.width,
+        top,
+        width,
         height,
     }
 }
@@ -960,13 +1147,24 @@ fn spaces_of(st: &State, hypr: &hyprland::State) -> Vec<i32> {
 }
 
 /// The windows on the workspaces it shows (the scratchpad's are not), each workspace's tiled
-/// ones first and its floating ones over them (as they stand), then by place.
+/// ones first and its floating ones over them (as they stand), then by place. A workspace with
+/// a fullscreen or maximized window shows that window alone, as its screen does (Hyprland
+/// draws it over the others and hides them): drawn by place, the windows under it were drawn
+/// over it, and the keys could land on one out of sight.
 fn in_spaces<'a>(st: &State, hypr: &'a hyprland::State) -> Vec<&'a hyprland::Window> {
     let ids = spaces_of(st, hypr);
+    let covered = |w: &hyprland::Window| {
+        w.fullscreen == 0
+            && !w.pinned
+            && hypr
+                .windows
+                .iter()
+                .any(|f| f.workspace == w.workspace && f.fullscreen > 0)
+    };
     let mut v: Vec<&hyprland::Window> = hypr
         .windows
         .iter()
-        .filter(|w| ids.contains(&w.workspace))
+        .filter(|w| ids.contains(&w.workspace) && !covered(w))
         .collect();
     v.sort_by(|a, b| {
         let tile = |w: &hyprland::Window| ids.iter().position(|i| *i == w.workspace);
@@ -1037,6 +1235,7 @@ fn spaces_layout<'a>(st: &State, hypr: &'a hyprland::State) -> Layout<'a> {
                 w,
                 x: tx + CARD_IN.px() + x,
                 y: ty + CARD_IN.px() + y,
+                card: size,
                 size,
             })
         })
@@ -1045,6 +1244,7 @@ fn spaces_layout<'a>(st: &State, hypr: &'a hyprland::State) -> Layout<'a> {
         grid: g,
         spots,
         tiles,
+        top,
         width: g.width,
         height,
     }
@@ -1376,7 +1576,7 @@ pub fn width(st: &State, hypr: &hyprland::State) -> f32 {
     if st.spaces.is_some() {
         return space_grid(st.room, spaces_of(st, hypr).len()).width;
     }
-    switch_grid(st.room, switch_list(st, hypr).len()).width
+    switch_layout(st.room, &switch_list(st, hypr), "").width
 }
 
 /// The keys: the arrows move in the grid, Home and End to the first and last, Tab and
@@ -1569,7 +1769,7 @@ pub fn core_view(p: &crate::panels::State, cx: &crate::panels::cx::Cx<'_>) -> Vi
     } else if l.spots.is_empty() {
         nothing(s, !st.query().is_empty())
     } else {
-        switch_view(st, cx, &l, l.grid)
+        switch_view(st, cx, &l)
     };
     let body = COLUMN.of([ui::sections(s, [query, Some(cards)])]);
     let menu = menu_view(st, cx, &l);
@@ -1630,19 +1830,20 @@ fn spaces_view(st: &State, cx: &Cx<'_>, l: &Layout<'_>) -> View {
                     Icon::AppWindow,
                 ))
             });
-            let mut win = el()
+            // The keys' window: a ring in the ink, clear over any picture (at `RING`'s veil it
+            // read as grey over a dark terminal, rig 2026-12-18), a layer over the picture:
+            // as the window's own border it lay under its picture, which fills it, and never
+            // showed (rig 2026-12-24).
+            let ring = keyed.then(|| el().layer().radius(r).border(tok::XXS, rgba(s.ink)));
+            let win = el()
                 .size(bw, bh)
                 .child(window_picture(st, cx, p.w, bw, bh))
                 .children(icon)
+                .children(ring)
                 .layer()
                 .at(p.x - x - inset, p.y - y - inset)
                 .on_press(send(msg(Message::Focus(p.w.address.clone()))))
                 .on_right_press(send(msg(Message::Menu(p.w.address.clone()))));
-            // The keys' window: a ring in the ink, clear over any picture (at `RING`'s veil it
-            // read as grey over a dark terminal, rig 2026-12-18).
-            if keyed {
-                win = win.border(tok::XXS, rgba(s.ink));
-            }
             screen = screen.child(el().key(p.w.address.clone()).layer().child(win));
         }
         // Its number, as the bar's workspaces item writes it: the one you are on on the accent.
@@ -1719,25 +1920,26 @@ fn spaces_view(st: &State, cx: &Cx<'_>, l: &Layout<'_>) -> View {
         )
 }
 
-/// The switcher's cards, in the order of use, each with the workspace it is on when that is
-/// not this screen's (where Alt let go takes you); a click goes there.
+/// The switcher's cards, in the order of use, each where `row_layout` put it; a click on one
+/// goes there.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the switcher's cards stand on the grid (`fit`)"
+    reason = "the switcher's cards stand where `row_layout` puts them"
 )]
-fn switch_view(st: &State, cx: &Cx<'_>, l: &Layout<'_>, g: Grid) -> View {
+fn switch_view(st: &State, cx: &Cx<'_>, l: &Layout<'_>) -> View {
     let current = cx.hypr.active_on(&cx.hypr.focused_monitor);
-    let tall = g.block_h(l.spots.len()) + inner() * 2.0;
+    // The cards' section, from the sheet's coordinates (`Layout`) to its own.
+    let (ox, oy) = (COLUMN.side(), l.top - inner());
+    let elsewhere = |w: &hyprland::Window| (current != Some(w.workspace)).then_some(w.workspace);
+    let cards = l.spots.iter().map(|p| {
+        row_card(st, cx, p, l.grid.ph, elsewhere(p.w))
+            .on_press(send(msg(Message::Focus(p.w.address.clone()))))
+            .layer()
+            .at(p.x - ox, p.y - oy)
+    });
     el().w_full()
-        .h(tall)
-        .children(l.spots.iter().enumerate().map(|(i, p)| {
-            let (x, y) = g.at(i);
-            let elsewhere = (current != Some(p.w.workspace)).then_some(p.w.workspace);
-            window_card(st, cx, p.w, g, elsewhere)
-                .on_press(send(msg(Message::Focus(p.w.address.clone()))))
-                .layer()
-                .at(inner() + x, inner() + y)
-        }))
+        .h(l.height - oy - COLUMN.side())
+        .children(cards)
 }
 
 /// The keyboard's place on a switcher card (DESIGN-SYSTEM §6): the kit's states, and when
@@ -1755,40 +1957,38 @@ fn lit(card: View, s: Scheme, keyed: bool) -> View {
     }
 }
 
-/// A window's switcher card: its whole picture standing on its line at the box's start (so a
-/// picture and its words start at one edge), under it its app's icon and its title cut between
-/// words, and the workspace it is on when that is another (`elsewhere`). A right click opens
-/// its menu.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a card is its picture box's size (`fit`), the picture its window's shape in it"
-)]
-fn window_card(
-    st: &State,
-    cx: &Cx<'_>,
-    w: &hyprland::Window,
-    g: Grid,
-    elsewhere: Option<i32>,
-) -> View {
-    use crate::ui::core::app_picture;
-    let s = cx.scheme;
-    let inset = CARD_IN.px();
-    let (bw, bh) = contained(w, g);
-    let title = if w.title.trim().is_empty() {
+/// A window's title, or its app's name when it has none.
+fn title_of(w: &hyprland::Window) -> String {
+    if w.title.trim().is_empty() {
         apps::name_for_class(&w.class)
     } else {
         w.title.clone()
-    };
+    }
+}
+
+/// A card's line, `wide` across: its app's icon, its title cut between words, and the
+/// workspace it is on when that is another (`elsewhere`), in a keycap's square so every title
+/// has the same room.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a card's line is its picture's width (`switch_layout`)"
+)]
+fn card_line(
+    st: &State,
+    s: Scheme,
+    w: &hyprland::Window,
+    wide: f32,
+    elsewhere: Option<i32>,
+) -> View {
     let px = Role::Body.icon();
-    // The workspace's place, a keycap's square, so every title has the same room.
     let place = Height::Key.px();
     let gap = Space::Related.px();
-    let room = g.pw - px - gap - elsewhere.map_or(0.0, |_| gap + place);
-    let line = ui::row(Space::Related)
-        .w(g.pw)
+    let room = wide - px - gap - elsewhere.map_or(0.0, |_| gap + place);
+    ui::row(Space::Related)
+        .w(wide)
         .tall(LINE)
         .center_cross()
-        .child(app_picture(
+        .child(crate::ui::core::app_picture(
             s,
             icon_of(st, &w.class, px),
             px,
@@ -1796,7 +1996,7 @@ fn window_card(
         ))
         .child(el().grow().child(ui::text(
             s,
-            ui::cut_words(&title, Role::Body, room.max(0.0)),
+            ui::cut_words(&title_of(w), Role::Body, room.max(0.0)),
             Role::Body,
             Ink::Primary,
         )))
@@ -1807,19 +2007,38 @@ fn window_card(
                 Role::Caption,
                 Ink::Secondary,
             ))
-        }));
-    let keyed = st.selected.as_deref() == Some(w.address.as_str());
+        }))
+}
+
+/// A switcher card: its line over its picture box (Windows 11's order: the app and its
+/// title, then the window), the whole picture centred in the box. A right click opens its
+/// menu.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a card is its window's shape at the row's height (`row_layout`)"
+)]
+fn row_card(st: &State, cx: &Cx<'_>, p: &Spot<'_>, h: f32, elsewhere: Option<i32>) -> View {
+    let s = cx.scheme;
+    let inset = CARD_IN.px();
+    let (cw, ch) = p.card;
+    let bw = cw - 2.0 * inset;
+    let (pw, ph) = p.size;
+    let keyed = st.selected.as_deref() == Some(p.w.address.as_str());
+    let top = 2.0 * inset + LINE.px();
     let card = el()
-        .key(w.address.clone())
-        .size(g.card_w(), g.card_h())
+        .key(p.w.address.clone())
+        .size(cw, ch)
         .shaped(Shape::On(Surface::Sheet))
         .child(
-            window_picture(st, cx, w, bw, bh)
+            card_line(st, s, p.w, bw, elsewhere)
                 .layer()
-                .at(inset, inset + g.ph - bh),
+                .at(inset, inset),
         )
-        .child(line.layer().at(inset, 2.0 * inset + g.ph))
-        .on_right_press(send(msg(Message::Menu(w.address.clone()))));
+        .child(window_picture(st, cx, p.w, pw, ph).layer().at(
+            inset + ((bw - pw) / 2.0).round(),
+            top + ((h - ph) / 2.0).round(),
+        ))
+        .on_right_press(send(msg(Message::Menu(p.w.address.clone()))));
     lit(card, s, keyed)
 }
 
@@ -2130,18 +2349,144 @@ mod tests {
     /// A window's picture is the whole window, in its own shape, inside its card's box.
     #[test]
     fn a_picture_is_the_whole_window() {
-        let g = super::switch_grid(super::Room::default(), 4);
-        for (w, h) in [
+        let wins: Vec<super::hyprland::Window> = [
             (1920.0, 1080.0),
             (800.0, 1000.0),
             (3840.0, 400.0),
             (f32::NAN, 0.0),
-        ] {
-            let (pw, ph) = super::contained(&window(0.0, 0.0, w, h), g);
-            assert!(pw <= g.pw && ph <= g.ph, "{pw} {ph}");
+        ]
+        .into_iter()
+        .map(|(w, h)| window(0.0, 0.0, w, h))
+        .collect();
+        let all: Vec<&super::hyprland::Window> = wins.iter().collect();
+        let l = super::row_layout(super::Room::default(), &all, &all, false);
+        for p in &l.spots {
+            let (pw, ph) = p.size;
+            assert!(pw <= p.card.0 && ph <= l.grid.ph, "{pw} {ph}");
+            let (w, h) = (p.w.w, p.w.h);
             if w.is_finite() && h > 0.0 {
                 assert!(((pw / ph) - (w / h)).abs() / (w / h) < 0.2, "{pw} {ph}");
             }
         }
+    }
+
+    /// A chosen window that closes while the switcher is up hands the mark to the card that
+    /// took its place (GNOME's `_itemRemovedHandler`), the one before when it was the last.
+    #[test]
+    fn a_closed_window_hands_its_mark_on() {
+        use crate::api::WindowSwitch;
+        let mut hypr = three();
+        let mut st = super::State::default();
+        let out = kestrel_runtime::OutputId::for_tests(1);
+        let room = super::Room::default();
+        let _ = super::switch(&mut st, &hypr, false, out, at(), room, WindowSwitch::Next);
+        assert_eq!(st.selected.as_deref(), Some("c"));
+        hypr.windows.retain(|w| w.address != "c");
+        super::windows_changed(&mut st, &hypr);
+        assert_eq!(st.selected.as_deref(), Some("a"), "the next card");
+        hypr.windows.retain(|w| w.address != "a");
+        super::windows_changed(&mut st, &hypr);
+        assert_eq!(
+            st.selected.as_deref(),
+            Some("b"),
+            "the last gone: the one before"
+        );
+    }
+
+    /// A workspace with a fullscreen window shows it alone in the overview, as its screen does.
+    #[test]
+    fn a_fullscreen_window_hides_its_workspace_s_others() {
+        let mut hypr = three();
+        hypr.active = vec![(String::new(), 1)];
+        hypr.windows[0].fullscreen = 2;
+        let mut st = super::State::default();
+        let out = kestrel_runtime::OutputId::for_tests(1);
+        let _ = super::prepare(&mut st, &hypr, out, at(), super::Room::default(), 5);
+        let shown: Vec<&str> = super::in_spaces(&st, &hypr)
+            .iter()
+            .map(|w| w.address.as_str())
+            .collect();
+        assert_eq!(shown, ["a", "c"], "b is under a on workspace 1");
+    }
+
+    /// The switcher keeps its cards inside the sheet and the room, apart from one another, each
+    /// window's picture whole in its card and in its own shape; its rows are shared out evenly.
+    #[test]
+    fn the_switcher_keeps_its_cards_in_place() {
+        let shapes = [
+            (1896.0, 1020.0),
+            (944.0, 1020.0),
+            (640.0, 360.0),
+            (944.0, 506.0),
+            (3840.0, 400.0),
+            (500.0, 1000.0),
+        ];
+        let wins: Vec<super::hyprland::Window> = (0..13)
+            .map(|i| super::hyprland::Window {
+                address: format!("w{i}"),
+                workspace: 1,
+                ..window(
+                    0.0,
+                    0.0,
+                    shapes[i % shapes.len()].0,
+                    shapes[i % shapes.len()].1,
+                )
+            })
+            .collect();
+        let all: Vec<&super::hyprland::Window> = wins.iter().collect();
+        let room = super::Room::default();
+        for n in [1, 5, 13] {
+            let all = &all[..n];
+            for (name, l) in [("row", super::row_layout(room, all, all, false))] {
+                assert_eq!(l.spots.len(), n, "{name}");
+                assert!(l.width <= room.wide && l.height <= room.tall, "{name} {n}");
+                for (i, p) in l.spots.iter().enumerate() {
+                    let (cw, ch) = p.card;
+                    assert!(
+                        p.x >= 0.0 && p.x + cw <= l.width,
+                        "{name} {n}: card {i} across"
+                    );
+                    assert!(
+                        p.y >= 0.0 && p.y + ch <= l.height,
+                        "{name} {n}: card {i} down"
+                    );
+                    for q in &l.spots[i + 1..] {
+                        let apart = p.x + cw <= q.x
+                            || q.x + q.card.0 <= p.x
+                            || p.y + ch <= q.y
+                            || q.y + q.card.1 <= p.y;
+                        assert!(apart, "{name} {n}: cards {i} overlap");
+                    }
+                    let (pw, ph) = p.size;
+                    let (ww, wh) = (p.w.w, p.w.h);
+                    assert!(
+                        (pw / ph - ww / wh).abs() / (ww / wh) < 0.1,
+                        "{name}: shape {i}"
+                    );
+                    assert!(pw <= cw && ph <= ch, "{name}: picture {i} in its card");
+                }
+            }
+        }
+        // Thirteen cards of one shape stand in rows of near the same length (greedily filled
+        // they stood seven, five and one).
+        let same: Vec<super::hyprland::Window> = (0..13)
+            .map(|i| super::hyprland::Window {
+                address: format!("s{i}"),
+                ..window(0.0, 0.0, 1600.0, 900.0)
+            })
+            .collect();
+        let same: Vec<&super::hyprland::Window> = same.iter().collect();
+        let l = super::row_layout(room, &same, &same, false);
+        let mut rows: Vec<usize> = Vec::new();
+        let mut last = f32::NAN;
+        for p in &l.spots {
+            if p.y != last {
+                rows.push(0);
+                last = p.y;
+            }
+            *rows.last_mut().unwrap() += 1;
+        }
+        let (lo, hi) = (rows.iter().min().unwrap(), rows.iter().max().unwrap());
+        assert!(hi - lo <= 1, "{rows:?}");
     }
 }

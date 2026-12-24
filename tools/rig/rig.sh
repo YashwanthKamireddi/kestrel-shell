@@ -30,7 +30,7 @@ BIN=${BIN:-$HERE/../../target/release/kestrel}
 mkdir -p "$WORK/home/.config/kestrel"
 
 # The rig's compositor and shell take the CPU only when the desktop leaves it (SCHED_IDLE, as
-# every background build here): a sweep opening a panel a second stuttered the live desktop
+# every background build here): a sweep opening a panel a second stuttered the user's desktop
 # (2026-12-19). RIG_FULL_SPEED=1 for timings (`bench`, KESTREL_TRACE latencies).
 IDLE=$([ -n "${RIG_FULL_SPEED:-}" ] || echo "chrt --idle 0")
 sig() { cat "$WORK/sig"; }
@@ -62,7 +62,7 @@ kill_kestrel() {
 # ($XDG_RUNTIME_DIR, the desktop's: the rig shares it for PipeWire) refused: started on the
 # rig's bus they take the desktop's mount or socket there. The rig's portal started its own
 # document portal, which took /run/user/1000/doc, and the desktop's exited (status 21: "flatpak
-# document portal service failed", a notice 2026-12-19). gvfs mounts $XDG_RUNTIME_DIR/gvfs,
+# document portal service failed", the user's notice 2026-12-19). gvfs mounts $XDG_RUNTIME_DIR/gvfs,
 # the accessibility bus keeps its socket in it, dconf its change flag. A directory listed
 # before the standard ones wins for a name (dbus-daemon(1), <servicedir>).
 session_conf() {
@@ -83,7 +83,7 @@ CONF
 }
 # The system bus as the rig sees it: READ-ONLY. The rig shows the machine's real Wi-Fi,
 # Bluetooth, battery and sessions, but nothing in it can change them: a click on the Desk's
-# Bluetooth tile in the rig turned the real adapter off and dropped the connected AirPods (2026-12-14).
+# Bluetooth tile in the rig turned the real adapter off and dropped the user's AirPods (2026-12-14).
 # xdg-dbus-proxy (from flatpak) passes signals and the read calls below; every other call is
 # refused by the bus itself, so no rig run can switch a radio, a profile, a unit or power.
 SYSBUS="$WORK/system-bus.sock"
@@ -310,7 +310,7 @@ lock) # the lock screen, locking only the nested compositor (never the desktop's
         WAYLAND_DISPLAY="$d" KESTREL_SOCKET="$WORK/kestrel.sock" LANG=en_US.UTF-8 RUST_LOG="${RUST_LOG:-kestrel=info}" \
         DBUS_SESSION_BUS_ADDRESS="$bus" HYPRLAND_INSTANCE_SIGNATURE="$(sig)" \
         ${preview:+KESTREL_PREVIEW=$preview} ${KESTREL_TRACE:+KESTREL_TRACE=1} \
-        \
+        ${KESTREL_LOCK_NAME:+"KESTREL_LOCK_NAME=$KESTREL_LOCK_NAME"} \
         setsid "$BIN" lock >"$WORK/lock.log" 2>&1 </dev/null &
     echo $! >"$WORK/lock.pid"
     sleep "${WAIT:-1}"
@@ -330,7 +330,7 @@ shot)
     ;;
 app) # start a program INSIDE the rig: its display, HOME, private session bus and read-only
     # system bus. Never start an app for the rig from your own shell: with the desktop's
-    # session bus it takes the desktop's names (a rig Thunar owned FileManager1 and opened the live
+    # session bus it takes the desktop's names (a rig Thunar owned FileManager1 and opened the user's
     # folders in the rig, 2026-12-15).
     shift
     pid=$(rig_kestrels | sed -n 1p)
@@ -356,7 +356,7 @@ bus) # run a command on kestrel's private session bus (e.g. notify-send)
     DBUS_SESSION_BUS_ADDRESS="$addr" "$@" ;;
 msg) shift
     # `kestrel` with no command IS the shell: a bare `rig.sh msg` once started a second (stale)
-    # shell on the live desktop, its bar over the live one (2026-12-03). A message is never empty, and it
+    # shell on the live desktop, its bar over the user's (2026-12-03). A message is never empty, and it
     # runs with the rig's HOME and display, so a wrong one stays in the rig.
     if [ $# -eq 0 ]; then echo "rig: msg needs a command (kestrel help lists them)" >&2; exit 2; fi
     HOME="$WORK/home" WAYLAND_DISPLAY=$(display) HYPRLAND_INSTANCE_SIGNATURE=$(sig) \

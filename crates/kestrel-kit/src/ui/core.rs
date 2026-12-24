@@ -609,6 +609,55 @@ pub fn sheet_head<M: 'static>(s: Scheme, name: &str, aside: Option<View<M>>) -> 
 
 // --- The Desk (kestrel 2, DESIGN-v2 §2.2): readings and levels in the hairline look ---------
 
+/// A reading's recent history as columns, oldest at the left (`values`, 0 to 1, at most
+/// `slots`, the newest last): `slots` columns `col` wide a hair apart and `h` tall, each a faint
+/// full-height track (the meter's shape, steady at any load, as a level's track) filled from
+/// its foot as high as its reading, rounded ends; the newest in `now` ink and the rest dimmer
+/// (`tok::CHART`, the screen-time chart's two inks); a slot not read yet its track alone. Live
+/// data, never moved: each new reading is drawn at once. The bar's system monitor and the
+/// System page draw it (Stats' bar chart widget, Windows' Task Manager graphs, in the hours
+/// chart's look).
+pub fn columns<M: 'static>(
+    s: Scheme,
+    values: impl ExactSizeIterator<Item = f32>,
+    slots: usize,
+    col: f32,
+    h: f32,
+    now: crate::theme::Color,
+) -> View<M> {
+    use crate::theme::tok;
+    let empty = slots.saturating_sub(values.len());
+    let n = values.len();
+    let track = |i: usize| {
+        kestrel_ui::el()
+            .key(format!("c{i}"))
+            .size(col, h)
+            .end()
+            .radius(tok::FULL)
+            .fill(rgba(s.ink.scale_alpha(tok::FILL_STRONG)))
+    };
+    let drawn = values.enumerate().map(|(i, v)| {
+        let v = v.clamp(0.0, 1.0);
+        let ink = if i + 1 == n {
+            now
+        } else {
+            s.ink_dim.scale_alpha(tok::CHART)
+        };
+        track(empty + i).child(
+            kestrel_ui::el()
+                .size(col, (h * v).round().max(col.min(h)))
+                .radius(tok::FULL)
+                .fill(rgba(ink)),
+        )
+    });
+    kestrel_ui::row()
+        .size(slots as f32 * (col + tok::HAIR) - tok::HAIR, h)
+        .gap(tok::HAIR)
+        .end_cross()
+        .children((0..empty).map(track))
+        .children(drawn.take(slots))
+}
+
 /// A level in the hairline look, `width` wide and a row's `H_SMALL` tall (the room the
 /// pointer takes it in): a `TRACK_H` track filled to `share` (0 to 1) in `fill`, with a
 /// standing ink knob at the fill's end when `knob` (a level that is set, not a progress).

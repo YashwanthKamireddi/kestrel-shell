@@ -1,51 +1,61 @@
-//! What slows the desktop down, named (WORLD-UX §1 idea 5, stall blame instead of red numbers):
-//! nothing at all while nothing stalls (level 0: a busy CPU, a build on every core, a warm
-//! package are not reasons, Apple WWDC23 10248), and while the desktop waits for a CPU, for
-//! memory or the disk, or one app keeps a whole core busy on its own for long
-//! (`services::system::Stall`), that app's name at level 2: a mark in the warning colour (what
-//! it waits on) and the name in ink, so the colour is never the only carrier (DESIGN-SYSTEM
-//! §3.4). Its one action, a click: Show, Command's Running scope opened on that app's row (its
-//! share, its memory, End and Tell me when it ends; the machine beside it). The CPU %, memory % and ° it showed whenever a reading was
-//! high were an alarm with nothing to do (AUDIT 2026-12-15 gap 9: 100 % in red and 92° in amber
-//! on every build).
+//! The system monitor: the machine's CPU and memory, always in the bar at one width, and a
+//! press opens the Desk's System page (the readings, the disks, the network, the temperatures,
+//! the apps using the machine, each with End). It was a chip that came by itself when a process
+//! stalled the desktop and showed that process's command line (the user's report 2026-12-23: "it
+//! randomly appears, looks random, is useless; I want the normal actual one, I want to click
+//! it"); what slows the desktop down is now said at the top of the System page.
+//!
+//! Each reading is its glyph beside its last half-minute as columns, the newest in ink (Stats'
+//! bar chart widget, Windows' Task Manager graphs, in the visualiser's rounded bars and the
+//! screen-time chart's two inks: `ui::core::columns`), the user's pick of three looks (2026-12-24, over
+//! rings and figures). The columns have a fixed size, so the item never changes width. Ambient,
+//! in the bar's secondary ink at every value: a busy CPU is not an alarm (AUDIT 2026-12-15 gap
+//! 9: a red 100 % on every build), so nothing turns a colour.
 
 #![deny(clippy::disallowed_methods)]
 
 use super::kit::*;
-use crate::services::system::Why;
 use crate::theme::{Ink, Role, Space};
 use crate::ui;
 
-/// What a click opens: what runs, on the process slowing things down (`Info::opens`).
-pub const OPENS: Route = Route::Command(crate::panels::command::Scope::Running);
+/// What a press opens: the Desk's System page (`Info::opens`).
+pub const OPENS: Route = Route::Desk(desk::DeskPage::System);
 
-/// Hidden while nothing stalls; notable while something does.
-pub fn level(bar: &Model<'_>, _o: &Screen<'_>) -> Level {
-    if bar.cx.system.stall.is_some() {
-        Level::Notable
-    } else {
-        Level::Hidden
-    }
+/// How many readings the columns show: the last half-minute (one each `system::PERIOD`).
+const SLOTS: usize = 10;
+/// A column's width (a hair between).
+const COLUMN: f32 = tok::XS - tok::HAIR;
+/// The columns' height: most of the button's, so a low reading still reads as a level.
+const CHART_H: f32 = tok::XXL;
+
+pub fn level(_bar: &Model<'_>, _o: &Screen<'_>) -> Level {
+    Level::Ambient
 }
 
+/// Each reading's glyph (CPU, memory) beside its last `SLOTS` readings as columns.
 pub fn view(bar: &Model<'_>, o: &Screen<'_>, s: Scheme, open: Option<PanelKind>) -> Vec<View> {
-    let Some(stall) = &bar.cx.system.stall else {
-        return Vec::new();
-    };
-    let glyph = match stall.why {
-        Why::Memory(_) => Icon::MemoryStick,
-        Why::Cpu(_) | Why::Holds(_) => Icon::Cpu,
-    };
-    let content = ui::row(Space::Tight)
-        .center_cross()
-        .child(tinted(glyph, s.warn))
-        .child(ui::text(s, stall.name.clone(), Role::Body, Ink::Primary));
-    let show = crate::panels::Message::Command(crate::panels::command::Message::Show(stall.pid));
-    let at = opens(OPENS, o.id);
-    let on = open == Some(PanelKind::Command)
-        && crate::panels::command::scope_now(bar.command) == crate::panels::command::Scope::Running;
-    vec![chip(s, content, on).on_press(move |b: &mut Outbox| {
-        b.messages.push(show.clone());
-        at(b);
-    })]
+    let ink = Ink::Secondary;
+    let h = &bar.cx.system.history;
+    let parts = [(Icon::Cpu, &h.cpu), (Icon::MemoryStick, &h.mem)].map(|(glyph, history)| {
+        let skip = history.len().saturating_sub(SLOTS);
+        let values = history
+            .iter()
+            .skip(skip)
+            .map(|v| f32::from(*v) / 100.0)
+            .collect::<Vec<_>>();
+        ui::row(Space::Tight)
+            .center_cross()
+            .child(ui::icon(s, glyph, Role::Body, ink))
+            .child(crate::ui::core::columns(
+                s,
+                values.into_iter(),
+                SLOTS,
+                COLUMN,
+                CHART_H,
+                ink.color(s),
+            ))
+    });
+    let content = ui::row(Space::Inset).center_cross().children(parts);
+    let on = super::control_on(bar, open, desk::DeskPage::System);
+    vec![chip(s, content, on).on_press(opens(OPENS, o.id))]
 }

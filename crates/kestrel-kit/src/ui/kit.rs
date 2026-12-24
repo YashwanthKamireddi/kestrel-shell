@@ -238,7 +238,7 @@ pub fn cover<M: 'static>(
     }
 }
 
-/// A recording's stop mark: a square (macOS's menu-bar stop; a dot read as status only, a
+/// A recording's stop mark: a square (macOS's menu-bar stop; a dot read as status only, the user's
 /// report 2026-11-28) in the recording colour, a little smaller than the glyphs beside it. The
 /// one stop mark (the bar's privacy item, the island, the privacy panel's Stop): there were
 /// three, at two corners and in two reds (CONSISTENCY-2026-12-16 B7).
@@ -336,7 +336,7 @@ impl Column {
 
     /// The column: its blocks one under another, the surface's inset on every side, so a row's
     /// fill (a hovered row, the keyboard's place) is concentric with the surface at its top and
-    /// bottom as at its sides, and a list's last row never sits on the surface's edge (a
+    /// bottom as at its sides, and a list's last row never sits on the surface's edge (the user's
     /// report 2026-12-15: the Desk's Wi-Fi list ran to the sheet's bottom edge).
     pub fn of<M: 'static>(self, blocks: impl IntoIterator<Item = View<M>>) -> View<M> {
         stack(Space::None)
@@ -558,7 +558,7 @@ pub fn empty<M: 'static>(s: Scheme, i: Icon) -> View<M> {
 /// for updates, measuring a folder, scanning for networks): `empty`'s glyph, in the same place,
 /// and why under it, so nothing moves when what was being read turns out empty. A read that
 /// comes in a moment (the apps, the account, Hyprland's options) shows `empty`'s glyph alone,
-/// as the system monitor does: words for a moment were a flash of text (a rule: no loading
+/// as the system monitor does: words for a moment were a flash of text (the user's rule: no loading
 /// words or sweeps; CONSISTENCY-2026-12-16 C3).
 pub fn waiting<M: 'static>(s: Scheme, i: Icon, why: impl Into<String>) -> View<M> {
     empty(s, i).child(text(s, why, Role::Body, Ink::Secondary))
@@ -597,8 +597,8 @@ mod tests {
             assert_eq!(t.line_height(), r.line(), "{r:?}");
         }
         assert_eq!(Role::Body.para(), 20.0);
-        assert_eq!(Role::Hero { screen: 1080 }.size(), 167.0);
-        assert_eq!(Role::Hero { screen: 1080 }.line(), 167.0);
+        assert_eq!(Role::Clock { screen: 1080 }.size(), 270.0);
+        assert_eq!(Role::Clock { screen: 1080 }.line(), 270.0);
         // Tracking: the text curve to 22 px, the label opened, the display cut its own.
         assert!((Role::Caption.tracking() - 0.005).abs() < 0.001);
         assert!((Role::Title.tracking() + 0.013).abs() < 0.001);

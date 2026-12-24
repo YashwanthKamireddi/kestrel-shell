@@ -285,7 +285,7 @@ fn read_programs() -> HashSet<String> {
 
 /// (name, icon, categories) of the desktop entry a window class belongs to: matched against
 /// each entry's StartupWMClass, then its desktop file name (also its last dotted part).
-fn entry_for_class(class: &str) -> Option<(String, String, String)> {
+pub fn entry_for_class(class: &str) -> Option<(String, String, String)> {
     READ.check(watched, reread);
     let mut entries = ENTRIES
         .lock()
@@ -309,6 +309,38 @@ fn watched() -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Every visible entry by the program its `Exec=` runs (its file's name, lowercased: "brave",
+/// "kitty"), as GNOME System Monitor finds a process's app (prettytable.cpp,
+/// `init_gio_app_cache`: by `g_app_info_get_executable`, a launcher like `env` or `sh` skipped,
+/// a Flatpak by its id). (name, icon, categories), as `entry_for_class` gives them.
+pub fn by_program() -> HashMap<String, (String, String, String)> {
+    let mut m = HashMap::new();
+    for a in installed() {
+        let mut words = a.exec.split_whitespace();
+        let mut program = words.next().unwrap_or_default();
+        // `env VAR=1 prog`, `flatpak run org.app.Id`: the program is further on.
+        while program == "env" || program.contains('=') {
+            program = words.next().unwrap_or_default();
+        }
+        if program.ends_with("flatpak") {
+            program = words
+                .find(|w| !w.starts_with('-') && *w != "run")
+                .unwrap_or_default();
+        }
+        let base = program
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        if base.is_empty() || base == "sh" || base == "bash" {
+            continue;
+        }
+        m.entry(base)
+            .or_insert_with(|| (a.name.clone(), a.icon.clone(), a.categories.clone()));
+    }
+    m
 }
 
 /// The icon name of the app a window class belongs to: its desktop entry's `Icon`. `None`

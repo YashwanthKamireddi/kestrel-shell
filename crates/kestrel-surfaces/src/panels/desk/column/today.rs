@@ -190,7 +190,7 @@ fn month(st: &Month, model: &Model<'_>) -> View {
 /// The condition's glyph `size` across, in ink: the bar's own (`ui::weather_icon_for`), so
 /// the bar and the Desk show one weather alike (the Desk drew Meteocons' illustrations, the bar
 /// a glyph: two pictures of the same sky, and the illustrations' different sizes made the
-/// hourly row uneven; a report 2026-12-16).
+/// hourly row uneven; the user's report 2026-12-16).
 fn sky(s: crate::theme::Scheme, code: u32, day: bool, size: f32) -> View {
     k::icon(crate::ui::weather_icon_for(code, day), size, s.ink)
 }
@@ -311,10 +311,10 @@ fn weather(model: &Model<'_>, w: &Weather) -> View {
             ui::text(s, clock(&sun_at, format), Role::Body, Ink::Primary),
         ));
     let mut out = ui::stack(Space::None).w_full().child(place).child(readings);
-    if w.hours.len() > 1 {
+    let hours = w.hours_ahead(model.now.timestamp());
+    if hours.len() > 1 {
         let twelve = format == crate::ui::fmt::ClockFormat::H12;
-        let cells = w
-            .hours
+        let cells = hours
             .iter()
             .take(8)
             .enumerate()

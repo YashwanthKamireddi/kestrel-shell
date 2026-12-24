@@ -98,8 +98,37 @@ fn wrap(m: Message) -> crate::panels::Message {
     crate::panels::Message::Desk(m)
 }
 
-/// The outputs to choose from (each plugged one, and the one in use): the one list of them,
-/// which Settings › Sound embeds (S11).
+/// The ports another of their card's profiles brings, in direction `output`: chosen, the card
+/// switches and what they bring becomes the default (`audio::Port`; a laptop's speakers while
+/// a plug in its jack holds the headphones' profile).
+fn other_ports(s: Scheme, cx: &Cx<'_>, output: bool) -> Vec<View> {
+    cx.audio
+        .ports
+        .iter()
+        .filter(|p| p.output == output)
+        .map(|p| {
+            let icon = if !output {
+                Icon::Mic
+            } else if p.headphones {
+                Icon::Headphones
+            } else {
+                Icon::Speaker
+            };
+            choice(
+                s,
+                icon,
+                p.description.clone(),
+                None,
+                false,
+                Some(wrap(Message::Port(p.clone()))),
+            )
+            .key(format!("port-{}-{}", p.card, p.name))
+        })
+        .collect()
+}
+
+/// The outputs to choose from (each plugged one, the one in use, and those another profile of
+/// their card brings): the one list of them, which Settings › Sound embeds (S11).
 pub fn outputs(s: Scheme, cx: &Cx<'_>) -> Vec<View> {
     let sinks: Vec<&audio::Device> = cx
         .audio
@@ -123,6 +152,7 @@ pub fn outputs(s: Scheme, cx: &Cx<'_>) -> Vec<View> {
             )
             .key(format!("sink-{}", d.name))
         })
+        .chain(other_ports(s, cx, true))
         .collect()
 }
 
@@ -153,6 +183,7 @@ pub fn inputs(s: Scheme, cx: &Cx<'_>) -> Vec<View> {
             )
             .key(format!("src-{}", d.name))
         })
+        .chain(other_ports(s, cx, false))
         .collect()
 }
 
@@ -469,7 +500,7 @@ fn app_rows(
     out
 }
 
-/// EasyEffects' page: on or off at its head (started and quit here: never at login, a
+/// EasyEffects' page: on or off at its head (started and quit here: never at login, the user's
 /// choice), its effects on or bypassed, the microphone's preset and the sound's, each a press to
 /// load; its own window for the rest.
 pub(super) fn effects_page(st: &State, cx: &Cx<'_>) -> (String, Option<View>, View) {

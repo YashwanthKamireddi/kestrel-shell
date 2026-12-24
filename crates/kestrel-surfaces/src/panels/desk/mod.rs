@@ -29,6 +29,7 @@ mod night;
 mod power_page;
 mod quiet;
 pub mod sound;
+pub mod system;
 mod vpn;
 mod wifi;
 pub use bt_page::*;
@@ -122,6 +123,11 @@ pub struct State {
     /// Whether every Claude Code folder is connected to kestrel (`agent_setup`), read when the
     /// Agents page opens: with no session, the page says why nothing is reported (K19).
     pub agents_connected: Option<bool>,
+    /// The machine as last read, while the System page shows (`services::system::detail`);
+    /// read before the page opens from outside (`system::ask`).
+    machine: Option<crate::services::system::Detail>,
+    /// The System page asked for from outside, its first reading on the way (`system::ask`).
+    machine_asked: bool,
 }
 
 /// An app keeping the screen on: its name, its icon file (prepared off the UI thread) and why.
@@ -212,6 +218,15 @@ fn holders_from(
 }
 
 /// The panel closed: the network's code (its password, in a picture) goes with it.
+/// The Desk's state for a new opening: everything afresh but the machine read for it just
+/// before (`system::ask`), so the System page opens with its readings on its first frame.
+pub fn opening(old: &mut State) -> State {
+    State {
+        machine: old.machine.take(),
+        ..State::default()
+    }
+}
+
 pub fn closed(st: &mut State) {
     st.share = None;
     st.share_error = None;
@@ -409,6 +424,8 @@ pub enum Message {
     /// Forget a paired device (asked first in its menu: `column::press_of`).
     Forget(String),
     Sink(String),
+    /// An output or microphone another of its card's profiles brings (`Change::Port`).
+    Port(crate::services::audio::Port),
     /// Night light warmth, 0 (warmest) to 1 (coolest), while dragging; then done.
     Warmth(f32),
     WarmthDone,
@@ -473,6 +490,11 @@ pub enum Message {
     Tell(&'static str, crate::config::Tell),
     /// Whether every Claude Code folder is connected to kestrel, as read.
     AgentsConnected(bool),
+    /// The machine read again (the System page, every 1.5 s while it shows).
+    Machine(crate::services::system::Detail),
+    /// End an app (its top process, its name): the first press asks in its row, the second
+    /// ends it.
+    End(u32, String),
 }
 
 /// An app playing or recording sound, in the Sound page's list.
@@ -497,6 +519,9 @@ fn shown(st: &mut State, cx: &Cx<'_>) -> Action {
         st.joining_hidden = false;
     }
     closed(st);
+    if p != DeskPage::System {
+        system::left(st);
+    }
     match p {
         DeskPage::Bluetooth => {
             st.nearby_order.clear();
@@ -538,6 +563,19 @@ fn shown(st: &mut State, cx: &Cx<'_>) -> Action {
             let round = ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             st.holders_loop = Some(round);
             return read_holders(round, std::time::Duration::ZERO);
+        }
+        // Read at once (the service's last reading starts the span: `detail_now`), then every
+        // 1.5 s while it shows (`app::route::subscription`).
+        DeskPage::System => {
+            // Opened from outside, it was read just before (`system::ask`): read again in
+            // 1.5 s by the page's subscription.
+            if st.machine.is_some() {
+                return Act::None;
+            }
+            return Act::Run(Task::perform(
+                crate::services::system::detail_now(None),
+                Message::Machine,
+            ));
         }
         DeskPage::EasyEffects => {
             use crate::services::easyeffects::{Side, presets};
@@ -613,6 +651,29 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
         Message::Presets(i, o) => {
             st.presets = (i, o);
             Act::None
+        }
+        Message::Machine(d) => {
+            // A reading that found no cores is none (/proc unreadable): the last one stays.
+            if !d.cores.is_empty() {
+                st.machine = Some(d);
+            }
+            Act::None
+        }
+        Message::End(pid, name) => {
+            if !st.asked.press(system::end_key(pid)) {
+                return Act::None;
+            }
+            // Refused (gone already, part of the desktop, not ours: read from the process
+            // itself, so a pid reused since the reading is checked again): said, not lost.
+            match crate::services::system::end(pid) {
+                Ok(()) => {
+                    if let Some(d) = &mut st.machine {
+                        d.apps.retain(|a| a.pid != pid);
+                    }
+                    Act::None
+                }
+                Err(why) => Act::Notice(Icon::Ban, format!("{name} not ended: {why}")),
+            }
         }
         Message::Holders(round, h) => {
             // Read again while the page shows; a page left, a panel closed or a newer loop
@@ -877,6 +938,7 @@ pub fn update(st: &mut State, m: Message, cx: &Cx<'_>) -> Action {
         Message::Balance(b) => change(Change::Balance(b)),
         Message::CardMode(card, profile) => change(Change::CardMode(card, profile)),
         Message::Sink(name) => change(Change::Sink(name)),
+        Message::Port(p) => change(Change::Port(p)),
         // The gear opens Settings, or brings it forward: a toggle closed it when it was the
         // window in front (a click on a panel leaves the keyboard, and so the front window,
         // with the app), so pressing the gear made Settings vanish.
@@ -1118,6 +1180,7 @@ fn content(model: &Model<'_>, p: DeskPage) -> Option<Content> {
         DeskPage::Calendar => column::today::calendar_page(model),
         DeskPage::Weather => column::today::weather_page(model),
         DeskPage::Agents => column::agents::page(model),
+        DeskPage::System => system::system_page(st, cx),
     })
 }
 

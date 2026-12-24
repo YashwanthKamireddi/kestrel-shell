@@ -3,8 +3,31 @@
 use super::super::*;
 use crate::panels::PanelSpec;
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn handle(app: &mut App, msg: Message) -> Task<Message> {
+    // A layer of kestrel's let go of the keyboard while something waits for that (a window to
+    // focus once a panel is gone, `after_close`): Hyprland is read again, and the read goes on
+    // with it (`hypr_state`). The event is handled as ever too.
+    if app.after_close.is_some()
+        && matches!(
+            msg,
+            Message::CoreInput(
+                _,
+                kestrel_runtime::Event::Keyboard(kestrel_runtime::keyboard::Event::Left),
+                _
+            )
+        )
+    {
+        let read = Task::perform(crate::services::hyprland::snapshot(), |s| match s {
+            Some(s) => Message::HyprRead(s),
+            None => Message::Batch(Vec::new()),
+        });
+        return Task::batch([read, route(app, msg)]);
+    }
+    route(app, msg)
+}
+
+#[allow(clippy::too_many_lines)]
+fn route(app: &mut App, msg: Message) -> Task<Message> {
     match msg {
         Message::Output(OutputEvent::Added(info)) => {
             log::info!("output added: {:?} {:?}", info.name, info.logical_size);
