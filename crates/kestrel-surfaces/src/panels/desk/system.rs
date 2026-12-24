@@ -127,7 +127,7 @@ fn readings(d: &Detail, cx: &Cx<'_>) -> View {
     );
     let units = cx.config.weather_units;
     // No CPU package sensor (a virtual machine, a chip hwmon has no driver for): said in the
-    // figure's place, its chart only its tracks.
+    // figure's place, its chart only its dots.
     let heat = match d.temp {
         Some(t) => tile(
             s,

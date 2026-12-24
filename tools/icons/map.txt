@@ -51,7 +51,7 @@ cloud-sun partly_cloudy_day
 code code
 coffee coffee
 container deployed_code
-cpu memory
+cpu svg:cpu.svg:f8fa
 crop screenshot_region
 download download
 droplet water_drop
@@ -87,7 +87,7 @@ leaf eco
 lock https
 log-out logout
 mail email
-memory-stick memory_alt
+memory-stick svg:memory.svg:f8f9
 mic keyboard_voice
 mic-off mic_off
 monitor desktop_windows
