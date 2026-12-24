@@ -372,10 +372,10 @@ async fn scan_live(
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
             .ok_or("HOME is not set, so the libraries can’t be looked for")?;
-        let user = std::env::var("USER")
-            .ok()
-            .filter(|u| !u.is_empty())
-            .ok_or("USER is not set, so the drives’ libraries can’t be looked for")?;
+        // The drives' libraries are under `/run/media/<name>`: the name is the account's.
+        let user = crate::services::account::current()
+            .map(|(name, _)| name)
+            .ok_or("this account has no name in the password database")?;
         let mut items = crate::services::wallpapers::scan(&home, &user, &folders);
         for item in &mut items {
             use crate::services::wallpapers::Play;

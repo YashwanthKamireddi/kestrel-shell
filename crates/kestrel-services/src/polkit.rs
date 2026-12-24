@@ -63,18 +63,7 @@ pub fn cancel(cookie: &str) {
 
 /// The user name of a uid.
 fn user_name(uid: u32) -> Option<String> {
-    // Safety: getpwuid returns a pointer into static storage or null; it is read at once.
-    unsafe {
-        let pw = libc::getpwuid(uid);
-        if pw.is_null() {
-            return None;
-        }
-        Some(
-            std::ffi::CStr::from_ptr((*pw).pw_name)
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
+    crate::account::of(uid).map(|(name, _)| name)
 }
 
 /// Checks `password` for `user` with polkit's helper; true when accepted (the helper then

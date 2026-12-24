@@ -262,19 +262,43 @@ pub fn weather_stream(p: &Place) -> impl Stream<Item = Weather> + use<> {
         .coords
         .map(|(a, b)| (a as f64 / 1e6, b as f64 / 1e6, p.name.clone()));
     crate::stream::channel(1, async move |mut out| {
+        use futures::StreamExt;
         let mut place = fixed;
+        let mut wakes = std::pin::pin!(crate::logind::changes());
         loop {
             if place.is_none() {
                 place = locate(&city).await;
             }
+            let mut read = false;
             if let Some((lat, lon, name)) = &place
                 && let Some(w) = weather_once(*lat, *lon, name).await
-                && out.send(w).await.is_err()
             {
-                return;
+                read = true;
+                if out.send(w).await.is_err() {
+                    return;
+                }
             }
-            let wait = if place.is_some() { 30 * 60 } else { 5 * 60 };
-            tokio::time::sleep(Duration::from_secs(wait)).await;
+            // A reading every 30 minutes; one that failed (offline) again in 2.
+            let wait = match (&place, read) {
+                (Some(_), true) => 30 * 60,
+                (Some(_), false) => 2 * 60,
+                (None, _) => 5 * 60,
+            };
+            let woke = async {
+                while let Some(c) = wakes.next().await {
+                    if matches!(c, crate::logind::Change::Wake) {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                // Woken from sleep: the wait counts no time asleep (tokio's clock is
+                // CLOCK_MONOTONIC), so a morning's reading stood through an evening after a
+                // wake. Read again once the network has had time to come back.
+                () = woke => tokio::time::sleep(Duration::from_secs(10)).await,
+            }
         }
     })
 }

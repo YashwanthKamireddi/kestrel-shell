@@ -282,32 +282,9 @@ fn verdict(status: c_int, said: Vec<String>, why: String) -> Verdict {
 }
 
 /// The login name of the user this process runs as, and their full name if the account has
-/// one. From the password database (`getpwuid_r`), not the environment.
+/// one (`services::account`).
 pub fn current_user() -> Option<(String, Option<String>)> {
-    // Safety: plain libc calls with a buffer we own and size.
-    unsafe {
-        let uid = libc::getuid();
-        let mut buf = vec![0 as c_char; 4096];
-        let mut pw: libc::passwd = std::mem::zeroed();
-        let mut out: *mut libc::passwd = std::ptr::null_mut();
-        let rc = libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut out);
-        if rc != 0 || out.is_null() || pw.pw_name.is_null() {
-            return None;
-        }
-        let name = CStr::from_ptr(pw.pw_name).to_string_lossy().into_owned();
-        let full = if pw.pw_gecos.is_null() {
-            None
-        } else {
-            let g = CStr::from_ptr(pw.pw_gecos).to_string_lossy();
-            // GECOS: "Full Name,room,phone,...".
-            g.split(',')
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        };
-        Some((name, full))
-    }
+    crate::services::account::current()
 }
 
 /// devtools builds only: a stand-in for PAM that accepts "kestrel" and nothing else, after
