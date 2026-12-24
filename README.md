@@ -25,20 +25,20 @@
     <td width="50%" valign="top"><img src="docs/showcase/approve-v3.webp" alt="An agent asking to run sqlx migrate run, Deny or Allow once"><br><sub><b>Approval card</b> · an agent's tool call, allowed or denied from a surface no window can cover</sub></td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><img src="docs/showcase/lock-v3.webp" alt="The lock screen in Frosted"><br><sub><b>Lock screen</b> · a large clock over the song with its live lyric, the weather ahead, the battery</sub></td>
-    <td width="50%" valign="top"><img src="docs/showcase/system-v3.webp" alt="The System page over tiled windows"><br><sub><b>System</b> · CPU, memory, graphics and heat with history, disks, network, the busiest apps</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/lock-v3.webp" alt="The lock screen"><br><sub><b>Lock screen</b> · a large clock over the song with its live lyric, the weather ahead, the battery</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/system-v3.webp" alt="The System page"><br><sub><b>System</b> · CPU, memory, graphics and heat with history, disks, network, the busiest apps</sub></td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><img src="docs/showcase/command-v3.webp" alt="Command over a live video wallpaper of a dawn valley"><br><sub><b>Command</b> · apps, windows, files, clipboard, agents, conversions, actions on every result</sub></td>
-    <td width="50%" valign="top"><img src="docs/showcase/media-v3.webp" alt="The media player with Midnight City and its lyrics"><br><sub><b>Media</b> · artwork, controls and synced lyrics, over a live neon city in Black</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/command-v3.webp" alt="Command"><br><sub><b>Command</b> · apps, windows, files, clipboard, agents, conversions, actions on every result</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/media-v3.webp" alt="The media player with Midnight City and its lyrics"><br><sub><b>Media</b> · artwork, controls and synced lyrics, line by line</sub></td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><img src="docs/showcase/desk-v3.webp" alt="The Desk over a live aerial of Patagonia"><br><sub><b>Desk</b> · quick tiles, sound, what's playing, agents and the day, over a live 4K aerial</sub></td>
-    <td width="50%" valign="top"><img src="docs/showcase/settings-v3.webp" alt="Settings tiled beside Neovim over a lagoon"><br><sub><b>Settings</b> · kestrel and Hyprland in one place, Black or Frosted, colours from the wallpaper</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/desk-v3.webp" alt="The Desk"><br><sub><b>Desk</b> · quick tiles, sound, what's playing, agents and the day</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/settings-v3.webp" alt="Settings tiled beside Neovim"><br><sub><b>Settings</b> · kestrel and Hyprland in one place, Black or Frosted, colours from the wallpaper</sub></td>
   </tr>
   <tr>
     <td width="50%" valign="top"><img src="docs/showcase/actions-v3.webp" alt="Command with its actions open for kitty"><br><sub><b>Ctrl+K</b> · every action of any result, on the keyboard</sub></td>
-    <td width="50%" valign="top"><img src="docs/showcase/notification-v3.webp" alt="A notification banner in Black"><br><sub><b>Notifications</b> · grouped, with inline reply, encrypted history, over a live black hole</sub></td>
+    <td width="50%" valign="top"><img src="docs/showcase/notification-v3.webp" alt="A notification banner"><br><sub><b>Notifications</b> · grouped by app, inline reply, history encrypted at rest</sub></td>
   </tr>
 </table>
 
